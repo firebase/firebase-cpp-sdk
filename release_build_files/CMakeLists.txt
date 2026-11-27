@@ -49,23 +49,13 @@ elseif(MSVC)
   set(FIREBASE_SDK_LIBDIR
       ${FIREBASE_CPP_SDK_DIR}/libs/windows/${MSVC_VS_VERSION}/${MSVC_RUNTIME_MODE}/${MSVC_CPU}/${MSVC_CONFIG})
 else()  # LINUX
-  # Check whether we are building with CXX11 ABI.
-  get_directory_property(CURR_DIRECTORY_DEFS COMPILE_DEFINITIONS)
-  if ("${CURR_DIRECTORY_DEFS}" MATCHES "_GLIBCXX_USE_CXX11_ABI=0" OR
-      "${CMAKE_CXX_FLAGS}" MATCHES "-D_GLIBCXX_USE_CXX11_ABI=0")
-    set(DISABLE_CXX11 TRUE)
-    set(LINUX_ABI legacy)
-  else()
-    set(DISABLE_CXX11 FALSE)
-    set(LINUX_ABI cxx11)
-  endif()
   # Check if we are building for x86
   if (" ${CMAKE_CXX_FLAGS} " MATCHES " -m32 ")
     set(LINUX_CPU i386)
   else()
     set(LINUX_CPU x86_64)
   endif()
-  set(FIREBASE_SDK_LIBDIR ${FIREBASE_CPP_SDK_DIR}/libs/linux/${LINUX_CPU}/${LINUX_ABI})
+  set(FIREBASE_SDK_LIBDIR ${FIREBASE_CPP_SDK_DIR}/libs/linux/${LINUX_CPU}/cxx11)
 endif()
 
 # Defines a Firebase target, linking it with the correct prebuilt library.
@@ -81,11 +71,6 @@ function(add_firebase_target TARGET_NAME)
       IMPORTED_LOCATION "${FIREBASE_SDK_LIBDIR}/${LIBRARY_NAME}"
       INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/include"
     )
-    if(${DISABLE_CXX11})
-      set_target_properties(${TARGET_NAME} PROPERTIES
-        INTERFACE_COMPILE_DEFINITIONS "_GLIBCXX_USE_CXX11_ABI=0"
-      )
-    endif()
   endif()
 endfunction()
 
