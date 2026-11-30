@@ -19,14 +19,21 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "app/http/http_transport_curl_platform.h"
 #include "app/rest/curl/curl_handles.h"
 #include "curl/curl.h"
+#include "openssl/bio.h"
+#include "openssl/err.h"
+#include "openssl/pem.h"
+#include "openssl/ssl.h"
+#include "openssl/x509.h"
 
 namespace firebase {
 namespace http {
@@ -94,48 +101,111 @@ std::string ExtractPemCertificates(std::string_view contents) {
   return pem;
 }
 
-// Returns the system CA certificates as one PEM bundle, or nullptr when none
-// could be read. A successful read is kept for the life of the process, so
-// libcurl can reference it without copying; a failed one is retried by the
-// next request.
-const std::string* SystemRootsPem() {
-  static std::mutex* const mutex = new std::mutex();
-  static const std::string* roots = nullptr;
-  std::lock_guard<std::mutex> lock(*mutex);
-  if (roots == nullptr) {
-    for (const char* directory : kSystemCaDirectories) {
-      std::string pem = internal::ReadPemCertificatesFromDirectory(directory);
-      if (!pem.empty()) {
-        roots = new std::string(std::move(pem));
+// Parses the certificates in `pem` into a new store. Returns nullptr when none
+// could be parsed.
+X509_STORE* NewStoreFromPem(const std::string& pem) {
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  X509_STORE* store = X509_STORE_new();
+  int added = 0;
+  if (bio != nullptr && store != nullptr) {
+    // A block that does not parse is skipped rather than ending the load. The
+    // loop ends when the buffer is used up, or when a read consumes nothing.
+    size_t remaining = BIO_pending(bio);
+    while (remaining > 0) {
+      X509* certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+      if (certificate != nullptr) {
+        added += X509_STORE_add_cert(store, certificate);
+        X509_free(certificate);
+      }
+      size_t left = BIO_pending(bio);
+      if (left >= remaining) {
         break;
       }
+      remaining = left;
     }
   }
-  return roots;
+  BIO_free(bio);
+  // Reaching the end of the buffer, or a bad block, queues errors on this
+  // thread that must not be mistaken for a later TLS failure.
+  ERR_clear_error();
+  if (added == 0) {
+    X509_STORE_free(store);
+    return nullptr;
+  }
+  return store;
+}
+
+// CURLOPT_SSL_CTX_FUNCTION callback. libcurl calls it for each new TLS
+// connection once it has finished setting up `ssl_ctx`, so nothing libcurl
+// does afterwards replaces `store`, which is then the only store the peer's
+// chain is verified against. An error return aborts the connection.
+CURLcode UseTrustStore(CURL* /*easy*/, void* ssl_ctx, void* store) {
+  return SSL_CTX_set1_verify_cert_store(static_cast<SSL_CTX*>(ssl_ctx),
+                                        static_cast<X509_STORE*>(store)) == 1
+             ? CURLE_OK
+             : CURLE_SSL_CACERT_BADFILE;
 }
 
 }  // namespace
 
 CURLcode ApplyAndroidTlsSettings(CURL* easy) {
+  // Never destroyed: easy handles keep pointing into it.
+  static internal::TrustStore* const system_roots =
+      new internal::TrustStore(std::vector<std::string>(
+          std::begin(kSystemCaDirectories), std::end(kSystemCaDirectories)));
+  return system_roots->ApplyTo(easy);
+}
+
+namespace internal {
+
+TrustStore::TrustStore(std::vector<std::string> directories)
+    : directories_(std::move(directories)) {}
+
+TrustStore::~TrustStore() { X509_STORE_free(store_); }
+
+CURLcode TrustStore::ApplyTo(CURL* easy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (store_ == nullptr) {
+    ++load_count_;
+    for (const std::string& directory : directories_) {
+      std::string pem = ReadPemCertificatesFromDirectory(directory);
+      X509_STORE* store = pem.empty() ? nullptr : NewStoreFromPem(pem);
+      if (store != nullptr) {
+        store_ = store;
+        pem_ = std::move(pem);
+        break;
+      }
+    }
+    if (store_ == nullptr) {
+      return CURLE_SSL_CACERT_BADFILE;
+    }
+  }
+
   CURLcode first_error = CURLE_OK;
 #ifdef FIREBASE_HTTP_BUNDLED_BORINGSSL
   ApplyOpt(easy, CURLOPT_SSL_EC_CURVES, kKeyExchangeGroups, &first_error);
 #endif  // FIREBASE_HTTP_BUNDLED_BORINGSSL
 
-  const std::string* roots = SystemRootsPem();
-  if (roots == nullptr) {
-    return CURLE_SSL_CACERT_BADFILE;
-  }
+  // The connection to the server gets the parsed store rather than
+  // CURLOPT_CAINFO_BLOB: libcurl parses a CA blob again for every new
+  // connection (it only reuses the store it builds from a CA file or
+  // directory), which here would mean every system certificate each time.
+  ApplyOpt(easy, CURLOPT_SSL_CTX_FUNCTION, UseTrustStore, &first_error);
+  ApplyOpt(easy, CURLOPT_SSL_CTX_DATA, store_, &first_error);
+
+  // The TLS leg to an HTTPS proxy is rare enough to keep the blob.
   curl_blob blob;
-  blob.data = const_cast<char*>(roots->data());
-  blob.len = roots->size();
+  blob.data = const_cast<char*>(pem_.data());
+  blob.len = pem_.size();
   blob.flags = CURL_BLOB_NOCOPY;
-  ApplyOpt(easy, CURLOPT_CAINFO_BLOB, &blob, &first_error);
   ApplyOpt(easy, CURLOPT_PROXY_CAINFO_BLOB, &blob, &first_error);
   return first_error;
 }
 
-namespace internal {
+int TrustStore::load_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return load_count_;
+}
 
 std::string ReadPemCertificatesFromDirectory(const std::string& directory) {
   std::string pem;
