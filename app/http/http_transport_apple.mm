@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "app/http/http_transport.h"
+#include "app/http/http_transport_apple_internal.h"
 
 #if !__has_feature(objc_arc)
 #error "http_transport_apple.mm requires Objective-C ARC (-fobjc-arc)."
@@ -70,6 +71,8 @@ std::string ToLowerAscii(std::string_view s) {
   }
   return out;
 }
+
+}  // namespace
 
 HttpErrorClass ClassifyNSError(NSError* error) {
   NSError* current = error;
@@ -130,6 +133,8 @@ HttpErrorClass ClassifyNSError(NSError* error) {
   }
   return kHttpErrorOther;
 }
+
+namespace {
 
 struct AppleSessionSlot {
   NSURLSession* session = nil;
@@ -635,7 +640,6 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 
 namespace firebase {
 namespace http {
-namespace {
 
 NSURLSessionConfiguration* MakeBaseSessionConfig() {
   NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -652,6 +656,33 @@ NSURLSessionConfiguration* MakeBaseSessionConfig() {
   config.timeoutIntervalForResource = 86400.0;
   return config;
 }
+
+NSDictionary* MakeProxyDictionary(std::string_view proxy_url) {
+  NSURLComponents* proxy = [NSURLComponents componentsWithString:ToNSString(proxy_url)];
+  NSString* scheme = proxy.scheme.lowercaseString;
+  bool is_https = [scheme isEqualToString:@"https"];
+  NSString* host = proxy.host;
+  if (host.length >= 2 && [host hasPrefix:@"["] && [host hasSuffix:@"]"]) {
+    // IPv6 literal: the proxy dictionary takes the address without brackets.
+    host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+  }
+  NSInteger port = proxy.port != nil ? proxy.port.integerValue : (is_https ? 443 : 80);
+  // Proxy credentials in the URL cannot be passed to NSURLSession this way.
+  if ((!is_https && ![scheme isEqualToString:@"http"]) || host.length == 0 ||
+      proxy.user != nil || proxy.password != nil || port < 1 || port > 65535) {
+    return nil;
+  }
+  return @{
+    @"HTTPEnable" : @YES,
+    @"HTTPProxy" : host,
+    @"HTTPPort" : @(port),
+    @"HTTPSEnable" : @YES,
+    @"HTTPSProxy" : host,
+    @"HTTPSPort" : @(port),
+  };
+}
+
+namespace {
 
 std::shared_ptr<AppleSessionSlot> CreateSessionSlot(NSURLSessionConfiguration* config,
                                                     bool pooled) {
@@ -807,30 +838,13 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
     // Validate proxy URL upfront and never silently fall back to direct.
     std::shared_ptr<AppleSessionSlot> slot;
     if (!op->proxy_url.empty()) {
-      NSURLComponents* proxy = [NSURLComponents componentsWithString:ToNSString(op->proxy_url)];
-      NSString* scheme = proxy.scheme.lowercaseString;
-      bool is_https = [scheme isEqualToString:@"https"];
-      NSString* host = proxy.host;
-      if (host.length >= 2 && [host hasPrefix:@"["] && [host hasSuffix:@"]"]) {
-        // IPv6 literal: the proxy dictionary takes the address without brackets.
-        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
-      }
-      NSInteger port = proxy.port != nil ? proxy.port.integerValue : (is_https ? 443 : 80);
-      // Proxy credentials in the URL cannot be passed to NSURLSession this way.
-      if ((!is_https && ![scheme isEqualToString:@"http"]) || host.length == 0 ||
-          proxy.user != nil || proxy.password != nil || port < 1 || port > 65535) {
+      NSDictionary* proxy = MakeProxyDictionary(op->proxy_url);
+      if (proxy == nil) {
         op->MarkFailed("Invalid or unsupported proxy URL.", kHttpErrorInvalidRequest);
         return;
       }
       NSURLSessionConfiguration* config = MakeBaseSessionConfig();
-      config.connectionProxyDictionary = @{
-        @"HTTPEnable" : @YES,
-        @"HTTPProxy" : host,
-        @"HTTPPort" : @(port),
-        @"HTTPSEnable" : @YES,
-        @"HTTPSProxy" : host,
-        @"HTTPSPort" : @(port),
-      };
+      config.connectionProxyDictionary = proxy;
       slot = CreateSessionSlot(config, /*pooled=*/false);
     } else {
       slot = AppleSessionPool::Instance().AcquireDefault();
