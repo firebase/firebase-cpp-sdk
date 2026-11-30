@@ -71,67 +71,6 @@ std::string ToLowerAscii(std::string_view s) {
   return out;
 }
 
-std::string CanonicalReasonPhrase(int32_t status) {
-  switch (status) {
-    case 200:
-      return "OK";
-    case 201:
-      return "Created";
-    case 202:
-      return "Accepted";
-    case 204:
-      return "No Content";
-    case 206:
-      return "Partial Content";
-    case 301:
-      return "Moved Permanently";
-    case 302:
-      return "Found";
-    case 303:
-      return "See Other";
-    case 304:
-      return "Not Modified";
-    case 307:
-      return "Temporary Redirect";
-    case 308:
-      return "Permanent Redirect";
-    case 400:
-      return "Bad Request";
-    case 401:
-      return "Unauthorized";
-    case 403:
-      return "Forbidden";
-    case 404:
-      return "Not Found";
-    case 405:
-      return "Method Not Allowed";
-    case 408:
-      return "Request Timeout";
-    case 409:
-      return "Conflict";
-    case 410:
-      return "Gone";
-    case 412:
-      return "Precondition Failed";
-    case 413:
-      return "Payload Too Large";
-    case 416:
-      return "Range Not Satisfiable";
-    case 429:
-      return "Too Many Requests";
-    case 500:
-      return "Internal Server Error";
-    case 502:
-      return "Bad Gateway";
-    case 503:
-      return "Service Unavailable";
-    case 504:
-      return "Gateway Timeout";
-    default:
-      return FromNSString([NSHTTPURLResponse localizedStringForStatusCode:status]);
-  }
-}
-
 HttpErrorClass ClassifyNSError(NSError* error) {
   NSError* current = error;
   for (int depth = 0; current != nil && depth < 6; ++depth) {
@@ -143,15 +82,17 @@ HttpErrorClass ClassifyNSError(NSError* error) {
           return kHttpErrorCanceled;
         case NSURLErrorTimedOut:
           return kHttpErrorTimeout;
-        case NSURLErrorSecureConnectionFailed:
         case NSURLErrorServerCertificateHasBadDate:
         case NSURLErrorServerCertificateUntrusted:
         case NSURLErrorServerCertificateHasUnknownRoot:
         case NSURLErrorServerCertificateNotYetValid:
         case NSURLErrorClientCertificateRejected:
         case NSURLErrorClientCertificateRequired:
+          return kHttpErrorCertificate;
+        // App Transport Security refused a cleartext URL before any I/O.
         case NSURLErrorAppTransportSecurityRequiresSecureConnection:
-          return kHttpErrorTls;
+          return kHttpErrorInvalidRequest;
+        case NSURLErrorSecureConnectionFailed:
         case NSURLErrorCannotFindHost:
         case NSURLErrorCannotConnectToHost:
         case NSURLErrorNetworkConnectionLost:
@@ -165,8 +106,13 @@ HttpErrorClass ClassifyNSError(NSError* error) {
           break;
       }
     } else if ([domain isEqualToString:@"kCFErrorDomainCFNetwork"]) {
-      if (code <= -1200 && code >= -1206) {
-        return kHttpErrorTls;
+      // Same numbering as NSURLError: -1200 is a failed TLS handshake, -1201 to
+      // -1206 are the server and client certificate errors.
+      if (code == -1200) {
+        return kHttpErrorConnect;
+      }
+      if (code <= -1201 && code >= -1206) {
+        return kHttpErrorCertificate;
       }
       if (code == -1001) {
         return kHttpErrorTimeout;
@@ -201,7 +147,7 @@ struct AppleTransferState {
   bool task_suspended = false;
   bool body_closed = false;
   bool slot_released = false;
-  int redirect_count = 0;
+  bool response_started = false;
   std::atomic<bool> any_body_bytes_popped{false};
   std::vector<uint8_t> pending_write_chunk;
   size_t pending_write_offset = 0;
@@ -324,6 +270,7 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   auto state = _state;
   NSOutputStream* stream = _ownedStream;
   _ownedStream = nil;
+  bool close_write = false;
   if (state) {
     std::lock_guard<std::mutex> lock(state->state_mutex);
     if (state->stream_bridge == self) {
@@ -332,7 +279,14 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     if (state->body_output_stream == stream) {
       state->body_closed = true;
       state->body_output_stream = nil;
+      // After the response has started NSURLSession no longer asks for a new
+      // body stream, so the upload is over. Before that, `didReceiveResponse`
+      // closes the write side when it finds the stream already closed.
+      close_write = state->response_started;
     }
+  }
+  if (close_write) {
+    state->op->MarkRequestWriteClosed();
   }
   if (stream != nil) {
     stream.delegate = nil;
@@ -362,15 +316,25 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   constexpr size_t kSliceSize = 64 * 1024;
   while ([stream hasSpaceAvailable]) {
     if (state->pending_write_offset >= state->pending_write_chunk.size()) {
-      state->pending_write_chunk.resize(kSliceSize);
-      state->pending_write_offset = 0;
       bool eof = false;
-      size_t popped =
-          state->op->PopRequestBytes(state->pending_write_chunk.data(), kSliceSize, &eof);
-      state->pending_write_chunk.resize(popped);
-      if (popped > 0) {
-        state->any_body_bytes_popped.store(true, std::memory_order_release);
-      } else {
+      size_t popped = 0;
+      {
+        // Pop under `state_mutex` so `needNewBodyStream` either sees these
+        // bytes as taken or has already replaced this stream; it must never
+        // swap streams while a pop for the old one is in flight.
+        std::lock_guard<std::mutex> lock(state->state_mutex);
+        if (state->body_output_stream != stream) {
+          return;
+        }
+        state->pending_write_chunk.resize(kSliceSize);
+        state->pending_write_offset = 0;
+        popped = state->op->PopRequestBytes(state->pending_write_chunk.data(), kSliceSize, &eof);
+        state->pending_write_chunk.resize(popped);
+        if (popped > 0) {
+          state->any_body_bytes_popped.store(true, std::memory_order_release);
+        }
+      }
+      if (popped == 0) {
         if (eof) {
           [self closeOnStreamThread];
         }
@@ -386,8 +350,8 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
       state->pending_write_offset += static_cast<size_t>(written);
     } else if (written < 0) {
       // NSURLSession closes the bound input stream early when the server sends
-      // an immediate 4xx/5xx (such as 413) or a 301-303 redirect to GET. Do
-      // NOT call MarkFailed or cancel the task here; close the upload pipe and
+      // an early final response (such as a 413 or a 3xx). Do NOT call
+      // MarkFailed or cancel the task here; close the upload pipe and
       // wake any blocked caller so NSURLSession can deliver the valid HTTP
       // response or report the real transport NSError via didCompleteWithError.
       state->op->MarkRequestWriteClosed();
@@ -407,7 +371,11 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     case NSStreamEventErrorOccurred:
     case NSStreamEventEndEncountered: {
       auto state = _state;
-      if (state) {
+      // With no body bytes consumed yet, NSURLSession may be about to ask for
+      // a fresh body stream (`needNewBodyStream`). Leave the upload pipe open
+      // so that stream can send the body from the start; if a response comes
+      // instead, `closeOnStreamThread` or `didReceiveResponse` closes it.
+      if (state && state->any_body_bytes_popped.load(std::memory_order_acquire)) {
         state->op->MarkRequestWriteClosed();
       }
       [self closeOnStreamThread];
@@ -474,23 +442,11 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     return;
   }
 
-  if (state->any_body_bytes_popped.load(std::memory_order_acquire)) {
-    bool is_redirect = false;
-    {
-      std::lock_guard<std::mutex> lock(state->state_mutex);
-      is_redirect = state->redirect_count > 0;
-    }
-    state->op->MarkFailed(is_redirect ? "Cannot replay streamed request body across redirect."
-                                      : "Cannot replay streamed request body.",
-                          firebase::http::kHttpErrorOther);
-    [task cancel];
-    completionHandler(nil);
-    return;
-  }
-
-  // No bytes were consumed from the upload pipe yet (for example NSURLSession
-  // retrying a request on a stale keep-alive connection before sending body
-  // bytes). Supply a fresh bound stream pair.
+  // NSURLSession asks for a new body stream when it resends the request (for
+  // example after a stale keep-alive connection was reset). The upload pipe
+  // cannot be rewound: bytes already popped from it are gone. So the request
+  // can only start over while nothing has been popped; the old stream's
+  // teardown leaves the pipe open in that case (see `stream:handleEvent:`).
   NSInputStream* in_stream = nil;
   NSOutputStream* out_stream = nil;
   [NSStream getBoundStreamsWithBufferSize:firebase::http::kMaxRequestBufferBytes
@@ -499,12 +455,22 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   FIRFirebaseHttpStreamBridge* old_bridge = nil;
   FIRFirebaseHttpStreamBridge* new_bridge =
       [[FIRFirebaseHttpStreamBridge alloc] initWithState:state];
+  bool can_restart = false;
   {
     std::lock_guard<std::mutex> lock(state->state_mutex);
-    old_bridge = state->stream_bridge;
-    state->body_closed = false;
-    state->body_output_stream = out_stream;
-    state->stream_bridge = new_bridge;
+    can_restart = !state->any_body_bytes_popped.load(std::memory_order_acquire);
+    if (can_restart) {
+      old_bridge = state->stream_bridge;
+      state->body_closed = false;
+      state->body_output_stream = out_stream;
+      state->stream_bridge = new_bridge;
+    }
+  }
+  if (!can_restart) {
+    state->op->MarkFailed("Request body cannot be replayed.", firebase::http::kHttpErrorConnect);
+    [task cancel];
+    completionHandler(nil);
+    return;
   }
   if (old_bridge != nil) {
     [old_bridge closeWriteStream];
@@ -518,157 +484,10 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     willPerformHTTPRedirection:(NSHTTPURLResponse*)response
                     newRequest:(NSURLRequest*)request
              completionHandler:(void (^)(NSURLRequest* _Nullable))handler {
-  auto state = [self findState:task];
-  int32_t status = static_cast<int32_t>(response.statusCode);
-  if (state) {
-    bool exceeded = false;
-    {
-      std::lock_guard<std::mutex> lock(state->state_mutex);
-      if (state->redirect_count >= firebase::http::kMaxRedirects) {
-        exceeded = true;
-      } else {
-        ++state->redirect_count;
-      }
-    }
-    if (exceeded) {
-      state->op->MarkFailed("Maximum HTTP redirects exceeded.", firebase::http::kHttpErrorOther);
-      [task cancel];
-      handler(nil);
-      return;
-    }
-  }
-
-  std::string orig_url = firebase::http::FromNSString(task.originalRequest.URL.absoluteString);
-  NSString* prev_ns =
-      response.URL != nil ? response.URL.absoluteString : task.currentRequest.URL.absoluteString;
-  std::string prev_url = firebase::http::FromNSString(prev_ns);
-
-  // Resolve Location through the shared RFC 3986 redirect validator so userinfo
-  // rejection, spaces, non-HTTP(S) schemes, and HTTPS -> HTTP downgrades match
-  // Desktop and Android identically.
-  NSString* raw_location = nil;
-  for (id rawKey in response.allHeaderFields) {
-    if ([rawKey isKindOfClass:[NSString class]] &&
-        firebase::http::AsciiEqualsIgnoreCase(
-            firebase::http::FromNSString(static_cast<NSString*>(rawKey)), "Location")) {
-      id val = response.allHeaderFields[rawKey];
-      if ([val isKindOfClass:[NSString class]]) {
-        raw_location = static_cast<NSString*>(val);
-      }
-      break;
-    }
-  }
-
-  std::string next_url;
-  if (raw_location != nil) {
-    auto resolved =
-        firebase::http::ResolveRedirectUrl(prev_url, firebase::http::FromNSString(raw_location));
-    if (!resolved) {
-      if (state) {
-        state->op->MarkFailed("Blocked unsafe or scheme-downgraded HTTP redirect.",
-                              firebase::http::kHttpErrorOther);
-      }
-      [task cancel];
-      handler(nil);
-      return;
-    }
-    next_url = std::move(*resolved);
-  } else {
-    next_url = firebase::http::FromNSString(request.URL.absoluteString);
-  }
-
-  bool was_https = firebase::http::IsHttpsUrl(orig_url) || firebase::http::IsHttpsUrl(prev_url);
-  if (!firebase::http::IsHttpOrHttpsUrl(next_url) ||
-      (was_https && !firebase::http::IsHttpsUrl(next_url))) {
-    // Fail the operation and cancel the task on non-HTTP(S) schemes or
-    // HTTPS -> HTTP downgrades; passing handler(nil) alone would complete the
-    // task with the raw 3xx response as success.
-    if (state) {
-      state->op->MarkFailed("Blocked unsafe or scheme-downgraded HTTP redirect.",
-                            firebase::http::kHttpErrorOther);
-    }
-    [task cancel];
-    handler(nil);
-    return;
-  }
-
-  std::string cur_method = firebase::http::FromNSString(task.currentRequest.HTTPMethod);
-  bool has_streamed_body =
-      state && (state->op->content_length > 0 ||
-                state->op->content_length == firebase::http::kChunkedRequestContent);
-  bool rewrites_to_get = (status == 301 || status == 302 || status == 303) &&
-                         !firebase::http::AsciiEqualsIgnoreCase(cur_method, "GET") &&
-                         !firebase::http::AsciiEqualsIgnoreCase(cur_method, "HEAD");
-
-  if (!rewrites_to_get && (status == 307 || status == 308) && has_streamed_body) {
-    if (state) {
-      state->op->MarkFailed("Cannot replay streamed request body across redirect.",
-                            firebase::http::kHttpErrorOther);
-    }
-    [task cancel];
-    handler(nil);
-    return;
-  }
-
-  NSMutableURLRequest* next_req = [request mutableCopy];
-  NSURL* validated_ns_url = [NSURL URLWithString:firebase::http::ToNSString(next_url)];
-  if (validated_ns_url != nil) {
-    next_req.URL = validated_ns_url;
-  }
-
-  if (rewrites_to_get) {
-    next_req.HTTPMethod = @"GET";
-    next_req.HTTPBody = nil;
-    next_req.HTTPBodyStream = nil;
-    [next_req setValue:nil forHTTPHeaderField:@"Content-Type"];
-    [next_req setValue:nil forHTTPHeaderField:@"Content-Length"];
-    [next_req setValue:nil forHTTPHeaderField:@"Transfer-Encoding"];
-    if (state) {
-      state->op->MarkRequestWriteClosed();
-      FIRFirebaseHttpStreamBridge* bridge = nil;
-      {
-        std::lock_guard<std::mutex> lock(state->state_mutex);
-        bridge = state->stream_bridge;
-        state->stream_bridge = nil;
-      }
-      if (bridge != nil) {
-        [bridge closeWriteStream];
-      }
-    }
-  } else if (status == 303 && firebase::http::AsciiEqualsIgnoreCase(cur_method, "HEAD")) {
-    next_req.HTTPMethod = @"HEAD";
-    next_req.HTTPBody = nil;
-    next_req.HTTPBodyStream = nil;
-  }
-
-  if (!firebase::http::IsSameOrigin(orig_url, next_url) ||
-      !firebase::http::IsSameOrigin(prev_url, next_url)) {
-    NSDictionary<NSString*, NSString*>* fields = [next_req.allHTTPHeaderFields copy];
-    for (NSString* key in fields) {
-      if (firebase::http::IsSensitiveRedirectHeader(firebase::http::FromNSString(key)) ||
-          firebase::http::AsciiEqualsIgnoreCase(firebase::http::FromNSString(key), "Host")) {
-        [next_req setValue:nil forHTTPHeaderField:key];
-      }
-    }
-    [next_req setValue:nil forHTTPHeaderField:@"Authorization"];
-    [next_req setValue:nil forHTTPHeaderField:@"Proxy-Authorization"];
-    [next_req setValue:nil forHTTPHeaderField:@"Cookie"];
-    [next_req setValue:nil forHTTPHeaderField:@"X-Firebase-AppCheck"];
-    [next_req setValue:nil forHTTPHeaderField:@"x-goog-api-key"];
-    handler(next_req);
-    return;
-  }
-
-  // CFNetwork strips the reserved Authorization header when constructing
-  // `newRequest` even on same-origin redirects. Copy it from `currentRequest`
-  // (never `originalRequest`, so a credential stripped on an earlier
-  // cross-origin hop can never be resurrected on a later bounce back).
-  NSString* cur_auth = [task.currentRequest valueForHTTPHeaderField:@"Authorization"];
-  if (cur_auth != nil && [next_req valueForHTTPHeaderField:@"Authorization"] == nil) {
-    [next_req setValue:cur_auth forHTTPHeaderField:@"Authorization"];
-  }
-
-  handler(next_req);
+  // The caller follows redirects. Refusing the redirect makes NSURLSession
+  // deliver the 3xx as the final response, with its `Location` header, through
+  // `didReceiveResponse`.
+  handler(nil);
 }
 
 - (void)URLSession:(NSURLSession*)session
@@ -689,7 +508,6 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 
   auto* httpResp = static_cast<NSHTTPURLResponse*>(response);
   int32_t status = static_cast<int32_t>(httpResp.statusCode);
-  std::string reason = firebase::http::CanonicalReasonPhrase(status);
   std::vector<std::pair<std::string, std::string>> headers;
   NSDictionary* fields = httpResp.allHeaderFields;
   for (id rawKey in fields) {
@@ -700,7 +518,20 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     }
   }
 
-  state->op->CommitResponseHeaders(status, reason, std::move(headers));
+  bool upload_stream_closed = false;
+  {
+    std::lock_guard<std::mutex> lock(state->state_mutex);
+    state->response_started = true;
+    upload_stream_closed = state->body_closed;
+  }
+  // NSHTTPURLResponse does not expose the server's reason phrase. Report none;
+  // the caller substitutes its own default.
+  state->op->CommitResponseHeaders(status, "", std::move(headers));
+  if (upload_stream_closed) {
+    // The upload stream ended before the response and left the pipe open in
+    // case of a restart (see `stream:handleEvent:`). No restart can follow now.
+    state->op->MarkRequestWriteClosed();
+  }
   completionHandler(NSURLSessionResponseAllow);
 }
 
@@ -839,7 +670,9 @@ std::shared_ptr<AppleSessionSlot> CreateSessionSlot(NSURLSessionConfiguration* c
 
 // Pool of reusable NSURLSessions (each with its own serial NSOperationQueue) so
 // at most one in-flight task occupies a delegate queue at any time. This gives:
-//   - HTTP/2 and TLS keep-alive reuse across up to 16 concurrent connections.
+//   - Warm connections for sequential requests: each in-flight request holds
+//     its own session, so concurrent requests do not share connections, but an
+//     idle pooled session is reused by a later request.
 //   - True bounded download memory via blocking in `didReceiveData:` without
 //     head-of-line blocking other concurrent transfers or SSE streams.
 //   - Zero session leaks when >16 requests overlap (overflow slots are
@@ -952,7 +785,7 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
     }
     if (!IsHttpOrHttpsUrl(op->url)) {
       op->MarkFailed("Unsupported URI scheme; only http and https are allowed.",
-                     kHttpErrorOther);
+                     kHttpErrorInvalidRequest);
       return;
     }
 
@@ -960,34 +793,43 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
     bool is_head = AsciiEqualsIgnoreCase(op->method, "HEAD");
     if ((is_get || is_head) &&
         (op->content_length > 0 || op->content_length == kChunkedRequestContent)) {
-      op->MarkFailed("GET and HEAD requests cannot send a request body.", kHttpErrorOther);
+      op->MarkFailed("GET and HEAD requests cannot send a request body.",
+                     kHttpErrorInvalidRequest);
       return;
     }
 
     NSURL* ns_url = [NSURL URLWithString:ToNSString(op->url)];
     if (ns_url == nil) {
-      op->MarkFailed("Invalid request URL.", kHttpErrorOther);
+      op->MarkFailed("Invalid request URL.", kHttpErrorInvalidRequest);
       return;
     }
 
     // Validate proxy URL upfront and never silently fall back to direct.
     std::shared_ptr<AppleSessionSlot> slot;
     if (!op->proxy_url.empty()) {
-      auto proxy_hp = ParseProxyHostPort(op->proxy_url);
-      if (!proxy_hp) {
-        op->MarkFailed("Invalid or unsupported proxy URL.", kHttpErrorOther);
+      NSURLComponents* proxy = [NSURLComponents componentsWithString:ToNSString(op->proxy_url)];
+      NSString* scheme = proxy.scheme.lowercaseString;
+      bool is_https = [scheme isEqualToString:@"https"];
+      NSString* host = proxy.host;
+      if (host.length >= 2 && [host hasPrefix:@"["] && [host hasSuffix:@"]"]) {
+        // IPv6 literal: the proxy dictionary takes the address without brackets.
+        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+      }
+      NSInteger port = proxy.port != nil ? proxy.port.integerValue : (is_https ? 443 : 80);
+      // Proxy credentials in the URL cannot be passed to NSURLSession this way.
+      if ((!is_https && ![scheme isEqualToString:@"http"]) || host.length == 0 ||
+          proxy.user != nil || proxy.password != nil || port < 1 || port > 65535) {
+        op->MarkFailed("Invalid or unsupported proxy URL.", kHttpErrorInvalidRequest);
         return;
       }
-      NSString* host = ToNSString(proxy_hp->first);
-      NSNumber* port = @(proxy_hp->second);
       NSURLSessionConfiguration* config = MakeBaseSessionConfig();
       config.connectionProxyDictionary = @{
         @"HTTPEnable" : @YES,
         @"HTTPProxy" : host,
-        @"HTTPPort" : port,
+        @"HTTPPort" : @(port),
         @"HTTPSEnable" : @YES,
         @"HTTPSProxy" : host,
-        @"HTTPSPort" : port,
+        @"HTTPSPort" : @(port),
       };
       slot = CreateSessionSlot(config, /*pooled=*/false);
     } else {
