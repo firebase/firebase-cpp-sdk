@@ -42,10 +42,9 @@
 //   - Response headers and reason phrases: libcurl returns the server-sent
 //     reason phrase and preserves duplicate response headers as separate
 //     entries. Apple's `NSHTTPURLResponse` does not expose raw HTTP/1.1 reason
-//     phrases or unmerged header lists, so the Apple backend returns canonical
-//     RFC 9110 English reason phrases (falling back to
-//     `localizedStringForStatusCode:`) and coalesces duplicate response headers
-//     per `NSHTTPURLResponse.allHeaderFields`.
+//     phrases or unmerged header lists, so the Apple backend reports an empty
+//     reason phrase and coalesces duplicate response headers per
+//     `NSHTTPURLResponse.allHeaderFields`.
 
 #ifndef FIREBASE_APP_HTTP_HTTP_TRANSPORT_H_
 #define FIREBASE_APP_HTTP_HTTP_TRANSPORT_H_
@@ -79,6 +78,10 @@ enum HttpEventKind : int32_t {
   kHttpEventRequestSpaceAvailable = 1,
   kHttpEventResponseHeadersReady = 2,
   kHttpEventResponseBodyAvailable = 3,
+  // WebSocket events, see `websocket.h`.
+  kHttpEventWebSocketOpen = 4,
+  kHttpEventWebSocketReceive = 5,
+  kHttpEventWebSocketSendSpace = 6,
 };
 
 // Structured terminal failure categories returned by

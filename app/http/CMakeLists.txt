@@ -22,14 +22,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED YES)
 set(http_transport_SRCS
     http_bridge.h
     http_transport.h
-    http_transport_common.cc)
+    http_transport_common.cc
+    websocket.h
+    websocket_common.cc)
 
 if(ANDROID)
   list(APPEND http_transport_SRCS http_transport_android.cc)
 elseif(IOS)
-  list(APPEND http_transport_SRCS http_transport_apple.mm)
+  list(APPEND http_transport_SRCS
+      http_transport_apple.mm
+      websocket_apple.mm)
 else()
-  list(APPEND http_transport_SRCS http_transport_curl.cc)
+  list(APPEND http_transport_SRCS
+      http_transport_curl.cc
+      http_transport_curl_internal.h
+      websocket_curl.cc)
 endif()
 
 add_library(firebase_http_transport STATIC
@@ -57,7 +64,7 @@ target_link_libraries(firebase_http_transport
 if(ANDROID)
   # Android uses JNI HttpURLConnection directly via firebase_app's JNI helpers.
 elseif(IOS)
-  set_source_files_properties(http_transport_apple.mm
+  set_source_files_properties(http_transport_apple.mm websocket_apple.mm
     PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
   )
   target_link_libraries(firebase_http_transport

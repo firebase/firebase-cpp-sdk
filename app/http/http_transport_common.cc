@@ -21,6 +21,7 @@
 #include <unordered_map>
 
 #include "app/http/http_transport.h"
+#include "app/http/websocket.h"
 
 namespace firebase {
 namespace http {
@@ -273,6 +274,12 @@ void PostCompletionEvent(int64_t handle, HttpEventKind kind) {
   q.cv.notify_one();
 }
 
+int64_t AllocateTransportHandle() {
+  auto& reg = GetRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  return reg.next_id++;
+}
+
 int64_t CreateOperation(HttpRequestOptions options) {
   auto op = std::make_shared<HttpOperation>();
   op->method = options.method.empty() ? "GET" : std::move(options.method);
@@ -361,6 +368,7 @@ void CancelAllOperations() {
   for (const auto& op : snapshot) {
     CancelOperationObject(op);
   }
+  CancelAllWebSockets();
   HttpWakeEventPumpInternal();
 }
 

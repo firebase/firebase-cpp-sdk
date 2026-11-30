@@ -26,6 +26,21 @@ firebase_cpp_cc_test(firebase_app_http_curl_test
     firebase_http_transport
 )
 
+firebase_cpp_cc_test(firebase_app_websocket_common_test
+  SOURCES
+    websocket_common_test.cc
+  DEPENDS
+    firebase_http_transport
+)
+
+firebase_cpp_cc_test(firebase_app_websocket_curl_test
+  SOURCES
+    websocket_curl_test.cc
+  DEPENDS
+    firebase_http_transport
+)
+
 if(WIN32)
   target_link_libraries(firebase_app_http_curl_test PRIVATE ws2_32)
+  target_link_libraries(firebase_app_websocket_curl_test PRIVATE ws2_32)
 endif()

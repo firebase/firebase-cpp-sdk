@@ -21,6 +21,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "app/http/http_transport.h"
+#include "app/http/http_transport_curl_internal.h"
 #include "app/rest/curl/curl_handles.h"
 #include "app/rest/curl/tls_policy.h"
 #include "curl/curl.h"
@@ -59,6 +61,8 @@ bool AppendSList(::firebase::rest::curl::UniqueSList* list, const char* line) {
   list->reset(next);
   return true;
 }
+
+}  // namespace
 
 HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
   if (canceled) {
@@ -104,6 +108,39 @@ HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
       return kHttpErrorOther;
   }
 }
+
+std::optional<CurlSetupError> ApplyCurlConnectionOptions(
+    CURL* easy, const char* protocols, const std::string& proxy_url) {
+  // A TLS policy that cannot be applied is a local setup failure, not a
+  // rejected peer certificate.
+  CURLcode tls_rc = ::firebase::rest::curl::ApplyTlsPolicy(easy);
+  if (tls_rc != CURLE_OK) {
+    return CurlSetupError{kHttpErrorOther, curl_easy_strerror(tls_rc)};
+  }
+
+  CURLcode opt_err = CURLE_OK;
+  ApplyOpt(easy, CURLOPT_NOSIGNAL, 1L, &opt_err);
+  ApplyOpt(easy, CURLOPT_PROTOCOLS_STR, protocols, &opt_err);
+  ApplyOpt(easy, CURLOPT_UNRESTRICTED_AUTH, 0L, &opt_err);
+  // Never turn `user:password@` in a URL into Basic credentials.
+  ApplyOpt(easy, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L, &opt_err);
+  // Redirects are not followed: a 3xx is delivered as an ordinary response.
+  ApplyOpt(easy, CURLOPT_FOLLOWLOCATION, 0L, &opt_err);
+  ApplyOpt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L, &opt_err);
+  ApplyOpt(easy, CURLOPT_TCP_NODELAY, 1L, &opt_err);
+  ApplyOpt(easy, CURLOPT_CONNECTTIMEOUT_MS, 60000L, &opt_err);
+  ApplyOpt(easy, CURLOPT_TIMEOUT_MS, 0L, &opt_err);
+  if (!proxy_url.empty()) {
+    ApplyOpt(easy, CURLOPT_PROXY, proxy_url.c_str(), &opt_err);
+  }
+  if (opt_err != CURLE_OK) {
+    return CurlSetupError{ClassifyCurlError(opt_err, /*canceled=*/false),
+                          curl_easy_strerror(opt_err)};
+  }
+  return std::nullopt;
+}
+
+namespace {
 
 struct CurlTransfer {
   std::shared_ptr<HttpOperation> op;
@@ -347,9 +384,9 @@ class CurlHttpEngine {
       return nullptr;
     }
 
-    CURLcode tls_rc = ::firebase::rest::curl::ApplyTlsPolicy(easy.get());
-    if (tls_rc != CURLE_OK) {
-      op->MarkFailed(curl_easy_strerror(tls_rc), kHttpErrorCertificate);
+    if (auto setup_error = ApplyCurlConnectionOptions(easy.get(), "http,https",
+                                                      op->proxy_url)) {
+      op->MarkFailed(setup_error->message, setup_error->error_class);
       return nullptr;
     }
 
@@ -360,19 +397,8 @@ class CurlHttpEngine {
     CURL* raw_easy = easy.get();
     CURLcode opt_err = CURLE_OK;
     ApplyOpt(raw_easy, CURLOPT_ERRORBUFFER, transfer->error_buf, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_NOSIGNAL, 1L, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_PROTOCOLS_STR, "http,https", &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_UNRESTRICTED_AUTH, 0L, &opt_err);
-    // Never turn `user:password@` in a URL into Basic credentials.
-    ApplyOpt(raw_easy, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L, &opt_err);
-    // Redirects are not followed: a 3xx is delivered as an ordinary response.
-    ApplyOpt(raw_easy, CURLOPT_FOLLOWLOCATION, 0L, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_TCP_NODELAY, 1L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_BUFFERSIZE, 256L * 1024L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_UPLOAD_BUFFERSIZE, 256L * 1024L, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_CONNECTTIMEOUT_MS, 60000L, &opt_err);
-    ApplyOpt(raw_easy, CURLOPT_TIMEOUT_MS, 0L, &opt_err);
 
     ApplyOpt(raw_easy, CURLOPT_URL, op->url.c_str(), &opt_err);
     ApplyOpt(raw_easy, CURLOPT_PRIVATE, transfer.get(), &opt_err);
@@ -380,10 +406,6 @@ class CurlHttpEngine {
     ApplyOpt(raw_easy, CURLOPT_HEADERDATA, transfer.get(), &opt_err);
     ApplyOpt(raw_easy, CURLOPT_WRITEFUNCTION, OnCurlWrite, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_WRITEDATA, transfer.get(), &opt_err);
-
-    if (!op->proxy_url.empty()) {
-      ApplyOpt(raw_easy, CURLOPT_PROXY, op->proxy_url.c_str(), &opt_err);
-    }
 
     bool has_expect = HasHeaderIgnoreCase(op->request_headers, "Expect");
     bool has_transfer_encoding =

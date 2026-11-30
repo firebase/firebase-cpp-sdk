@@ -1135,6 +1135,8 @@ TEST(HttpTransportCurlTest, InvalidRequestsFailWithoutConnecting) {
        kNoRequestContent},
       {"URL rejected by libcurl", "GET", "http://127.0.0.1:99999/s3", "",
        kNoRequestContent},
+      {"URL with userinfo", "GET", "http://user:pass@127.0.0.1:" + port + "/s4",
+       "", kNoRequestContent},
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);

@@ -109,6 +109,97 @@ int64_t HttpWaitNextEventInternal(int32_t timeout_ms);
 // domain unload).
 void HttpWakeEventPumpInternal();
 
+// ---- WebSockets -----------------------------------------------------------
+//
+// WebSocket handles come from the same id space as HTTP operation handles and
+// their events arrive through `HttpWaitNextEventInternal`:
+//   4 = WebSocketOpen (the socket opened or failed)
+//   5 = WebSocketReceive (a message, a close, or a failure is available)
+//   6 = WebSocketSendSpace (the send queue has room again)
+// An event is posted only after the call that reported "pending", "nothing
+// buffered", or "queue full" armed it, and at most once per arming.
+// `HttpCancelAllRequestsInternal` also aborts every WebSocket.
+
+// Creates a WebSocket handle without connecting. `url` must use `ws://` or
+// `wss://`. `headers_packed` uses the `Name\tValue\n` form of
+// `HttpCreateRequestInternal`. `subprotocols` is a comma separated list, empty
+// for none. A handle is always returned; invalid arguments give a handle that
+// has already failed with error class InvalidRequest.
+int64_t WebSocketCreateInternal(const char* url, const char* headers_packed,
+                                const char* subprotocols,
+                                const char* proxy_url);
+
+// Starts connecting `handle`. Later calls do nothing.
+void WebSocketConnectInternal(int64_t handle);
+
+// Returns `1` once the socket has opened, `0` while connecting (arming a
+// WebSocketOpen event), or `-1` if it failed, was canceled, or is closed.
+int32_t WebSocketPollOpenInternal(int64_t handle);
+
+// Returns the subprotocol the server selected, or an empty string.
+std::string WebSocketGetSubprotocolInternal(int64_t handle);
+
+// Adds one fragment of a message; the message is sent once a fragment with
+// `end_of_message` arrives. `message_type` is `1` for text or `2` for binary
+// and is taken from the first fragment. Returns:
+//   `1`   accepted.
+//   `0`   the send queue is full (arming a WebSocketSendSpace event).
+//   `-1`  the socket is not open, a close was already requested, the arguments
+//         are invalid, or the message would exceed 16 MiB. In the last case
+//         the fragments collected so far are dropped and the socket stays
+//         usable.
+int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
+                                 void* data, int32_t length,
+                                 bool end_of_message);
+
+// Copies up to `max_length` bytes of the oldest received message. Returns:
+//   `>= 0`  `(bytes_copied << 8) | flags`; flag bit 0 = this was the end of
+//           the message, bit 1 = the message is binary (otherwise text). An
+//           empty message gives zero bytes with bit 0 set.
+//   `-2`    nothing is buffered (arming a WebSocketReceive event).
+//   `-3`    the socket closed cleanly; the close code and reason are
+//           available. Messages received before the close are returned first.
+//           Before `WebSocketCloseInternal` was called this is returned as
+//           soon as the peer's Close frame arrived; afterwards it is returned
+//           once the state is `4`.
+//   `-1`    the socket failed or was canceled (received messages are
+//           dropped), or the arguments are invalid.
+int64_t WebSocketTryReceiveInternal(int64_t handle, void* dest,
+                                    int32_t max_length);
+
+// Starts the closing handshake: the Close frame is sent after the messages
+// already queued, and no further message is accepted. When the peer closed
+// first this sends the reply; the transport does not reply on its own. `code`
+// `0` sends a Close frame without a status code. `reason` is cut to 123
+// bytes. Calling it again does nothing. On a socket that is still connecting
+// it cancels the socket.
+void WebSocketCloseInternal(int64_t handle, int32_t code, const char* reason);
+
+// Returns `0` connecting, `1` open, `2` close requested locally, `3` close
+// received from the peer, `4` closed (handshake finished and connection
+// gone), or `5` failed or canceled (also for an unknown handle).
+int32_t WebSocketGetStateInternal(int64_t handle);
+
+// Return the status code and reason of the peer's Close frame: `0` and empty
+// until it arrives, `1005` if it carried no status code.
+int32_t WebSocketGetCloseCodeInternal(int64_t handle);
+std::string WebSocketGetCloseReasonInternal(int64_t handle);
+
+// Return the failure message and the error class (same values as
+// `HttpGetErrorClassInternal`) for `handle`.
+std::string WebSocketGetErrorInternal(int64_t handle);
+int32_t WebSocketGetErrorClassInternal(int64_t handle);
+
+// Drops the connection at once without a closing handshake and wakes every
+// armed waiter.
+void WebSocketCancelInternal(int64_t handle);
+
+// Forgets `handle`. A socket that is not closed yet is canceled first, so its
+// connection is dropped without a closing handshake; a Close frame requested
+// with `WebSocketCloseInternal` but not yet sent may never be sent. Safe on a
+// handle that is already closed, failed, or canceled.
+void WebSocketDestroyInternal(int64_t handle);
+
 }  // namespace firebase
 
 #endif  // FIREBASE_APP_HTTP_HTTP_BRIDGE_H_
