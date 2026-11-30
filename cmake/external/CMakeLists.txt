@@ -34,6 +34,14 @@ if (${FIREBASE_EXTERNAL_PLATFORM} STREQUAL "DESKTOP")
   include(zlib)
 endif()
 
+# The Android native HTTP transport (app/http) links libcurl and its own
+# BoringSSL statically. The platform is quoted because the NDK toolchain
+# defines a variable named ANDROID, which if() would otherwise dereference.
+if ("${FIREBASE_EXTERNAL_PLATFORM}" STREQUAL "ANDROID")
+  include(boringssl_android)
+  include(curl)
+endif()
+
 # Support files for the test framework.
 if(FIREBASE_CPP_BUILD_TESTS OR FIREBASE_CPP_BUILD_STUB_TESTS)
   include(googletest)

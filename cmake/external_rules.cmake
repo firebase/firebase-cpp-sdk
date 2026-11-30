@@ -47,6 +47,7 @@ function(download_external_sources)
     endif()
   endfunction()
   check_use_local_directory(BORINGSSL)
+  check_use_local_directory(BORINGSSL_ANDROID)
   check_use_local_directory(CURL)
   check_use_local_directory(FLATBUFFERS)
   check_use_local_directory(ZLIB)
@@ -78,6 +79,7 @@ function(download_external_sources)
       -DFIREBASE_DOWNLOAD_DIR=${FIREBASE_DOWNLOAD_DIR}
       -DFIREBASE_EXTERNAL_PLATFORM=${external_platform}
       -DDOWNLOAD_BORINGSSL=${DOWNLOAD_BORINGSSL}
+      -DDOWNLOAD_BORINGSSL_ANDROID=${DOWNLOAD_BORINGSSL_ANDROID}
       -DDOWNLOAD_CURL=${DOWNLOAD_CURL}
       -DDOWNLOAD_FLATBUFFERS=${DOWNLOAD_FLATBUFFERS}
       -DDOWNLOAD_GOOGLETEST=${FIREBASE_DOWNLOAD_GTEST}
@@ -269,6 +271,90 @@ function(build_external_dependencies)
       file(INSTALL "${OPENSSL_SSL_LIBRARY}" DESTINATION "${OPENSSL_ROOT_DIR}")
     endif()
   endif()
+endfunction()
+
+# Builds, at configure time, the BoringSSL that the Android native HTTP
+# transport (app/http) links statically through libcurl. It has to exist before
+# libcurl is configured, because libcurl's configure checks link against it.
+# Sets BORINGSSL_ANDROID_SOURCE_DIR and BORINGSSL_ANDROID_BINARY_DIR in the
+# caller's scope.
+function(build_android_boringssl)
+  if(NOT EXISTS "${BORINGSSL_ANDROID_SOURCE_DIR}")
+    set(BORINGSSL_ANDROID_SOURCE_DIR
+        "${PROJECT_BINARY_DIR}/external/src/boringssl_android")
+  endif()
+  if(NOT EXISTS "${BORINGSSL_ANDROID_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "BoringSSL for the Android HTTP transport was not "
+        "downloaded to ${BORINGSSL_ANDROID_SOURCE_DIR}. See "
+        "${PROJECT_BINARY_DIR}/external/output_cmake_build.txt")
+  endif()
+  set(BORINGSSL_ANDROID_BINARY_DIR
+      "${PROJECT_BINARY_DIR}/external/src/boringssl_android-build")
+  file(MAKE_DIRECTORY "${BORINGSSL_ANDROID_BINARY_DIR}")
+
+  # As in build_external_dependencies, drop the environment of the current
+  # build so it cannot leak into the sub-build.
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+    set(ENV_COMMAND "")
+  else()
+    set(ENV_COMMAND env -i PATH=$ENV{PATH} HOME=$ENV{HOME})
+  endif()
+
+  # Always an optimized build, whatever the SDK's build type is: unoptimized
+  # cryptography is far slower. Symbols are hidden so that the shared library
+  # the transport is linked into does not export them.
+  execute_process(
+    COMMAND
+      ${ENV_COMMAND} ${CMAKE_COMMAND}
+      -G ${CMAKE_GENERATOR}
+      -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+      -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+      -DANDROID_ABI=${ANDROID_ABI}
+      -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+      -DANDROID_STL=${ANDROID_STL}
+      -DCMAKE_BUILD_TYPE=Release
+      -DBUILD_SHARED_LIBS=OFF
+      -DBUILD_TESTING=OFF
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      -DCMAKE_C_VISIBILITY_PRESET=hidden
+      -DCMAKE_CXX_VISIBILITY_PRESET=hidden
+      -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON
+      ${BORINGSSL_ANDROID_SOURCE_DIR}
+    WORKING_DIRECTORY ${BORINGSSL_ANDROID_BINARY_DIR}
+    OUTPUT_FILE ${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt
+    ERROR_FILE ${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt
+    RESULT_VARIABLE boringssl_configure_status
+  )
+  if(NOT boringssl_configure_status EQUAL 0)
+    message(FATAL_ERROR "Android BoringSSL configure failed "
+        "(${boringssl_configure_status}). See "
+        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt")
+  endif()
+
+  # Run the build in parallel if we know how.
+  if(CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+    set(cmake_build_args -- -j)
+  endif()
+
+  execute_process(
+    COMMAND
+      ${ENV_COMMAND} ${CMAKE_COMMAND} --build . --target ssl crypto
+      ${cmake_build_args}
+    WORKING_DIRECTORY ${BORINGSSL_ANDROID_BINARY_DIR}
+    OUTPUT_FILE ${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt
+    ERROR_FILE ${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt
+    RESULT_VARIABLE boringssl_build_status
+  )
+  if(NOT boringssl_build_status EQUAL 0)
+    message(FATAL_ERROR "Android BoringSSL build failed "
+        "(${boringssl_build_status}). See "
+        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt")
+  endif()
+
+  set(BORINGSSL_ANDROID_SOURCE_DIR "${BORINGSSL_ANDROID_SOURCE_DIR}"
+      PARENT_SCOPE)
+  set(BORINGSSL_ANDROID_BINARY_DIR "${BORINGSSL_ANDROID_BINARY_DIR}"
+      PARENT_SCOPE)
 endfunction()
 
 # Populates directory variables for the given name to the location that name

@@ -62,10 +62,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__ANDROID__)
-#include <jni.h>
-#endif  // defined(__ANDROID__)
-
 #include "app/http/http_bridge.h"
 
 namespace firebase {
@@ -234,16 +230,8 @@ void CancelAllOperations();
 // `HttpWaitNextEventInternal`.
 void PostCompletionEvent(int64_t handle, HttpEventKind kind);
 
-// Platform-specific entry point implemented in
-// `http_transport_{curl,apple,android}`.
+// Platform-specific entry point implemented in `http_transport_{curl,apple}`.
 void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op);
-
-#if defined(__ANDROID__)
-// Optionally registers the process `JavaVM*` early (e.g., from `JNI_OnLoad`).
-// If not called explicitly, the Android backend falls back to resolving the
-// active `JavaVM*` from `firebase::util::GetJNIEnvFromApp()`.
-void SetAndroidJavaVM(JavaVM* vm);
-#endif  // defined(__ANDROID__)
 
 // Case-insensitive ASCII equality helper shared by platform backends.
 bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b);

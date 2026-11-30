@@ -27,7 +27,16 @@ set(http_transport_SRCS
     websocket_common.cc)
 
 if(ANDROID)
-  list(APPEND http_transport_SRCS http_transport_android.cc)
+  # firebase_rest_lib is not built for Android, so the two libcurl helpers the
+  # curl backend shares with it are compiled into this library directly.
+  list(APPEND http_transport_SRCS
+      http_transport_curl.cc
+      http_transport_curl_internal.h
+      http_transport_curl_android.cc
+      http_transport_curl_platform.h
+      websocket_curl.cc
+      ${FIREBASE_CPP_SDK_ROOT_DIR}/app/rest/curl/curl_handles.cc
+      ${FIREBASE_CPP_SDK_ROOT_DIR}/app/rest/curl/tls_policy.cc)
 elseif(IOS)
   list(APPEND http_transport_SRCS
       http_transport_apple.mm
@@ -62,7 +71,22 @@ target_link_libraries(firebase_http_transport
 )
 
 if(ANDROID)
-  # Android uses JNI HttpURLConnection directly via firebase_app's JNI helpers.
+  # libcurl and the BoringSSL it was built against (see the top-level
+  # CMakeLists.txt) are linked statically into whatever links this library.
+  target_include_directories(firebase_http_transport
+    PRIVATE
+      ${CURL_SOURCE_DIR}/include
+  )
+  target_compile_definitions(firebase_http_transport
+    PRIVATE
+      FIREBASE_HTTP_BUNDLED_BORINGSSL=1
+  )
+  target_link_libraries(firebase_http_transport
+    PRIVATE
+      libcurl
+      OpenSSL::SSL
+      OpenSSL::Crypto
+  )
 elseif(IOS)
   set_source_files_properties(http_transport_apple.mm websocket_apple.mm
     PROPERTIES COMPILE_OPTIONS "-fobjc-arc"

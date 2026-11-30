@@ -31,6 +31,9 @@
 
 #include "app/http/http_transport.h"
 #include "app/http/http_transport_curl_internal.h"
+#if defined(__ANDROID__)
+#include "app/http/http_transport_curl_platform.h"
+#endif  // defined(__ANDROID__)
 #include "app/rest/curl/curl_handles.h"
 #include "app/rest/curl/tls_policy.h"
 #include "curl/curl.h"
@@ -117,6 +120,18 @@ std::optional<CurlSetupError> ApplyCurlConnectionOptions(
   if (tls_rc != CURLE_OK) {
     return CurlSetupError{kHttpErrorOther, curl_easy_strerror(tls_rc)};
   }
+#if defined(__ANDROID__)
+  // Key-exchange groups and the system trust store for the bundled BoringSSL.
+  // Without trusted roots the connection fails here; it never connects
+  // unverified.
+  CURLcode android_tls_rc = ApplyAndroidTlsSettings(easy);
+  if (android_tls_rc == CURLE_SSL_CACERT_BADFILE) {
+    return CurlSetupError{kHttpErrorCertificate, kAndroidNoTrustedRootsError};
+  }
+  if (android_tls_rc != CURLE_OK) {
+    return CurlSetupError{kHttpErrorOther, curl_easy_strerror(android_tls_rc)};
+  }
+#endif  // defined(__ANDROID__)
 
   CURLcode opt_err = CURLE_OK;
   ApplyOpt(easy, CURLOPT_NOSIGNAL, 1L, &opt_err);
