@@ -14,39 +14,36 @@
  * limitations under the License.
  */
 
-// Cross-platform streaming HTTP transport backed by platform-native stacks:
-//   - Desktop (Linux / macOS / Windows): libcurl multi-handle (sharing
-//     `firebase_rest_lib`'s TLS policy and ref-counted curl initialization).
-//   - Apple mobile (iOS / tvOS): ARC NSURLSession with bound-stream uploads.
-//   - Android: JNI HttpURLConnection on a bounded worker thread pool.
+// Cross-platform streaming HTTP transport:
+//   - Desktop (Linux / macOS / Windows) and Android: libcurl multi-handle
+//     (sharing `firebase_rest_lib`'s TLS policy and ref-counted curl
+//     initialization).
+//   - Apple mobile (iOS / tvOS): NSURLSession with bound-stream uploads.
 //
-// Streaming and platform behavioral guarantees:
-//   - Bounded backpressure in both directions (`kMaxRequestBufferBytes` upload
-//     pipe, `kMaxResponseBufferBytes` download buffer) and immediate
-//     incremental delivery for Server-Sent Events (SSE) on all three backends.
-//   - Desktop (libcurl) and Apple (NSURLSession) stream request uploads and
-//     response downloads concurrently (full-duplex). Android's
-//     `HttpURLConnection` is half-duplex (streams the request body before
-//     reading response headers), and on upload write failure it still reads and
-//     delivers an early HTTP 4xx/5xx response when the server sent one.
-//   - Uniform redirect and credential policy across all three backends:
-//     up to `kMaxRedirects`, RFC 3986 relative resolution (percent-encoding
-//     spaces in path/query/fragment), rejection of non-HTTP(S) targets,
-//     URL userinfo, and `https` -> `http` downgrades, 301/302/303 method
-//     rewrite to `GET` (keeping `GET` and `HEAD`), rejection of non-replayable
-//     streamed request bodies across 307/308, and cross-origin stripping of
-//     `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Firebase-AppCheck`,
-//     `x-goog-api-key`, and `Host`.
-//   - Connect timeout: Desktop (libcurl) and Android (`HttpURLConnection`)
-//     enforce a 60-second connect timeout. Apple (`NSURLSession`) does not
-//     expose a connect-only timeout separate from idle read timeout, so it
-//     relies on the OS TCP connect timeout while keeping
-//     `timeoutIntervalForRequest` high so idle SSE streams are not terminated.
-//   - Response headers and reason phrases: Desktop and Android return the
-//     server-sent reason phrase and preserve duplicate response headers as
-//     separate entries. Apple's `NSHTTPURLResponse` does not expose raw
-//     HTTP/1.1 reason phrases or unmerged header lists, so Apple returns
-//     canonical RFC 9110 English reason phrases (falling back to
+// Behavior shared by both backends:
+//   - Bounded buffering in both directions (`kMaxRequestBufferBytes` upload
+//     pipe, `kMaxResponseBufferBytes` download buffer), with response bytes
+//     delivered as they arrive (for example Server-Sent Events).
+//   - The request body upload and the response download are streamed at the
+//     same time.
+//   - Redirects are not followed. A 3xx response is delivered like any other
+//     response, with its status, its headers (including `Location`), and its
+//     body; the caller decides whether to send another request.
+//   - When a backend stops sending the request body because the server
+//     responded early, the response is still delivered and
+//     `HttpTryWriteRequestBodyInternal` returns `kHttpWriteClosed`.
+//
+// Differences between the backends:
+//   - Connect timeout: libcurl enforces a 60-second connect timeout.
+//     `NSURLSession` does not expose a connect-only timeout separate from the
+//     idle read timeout, so the Apple backend relies on the OS TCP connect
+//     timeout while keeping `timeoutIntervalForRequest` high so idle SSE
+//     streams are not terminated.
+//   - Response headers and reason phrases: libcurl returns the server-sent
+//     reason phrase and preserves duplicate response headers as separate
+//     entries. Apple's `NSHTTPURLResponse` does not expose raw HTTP/1.1 reason
+//     phrases or unmerged header lists, so the Apple backend returns canonical
+//     RFC 9110 English reason phrases (falling back to
 //     `localizedStringForStatusCode:`) and coalesces duplicate response headers
 //     per `NSHTTPURLResponse.allHeaderFields`.
 
@@ -61,7 +58,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -90,10 +86,16 @@ enum HttpEventKind : int32_t {
 enum HttpErrorClass : int32_t {
   kHttpErrorNone = 0,
   kHttpErrorCanceled = 1,
+  // DNS, refused, reset, unreachable, TLS handshake or record failure, or a
+  // connection dropped mid-transfer.
   kHttpErrorConnect = 2,
-  kHttpErrorTls = 3,
+  // The peer certificate or host name verification failed.
+  kHttpErrorCertificate = 3,
   kHttpErrorTimeout = 4,
   kHttpErrorOther = 5,
+  // Rejected before any network I/O: bad header, method, URL scheme, content
+  // length, or proxy URL.
+  kHttpErrorInvalidRequest = 6,
 };
 
 // Bounded buffer limits per in-flight operation to preserve socket-level
@@ -102,9 +104,6 @@ inline constexpr size_t kMaxRequestBufferBytes = 256 * 1024;
 inline constexpr size_t kLowWaterRequestBytes = 128 * 1024;
 inline constexpr size_t kMaxResponseBufferBytes = 2 * 1024 * 1024;
 inline constexpr size_t kLowWaterResponseBytes = 1 * 1024 * 1024;
-
-// Maximum number of HTTP redirects followed per operation across all backends.
-inline constexpr int kMaxRedirects = 10;
 
 // Special content_length sentinel indicating no request body is attached.
 inline constexpr int64_t kNoRequestContent = -2;
@@ -115,6 +114,11 @@ inline constexpr int64_t kChunkedRequestContent = -1;
 inline constexpr int32_t kHttpReadWouldBlock = -2;
 inline constexpr int32_t kHttpReadErrorOrCanceled = -1;
 
+// Return code from `HttpTryWriteRequestBodyInternal` when the transport
+// stopped consuming the request body (early response, or the response already
+// completed). Not an error.
+inline constexpr int32_t kHttpWriteClosed = -2;
+
 struct ByteChunk {
   std::vector<uint8_t> data;
   size_t offset = 0;
@@ -122,7 +126,7 @@ struct ByteChunk {
   size_t remaining() const { return data.size() - offset; }
 };
 
-// Request parameters used when creating an `HttpOperation` from C++ directly.
+// Request parameters for `CreateOperation`.
 struct HttpRequestOptions {
   std::string method = "GET";
   std::string url;
@@ -186,9 +190,11 @@ struct HttpOperation {
       std::vector<std::pair<std::string, std::string>> headers);
 
   // Called by the platform backend when it stops consuming request body bytes
-  // (for example on an early 4xx response or a 301-303 redirect to GET) so a
-  // caller blocked in `HttpTryWriteRequestBodyInternal` wakes promptly without
-  // failing the response.
+  // before the caller finished writing them (for example after an early error
+  // response). Wakes a caller waiting for pipe space; later writes return
+  // `kHttpWriteClosed` without failing the response. The backend must still
+  // call `CommitResponseHeaders`, `MarkResponseComplete`, or `MarkFailed`
+  // afterwards.
   void MarkRequestWriteClosed();
 
   // Called by the platform backend as response body bytes arrive.
@@ -210,8 +216,10 @@ struct HttpOperation {
   size_t PopRequestBytes(uint8_t* dest, size_t max_bytes, bool* out_eof);
 };
 
-// C++17 registry entry points backing both direct C++ callers and the flat
-// SWIG bridge in `http_bridge.h`.
+// Registry entry points behind the flat bridge in `http_bridge.h`.
+// `CreateOperation` always returns a handle; an operation whose method,
+// headers, or content length are invalid is created already failed with
+// `kHttpErrorInvalidRequest`.
 int64_t CreateOperation(HttpRequestOptions options);
 std::shared_ptr<HttpOperation> FindOperation(int64_t handle);
 void StartOperation(int64_t handle);
@@ -240,6 +248,9 @@ bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b);
 // Trims leading and trailing ASCII whitespace.
 std::string_view TrimAsciiWhitespace(std::string_view s);
 
+// Validates an RFC 9110 HTTP method (non-empty `tchar` token).
+bool IsValidHttpMethod(std::string_view method);
+
 // Validates an RFC 9110 HTTP header field-name (non-empty `tchar` token).
 bool IsValidHeaderName(std::string_view name);
 
@@ -247,47 +258,17 @@ bool IsValidHeaderName(std::string_view name);
 // control characters).
 bool IsValidHeaderValue(std::string_view value);
 
-// Parses `Name\tValue\n` (or `Name: Value\n`) header lines into ordered pairs,
-// preserving duplicate header names. Returns false if any line contains CR,
-// LF, NUL, an invalid header token name, or an invalid header value.
+// Parses `Name\tValue\n` header lines into ordered pairs, preserving duplicate
+// header names. Returns false if any line lacks the tab separator or contains
+// CR, LF, NUL, an invalid header token name, or an invalid header value.
 bool TryParsePackedHeaders(
     std::string_view packed,
     std::vector<std::pair<std::string, std::string>>* out);
 
-// Convenience wrapper returning parsed headers, or an empty vector if invalid.
-std::vector<std::pair<std::string, std::string>> ParsePackedHeaders(
-    std::string_view packed);
-
-struct UrlOrigin {
-  std::string scheme;
-  std::string host;
-  int port = 0;
-};
-
-// Parses scheme (`http` or `https` only), lowercased host, and effective port
-// (`80` / `443` when omitted) from an absolute HTTP(S) URL. Rejects URLs whose
-// authority contains userinfo (`@`), backslashes, whitespace, or controls.
-std::optional<UrlOrigin> ParseUrlOrigin(std::string_view url);
-
+// Returns true if `url` starts with `http://` or `https://` (ASCII
+// case-insensitive), has at least one character after the scheme, and contains
+// no control characters or whitespace. Does not otherwise parse the URL.
 bool IsHttpOrHttpsUrl(std::string_view url);
-bool IsHttpsUrl(std::string_view url);
-bool IsSameOrigin(std::string_view url_a, std::string_view url_b);
-
-// Returns true for headers that must never be forwarded across a cross-origin
-// redirect (`Authorization`, `Proxy-Authorization`, `Cookie`,
-// `X-Firebase-AppCheck`, `x-goog-api-key`).
-bool IsSensitiveRedirectHeader(std::string_view header_name);
-
-// Resolves an HTTP `Location` header against `current_url`, rejecting
-// non-HTTP(S) schemes, userinfo, and `https` -> `http` scheme downgrades, and
-// percent-encoding ASCII spaces in the path/query/fragment so all backends
-// behave identically.
-std::optional<std::string> ResolveRedirectUrl(std::string_view current_url,
-                                              std::string_view location);
-
-// Parses `[http[s]://]host[:port][/...]` into `(host, port)` for proxy setup.
-std::optional<std::pair<std::string, int>> ParseProxyHostPort(
-    std::string_view proxy_url);
 
 }  // namespace http
 }  // namespace firebase

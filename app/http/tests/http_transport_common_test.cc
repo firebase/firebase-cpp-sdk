@@ -31,146 +31,45 @@ namespace firebase {
 namespace http {
 namespace {
 
-TEST(HttpTransportCommonTest, ParseUrlOriginStandardAndDefaults) {
-  auto https = ParseUrlOrigin("HTTPS://FireBaseStorage.GoogleAPIs.com/v0/b/x");
-  ASSERT_TRUE(https.has_value());
-  EXPECT_EQ(https->scheme, "https");
-  EXPECT_EQ(https->host, "firebasestorage.googleapis.com");
-  EXPECT_EQ(https->port, 443);
-
-  auto http = ParseUrlOrigin("http://localhost/foo?bar=1");
-  ASSERT_TRUE(http.has_value());
-  EXPECT_EQ(http->scheme, "http");
-  EXPECT_EQ(http->host, "localhost");
-  EXPECT_EQ(http->port, 80);
-
-  auto explicit_port = ParseUrlOrigin("http://127.0.0.1:5001/proj/us/fn");
-  ASSERT_TRUE(explicit_port.has_value());
-  EXPECT_EQ(explicit_port->scheme, "http");
-  EXPECT_EQ(explicit_port->host, "127.0.0.1");
-  EXPECT_EQ(explicit_port->port, 5001);
-
-  auto ipv6 = ParseUrlOrigin("https://[::1]:8443/path");
-  ASSERT_TRUE(ipv6.has_value());
-  EXPECT_EQ(ipv6->host, "[::1]");
-  EXPECT_EQ(ipv6->port, 8443);
-}
-
-TEST(HttpTransportCommonTest, ParseUrlOriginRejectsUnsafeInputs) {
-  EXPECT_FALSE(ParseUrlOrigin("").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("file:///etc/passwd").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("ftp://example.com/a").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://evil.com\\@trusted.com/p").has_value());
-  // Userinfo must be rejected (S1) because parsers disagree on multiple `@`.
-  EXPECT_FALSE(ParseUrlOrigin("https://user:pass@Example.COM/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://a@b@c.example.com/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://@example.com/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://bad host/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://example.com:0/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://example.com:70000/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://example.com:abc/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://[::1/p").has_value());
-  EXPECT_FALSE(ParseUrlOrigin("https://[]/p").has_value());
-}
-
-TEST(HttpTransportCommonTest, IsSameOriginComparesNormalizedTuples) {
+TEST(HttpTransportCommonTest, IsHttpOrHttpsUrlChecksSchemeOnly) {
+  EXPECT_TRUE(IsHttpOrHttpsUrl("http://localhost/foo?bar=1"));
   EXPECT_TRUE(
-      IsSameOrigin("https://Example.COM/a", "HTTPS://example.com:443/b"));
-  EXPECT_TRUE(IsSameOrigin("http://localhost/a", "http://localhost:80/b"));
-  EXPECT_FALSE(IsSameOrigin("https://example.com/a", "http://example.com/a"));
+      IsHttpOrHttpsUrl("HTTPS://FireBaseStorage.GoogleAPIs.com/v0/b/x"));
+  EXPECT_TRUE(IsHttpOrHttpsUrl("HtTp://127.0.0.1:5001/proj/us/fn"));
+  EXPECT_TRUE(IsHttpOrHttpsUrl("https://[::1]:8443/path"));
+  EXPECT_TRUE(IsHttpOrHttpsUrl("http://x"));
+
+  EXPECT_FALSE(IsHttpOrHttpsUrl(""));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("https://"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("file:///etc/passwd"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("ftp://example.com/a"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("httpx://example.com/a"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http:/example.com/a"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("example.com/a"));
+  // Whitespace and control characters are rejected anywhere in the URL.
+  EXPECT_FALSE(IsHttpOrHttpsUrl(" http://example.com/a"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://example.com/a "));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://example.com/a b"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://example.com/a\tb"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://example.com/a\r\nHost: other"));
+  EXPECT_FALSE(IsHttpOrHttpsUrl("http://example.com/a\x7f"));
   EXPECT_FALSE(
-      IsSameOrigin("http://127.0.0.1:8080/a", "http://127.0.0.1:8081/a"));
-  EXPECT_FALSE(
-      IsSameOrigin("https://a.example.com/", "https://b.example.com/"));
-  EXPECT_FALSE(IsSameOrigin("not-a-url", "https://example.com/"));
+      IsHttpOrHttpsUrl(std::string_view("http://example.com/a\0b", 22)));
 }
 
-TEST(HttpTransportCommonTest, SensitiveRedirectHeadersMatchCaseInsensitively) {
-  EXPECT_TRUE(IsSensitiveRedirectHeader("Authorization"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("authorization"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("Proxy-Authorization"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("Cookie"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("cookie"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("X-Firebase-AppCheck"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("x-firebase-appcheck"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("x-goog-api-key"));
-  EXPECT_TRUE(IsSensitiveRedirectHeader("X-Goog-Api-Key"));
-  EXPECT_FALSE(IsSensitiveRedirectHeader("Content-Type"));
-  EXPECT_FALSE(IsSensitiveRedirectHeader("X-Custom-Header"));
-}
+TEST(HttpTransportCommonTest, IsValidHttpMethodRequiresToken) {
+  EXPECT_TRUE(IsValidHttpMethod("GET"));
+  EXPECT_TRUE(IsValidHttpMethod("PATCH"));
+  EXPECT_TRUE(IsValidHttpMethod("M-SEARCH"));
+  EXPECT_TRUE(IsValidHttpMethod("get"));
 
-TEST(HttpTransportCommonTest, ResolveRedirectUrlRfc3986Forms) {
-  const std::string base =
-      "https://storage.example.com/v0/b/my-bucket/o?a=1#frag";
-
-  EXPECT_EQ(ResolveRedirectUrl(base, "https://cdn.example.com/file"),
-            "https://cdn.example.com/file");
-  EXPECT_EQ(ResolveRedirectUrl(base, "//cdn.example.com/file"),
-            "https://cdn.example.com/file");
-  EXPECT_EQ(ResolveRedirectUrl(base, "/new/path?x=2"),
-            "https://storage.example.com/new/path?x=2");
-  EXPECT_EQ(ResolveRedirectUrl(base, "?next=1"),
-            "https://storage.example.com/v0/b/my-bucket/o?next=1");
-  EXPECT_EQ(ResolveRedirectUrl(base, "#other"),
-            "https://storage.example.com/v0/b/my-bucket/o?a=1#other");
-  EXPECT_EQ(ResolveRedirectUrl(base, "sibling.bin"),
-            "https://storage.example.com/v0/b/my-bucket/sibling.bin");
-  EXPECT_EQ(ResolveRedirectUrl(base, "next?redir=http://ignored.example/x"),
-            "https://storage.example.com/v0/b/my-bucket/next?redir=http://"
-            "ignored.example/x");
-  // Spaces in path/query are percent-encoded (C3).
-  EXPECT_EQ(ResolveRedirectUrl(base, "/my folder/file name.txt?q=a b"),
-            "https://storage.example.com/my%20folder/file%20name.txt?q=a%20b");
-}
-
-TEST(HttpTransportCommonTest, ResolveRedirectUrlBlocksDowngradesAndConfusion) {
-  const std::string https_base = "https://example.com/a/b";
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "http://example.com/a/b").has_value());
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "file:///etc/passwd").has_value());
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "data:text/plain,hi").has_value());
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "javascript:alert(1)").has_value());
-  EXPECT_FALSE(ResolveRedirectUrl(https_base, "\\\\evil.com/x").has_value());
-  EXPECT_FALSE(ResolveRedirectUrl(https_base, "/\\evil.com/x").has_value());
-  EXPECT_FALSE(ResolveRedirectUrl(https_base, "/bad\r\nHeader: 1").has_value());
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "https://user:pass@example.com/x")
-          .has_value());
-  EXPECT_FALSE(
-      ResolveRedirectUrl(https_base, "https://bad host/x").has_value());
-  EXPECT_FALSE(ResolveRedirectUrl(https_base, "").has_value());
-  EXPECT_FALSE(ResolveRedirectUrl(https_base, ":no-scheme").has_value());
-
-  // HTTP -> HTTP and HTTP -> HTTPS are both allowed.
-  EXPECT_EQ(ResolveRedirectUrl("http://127.0.0.1:8080/a", "/b"),
-            "http://127.0.0.1:8080/b");
-  EXPECT_EQ(
-      ResolveRedirectUrl("http://127.0.0.1:8080/a", "https://example.com/b"),
-      "https://example.com/b");
-}
-
-TEST(HttpTransportCommonTest, ParseProxyHostPort) {
-  auto p1 = ParseProxyHostPort("http://127.0.0.1:8888");
-  ASSERT_TRUE(p1.has_value());
-  EXPECT_EQ(p1->first, "127.0.0.1");
-  EXPECT_EQ(p1->second, 8888);
-
-  auto p2 = ParseProxyHostPort("proxy.local:3128");
-  ASSERT_TRUE(p2.has_value());
-  EXPECT_EQ(p2->first, "proxy.local");
-  EXPECT_EQ(p2->second, 3128);
-
-  auto p3 = ParseProxyHostPort("http://[::1]:8080/");
-  ASSERT_TRUE(p3.has_value());
-  EXPECT_EQ(p3->first, "::1");
-  EXPECT_EQ(p3->second, 8080);
-
-  EXPECT_FALSE(ParseProxyHostPort("").has_value());
-  EXPECT_FALSE(ParseProxyHostPort("socks5://127.0.0.1:1080").has_value());
-  EXPECT_FALSE(ParseProxyHostPort("http://user:pass@proxy:8080").has_value());
+  EXPECT_FALSE(IsValidHttpMethod(""));
+  EXPECT_FALSE(IsValidHttpMethod("GE T"));
+  EXPECT_FALSE(IsValidHttpMethod("GET\r\n"));
+  EXPECT_FALSE(IsValidHttpMethod("GET/1"));
+  EXPECT_FALSE(IsValidHttpMethod("G:ET"));
+  EXPECT_FALSE(IsValidHttpMethod(std::string_view("GET\0", 4)));
 }
 
 TEST(HttpTransportCommonTest, ParsePackedHeadersPreservesDuplicates) {
@@ -179,7 +78,7 @@ TEST(HttpTransportCommonTest, ParsePackedHeadersPreservesDuplicates) {
       "Authorization\tBearer tok\n"
       "X-Multi\tfirst\r\n"
       "X-Multi\tsecond\n"
-      "Content-Type: application/json\n",
+      "Content-Type\tapplication/json\n",
       &headers));
   ASSERT_EQ(headers.size(), 4u);
   EXPECT_EQ(headers[0], std::make_pair(std::string("Authorization"),
@@ -190,6 +89,11 @@ TEST(HttpTransportCommonTest, ParsePackedHeadersPreservesDuplicates) {
             std::make_pair(std::string("X-Multi"), std::string("second")));
   EXPECT_EQ(headers[3], std::make_pair(std::string("Content-Type"),
                                        std::string("application/json")));
+
+  // The separator is a tab; `Name: Value` lines are not accepted.
+  EXPECT_FALSE(
+      TryParsePackedHeaders("Content-Type: application/json\n", &headers));
+  EXPECT_TRUE(headers.empty());
 }
 
 TEST(HttpTransportCommonTest, HeaderValidationRejectsCrLfNulAndBadTokens) {
@@ -215,22 +119,39 @@ TEST(HttpTransportCommonTest, HeaderValidationRejectsCrLfNulAndBadTokens) {
   EXPECT_FALSE(TryParsePackedHeaders("Bad Name\tval\n", &out));
   EXPECT_FALSE(TryParsePackedHeaders("X-Foo\tbar\nno-separator-line\n", &out));
 
-  // Direct C++ CreateOperation also rejects CR/LF in header values.
+  // CreateOperation also rejects CR/LF in header values.
   HttpRequestOptions opts;
   opts.method = "GET";
   opts.url = "http://127.0.0.1:80/test";
   opts.headers.emplace_back("X-Test", "val\r\nInjected: 1");
   int64_t h = CreateOperation(std::move(opts));
   EXPECT_EQ(HttpPollResponseHeadersInternal(h), -1);
-  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorOther);
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorInvalidRequest);
   HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCommonTest, CreateOperationRejectsInvalidMethod) {
+  HttpRequestOptions opts;
+  opts.method = "GET\r\nX-Injected: 1";
+  opts.url = "http://127.0.0.1:80/method";
+  int64_t h = CreateOperation(std::move(opts));
+  EXPECT_EQ(HttpPollResponseHeadersInternal(h), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorInvalidRequest);
+  EXPECT_EQ(HttpGetErrorInternal(h), "Invalid HTTP request method.");
+  HttpDestroyRequestInternal(h);
+
+  int64_t bridged = HttpCreateRequestInternal(
+      "PO ST", "http://127.0.0.1:80/bridged-method", "", "", kNoRequestContent);
+  EXPECT_EQ(HttpPollResponseHeadersInternal(bridged), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(bridged), kHttpErrorInvalidRequest);
+  HttpDestroyRequestInternal(bridged);
 }
 
 TEST(HttpTransportCommonTest, InvalidReadWriteArgsAndContentLength) {
   int64_t bad_len = HttpCreateRequestInternal(
       "POST", "http://127.0.0.1:80/bad-len", "", "", -3);
   EXPECT_EQ(HttpPollResponseHeadersInternal(bad_len), -1);
-  EXPECT_EQ(HttpGetErrorClassInternal(bad_len), kHttpErrorOther);
+  EXPECT_EQ(HttpGetErrorClassInternal(bad_len), kHttpErrorInvalidRequest);
   EXPECT_FALSE(HttpGetErrorInternal(bad_len).empty());
   HttpDestroyRequestInternal(bad_len);
 
@@ -264,8 +185,8 @@ TEST(HttpTransportCommonTest, ErrorClassAndCancelAllOperations) {
 
   auto op1 = FindOperation(h1);
   ASSERT_NE(op1, nullptr);
-  op1->MarkFailed("certificate verify failed", kHttpErrorTls);
-  EXPECT_EQ(HttpGetErrorClassInternal(h1), kHttpErrorTls);
+  op1->MarkFailed("certificate verify failed", kHttpErrorCertificate);
+  EXPECT_EQ(HttpGetErrorClassInternal(h1), kHttpErrorCertificate);
 
   HttpCancelRequestInternal(h2);
   EXPECT_EQ(HttpGetErrorClassInternal(h2), kHttpErrorCanceled);
@@ -384,13 +305,86 @@ TEST(HttpTransportCommonTest, MarkResponseCompleteWakesBlockedUploader) {
   op->CommitResponseHeaders(413, "Payload Too Large", {});
   op->MarkResponseComplete();
 
-  // Completion queue must wake the armed uploader and subsequent writes fail
-  // immediately instead of blocking forever.
+  // Completion queue must wake the armed uploader and subsequent writes report
+  // the closed write side immediately instead of blocking forever.
   int64_t ev = HttpWaitNextEventInternal(1000);
   EXPECT_EQ(ev >> 8, handle);
   EXPECT_EQ(static_cast<HttpEventKind>(ev & 0xFF),
             kHttpEventRequestSpaceAvailable);
-  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 64), -1);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 64),
+            kHttpWriteClosed);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 0),
+            kHttpWriteClosed);
+  EXPECT_EQ(HttpGetErrorClassInternal(handle), kHttpErrorNone);
+
+  HttpDestroyRequestInternal(handle);
+}
+
+TEST(HttpTransportCommonTest, MarkRequestWriteClosedWakesBlockedUploader) {
+  while (HttpWaitNextEventInternal(0) != 0) {
+  }
+  int64_t handle = HttpCreateRequestInternal(
+      "PUT", "http://127.0.0.1:80/early-429", "", "",
+      static_cast<int64_t>(kMaxRequestBufferBytes * 3));
+  ASSERT_GT(handle, 0);
+  auto op = FindOperation(handle);
+  ASSERT_NE(op, nullptr);
+
+  std::vector<uint8_t> chunk(kMaxRequestBufferBytes + 2048, 0xDD);
+  int32_t accepted = HttpTryWriteRequestBodyInternal(
+      handle, chunk.data(), static_cast<int32_t>(chunk.size()));
+  EXPECT_EQ(static_cast<size_t>(accepted), kMaxRequestBufferBytes);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 32), 0);
+
+  // The backend stops consuming the body while the response is still open.
+  op->CommitResponseHeaders(429, "Too Many Requests", {});
+  op->MarkRequestWriteClosed();
+
+  int64_t ev = HttpWaitNextEventInternal(1000);
+  EXPECT_EQ(ev >> 8, handle);
+  EXPECT_EQ(static_cast<HttpEventKind>(ev & 0xFF),
+            kHttpEventRequestSpaceAvailable);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 32),
+            kHttpWriteClosed);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 0),
+            kHttpWriteClosed);
+
+  // Finishing the body is a no-op once the write side is closed.
+  HttpFinishRequestBodyInternal(handle);
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    EXPECT_FALSE(op->req_eof);
+  }
+  EXPECT_EQ(HttpPollResponseHeadersInternal(handle), 429);
+  EXPECT_EQ(HttpGetErrorClassInternal(handle), kHttpErrorNone);
+
+  // A later failure takes precedence over the closed write side.
+  op->MarkFailed("connection reset", kHttpErrorConnect);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, chunk.data(), 32), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(handle), kHttpErrorConnect);
+
+  HttpDestroyRequestInternal(handle);
+}
+
+TEST(HttpTransportCommonTest, WriteAfterCancelReturnsError) {
+  int64_t handle =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/canceled-upload",
+                                "", "", kChunkedRequestContent);
+  ASSERT_GT(handle, 0);
+  auto op = FindOperation(handle);
+  ASSERT_NE(op, nullptr);
+
+  uint8_t bytes[48] = {};
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, bytes, sizeof(bytes)),
+            static_cast<int32_t>(sizeof(bytes)));
+
+  // Cancellation takes precedence over a completed response.
+  op->CommitResponseHeaders(200, "OK", {});
+  op->MarkResponseComplete();
+  HttpCancelRequestInternal(handle);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, bytes, sizeof(bytes)), -1);
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, bytes, 0), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(handle), kHttpErrorCanceled);
 
   HttpDestroyRequestInternal(handle);
 }

@@ -50,22 +50,6 @@ bool HasHeaderIgnoreCase(
   return false;
 }
 
-std::string_view FindHeaderValueIgnoreCase(
-    const std::vector<std::pair<std::string, std::string>>& headers,
-    std::string_view target) {
-  for (const auto& kv : headers) {
-    if (AsciiEqualsIgnoreCase(kv.first, target)) {
-      return kv.second;
-    }
-  }
-  return {};
-}
-
-bool IsRedirectStatus(int32_t status) {
-  return status == 301 || status == 302 || status == 303 || status == 307 ||
-         status == 308;
-}
-
 bool AppendSList(::firebase::rest::curl::UniqueSList* list, const char* line) {
   curl_slist* next = curl_slist_append(list->get(), line);
   if (next == nullptr) {
@@ -83,22 +67,18 @@ HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
   switch (code) {
     case CURLE_OPERATION_TIMEDOUT:
       return kHttpErrorTimeout;
-    case CURLE_SSL_CONNECT_ERROR:
+    // The peer certificate or host name was rejected, or the local trust or
+    // client certificate configuration is unusable.
     case CURLE_PEER_FAILED_VERIFICATION:
-    case CURLE_SSL_ENGINE_NOTFOUND:
-    case CURLE_SSL_ENGINE_SETFAILED:
-    case CURLE_SSL_CERTPROBLEM:
-    case CURLE_SSL_CIPHER:
     case CURLE_SSL_CACERT_BADFILE:
-    case CURLE_SSL_SHUTDOWN_FAILED:
     case CURLE_SSL_CRL_BADFILE:
     case CURLE_SSL_ISSUER_ERROR:
     case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
     case CURLE_SSL_INVALIDCERTSTATUS:
-    case CURLE_USE_SSL_FAILED:
-    case CURLE_SSL_ENGINE_INITFAILED:
+    case CURLE_SSL_CERTPROBLEM:
     case CURLE_SSL_CLIENTCERT:
-      return kHttpErrorTls;
+      return kHttpErrorCertificate;
+    // Name resolution, TCP, and TLS handshake or record failures.
     case CURLE_COULDNT_RESOLVE_PROXY:
     case CURLE_COULDNT_RESOLVE_HOST:
     case CURLE_COULDNT_CONNECT:
@@ -107,7 +87,19 @@ HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
     case CURLE_RECV_ERROR:
     case CURLE_PARTIAL_FILE:
     case CURLE_INTERFACE_FAILED:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_SSL_CIPHER:
+    case CURLE_USE_SSL_FAILED:
+    case CURLE_SSL_SHUTDOWN_FAILED:
+    case CURLE_SSL_ENGINE_NOTFOUND:
+    case CURLE_SSL_ENGINE_SETFAILED:
+    case CURLE_SSL_ENGINE_INITFAILED:
       return kHttpErrorConnect;
+    // libcurl rejected the URL before opening a connection (malformed, or
+    // carrying userinfo, which CURLOPT_DISALLOW_USERNAME_IN_URL refuses).
+    case CURLE_URL_MALFORMAT:
+    case CURLE_LOGIN_DENIED:
+      return kHttpErrorInvalidRequest;
     default:
       return kHttpErrorOther;
   }
@@ -121,17 +113,8 @@ struct CurlTransfer {
   bool upload_paused = false;
   bool download_paused = false;
   bool headers_committed = false;
-
-  std::string current_url;
-  std::string active_method;
-  std::vector<std::pair<std::string, std::string>> active_headers;
-  int64_t active_content_length = kNoRequestContent;
-  int redirect_count = 0;
-
-  std::string redirect_url;
-  int32_t redirect_status = 0;
-  size_t redirect_body_drained = 0;
-  std::string redirect_blocked_error;
+  // True while the request body pipe still feeds this transfer.
+  bool request_body_open = false;
 
   int32_t staged_status = 0;
   std::string staged_reason;
@@ -154,11 +137,6 @@ size_t OnCurlHeader(char* buffer, size_t size, size_t nitems, void* userdata) {
   if (transfer == nullptr || transfer->op->IsCanceled()) {
     return 0;
   }
-  if (!transfer->redirect_url.empty()) {
-    // Ignore any trailing headers (e.g. chunked trailers) on a 3xx redirect
-    // response whose Location has already been captured.
-    return total;
-  }
 
   std::string_view line(buffer, total);
   while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
@@ -167,29 +145,14 @@ size_t OnCurlHeader(char* buffer, size_t size, size_t nitems, void* userdata) {
 
   if (line.empty()) {
     if (transfer->staged_status >= 200) {
-      std::string_view location =
-          FindHeaderValueIgnoreCase(transfer->staged_headers, "Location");
-      if (IsRedirectStatus(transfer->staged_status) && !location.empty()) {
-        auto resolved = ResolveRedirectUrl(transfer->current_url, location);
-        if (!resolved ||
-            (IsHttpsUrl(transfer->op->url) && !IsHttpsUrl(*resolved))) {
-          transfer->redirect_blocked_error =
-              "Blocked unsafe or scheme-downgraded HTTP redirect.";
-          return 0;
-        }
-        // Route all HTTP redirects manually through HandleRedirect so
-        // 301/302/303 -> GET rewrites (clearing CURLOPT_UPLOAD and
-        // CURLOPT_CUSTOMREQUEST), kMaxRedirects, and cross-origin sensitive
-        // header stripping match Android and Apple identically.
-        transfer->redirect_url = std::move(*resolved);
-        transfer->redirect_status = transfer->staged_status;
-        if (transfer->active_content_length != kNoRequestContent &&
-            transfer->active_content_length != 0) {
-          return 0;
-        }
-        return total;
-      }
       transfer->CommitStagedHeadersIfNeeded();
+      if (transfer->staged_status >= 300 && transfer->request_body_open) {
+        // libcurl stops sending the request body once a final status >= 300
+        // arrives (CURLOPT_KEEP_SENDING_ON_ERROR is off), so wake a writer
+        // waiting for pipe space. The headers are already committed.
+        transfer->request_body_open = false;
+        transfer->op->MarkRequestWriteClosed();
+      }
     }
     return total;
   }
@@ -237,16 +200,6 @@ size_t OnCurlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
   if (transfer == nullptr || transfer->op->IsCanceled()) {
     return 0;
   }
-  if (!transfer->redirect_url.empty()) {
-    // Drain small 3xx bodies so keep-alive connections remain pooled in
-    // multi_, capping at 64 KiB so oversized redirect bodies abort promptly.
-    constexpr size_t kMaxRedirectBodyDrainBytes = 64 * 1024;
-    transfer->redirect_body_drained += total;
-    if (transfer->redirect_body_drained > kMaxRedirectBodyDrainBytes) {
-      return 0;
-    }
-    return total;
-  }
   transfer->CommitStagedHeadersIfNeeded();
   if (total == 0) {
     return 0;
@@ -272,6 +225,13 @@ size_t OnCurlRead(char* buffer, size_t size, size_t nitems, void* userdata) {
   }
   if (cap == 0) {
     return 0;
+  }
+  if (!transfer->request_body_open) {
+    // The pipe was closed after an early response. libcurl may still ask for
+    // bytes while it reads a response marked `Connection: close`; ending the
+    // body here would fail a fixed-length upload, so stay paused instead.
+    transfer->upload_paused = true;
+    return CURL_READFUNC_PAUSE;
   }
 
   bool eof = false;
@@ -363,27 +323,20 @@ class CurlHttpEngine {
   }
 
   std::unique_ptr<CurlTransfer> BuildTransfer(
-      const std::shared_ptr<HttpOperation>& op, std::string target_url,
-      std::string method,
-      std::vector<std::pair<std::string, std::string>> request_headers,
-      int64_t content_length, int redirect_count) {
-    if (!IsHttpOrHttpsUrl(target_url)) {
+      const std::shared_ptr<HttpOperation>& op) {
+    if (!IsHttpOrHttpsUrl(op->url)) {
       op->MarkFailed("Unsupported URI scheme; only http and https are allowed.",
-                     kHttpErrorOther);
+                     kHttpErrorInvalidRequest);
       return nullptr;
     }
 
-    if (!op->proxy_url.empty() && !ParseProxyHostPort(op->proxy_url)) {
-      op->MarkFailed("Invalid or unsupported proxy URL.", kHttpErrorOther);
-      return nullptr;
-    }
-
-    bool is_get = AsciiEqualsIgnoreCase(method, "GET");
-    bool is_head = AsciiEqualsIgnoreCase(method, "HEAD");
+    const int64_t content_length = op->content_length;
+    bool is_get = AsciiEqualsIgnoreCase(op->method, "GET");
+    bool is_head = AsciiEqualsIgnoreCase(op->method, "HEAD");
     if ((is_get || is_head) &&
         (content_length > 0 || content_length == kChunkedRequestContent)) {
       op->MarkFailed("GET and HEAD requests cannot send a request body.",
-                     kHttpErrorOther);
+                     kHttpErrorInvalidRequest);
       return nullptr;
     }
 
@@ -396,17 +349,12 @@ class CurlHttpEngine {
 
     CURLcode tls_rc = ::firebase::rest::curl::ApplyTlsPolicy(easy.get());
     if (tls_rc != CURLE_OK) {
-      op->MarkFailed(curl_easy_strerror(tls_rc), kHttpErrorTls);
+      op->MarkFailed(curl_easy_strerror(tls_rc), kHttpErrorCertificate);
       return nullptr;
     }
 
     auto transfer = std::make_unique<CurlTransfer>();
     transfer->op = op;
-    transfer->current_url = std::move(target_url);
-    transfer->active_method = std::move(method);
-    transfer->active_headers = std::move(request_headers);
-    transfer->active_content_length = content_length;
-    transfer->redirect_count = redirect_count;
     transfer->error_buf[0] = '\0';
 
     CURL* raw_easy = easy.get();
@@ -415,9 +363,9 @@ class CurlHttpEngine {
     ApplyOpt(raw_easy, CURLOPT_NOSIGNAL, 1L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_PROTOCOLS_STR, "http,https", &opt_err);
     ApplyOpt(raw_easy, CURLOPT_UNRESTRICTED_AUTH, 0L, &opt_err);
-    // Redirects are followed manually via HandleRedirect so method rewrites,
-    // redirect limits, HTTPS downgrade blocking, and cross-origin header
-    // stripping stay consistent with Android and Apple.
+    // Never turn `user:password@` in a URL into Basic credentials.
+    ApplyOpt(raw_easy, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L, &opt_err);
+    // Redirects are not followed: a 3xx is delivered as an ordinary response.
     ApplyOpt(raw_easy, CURLOPT_FOLLOWLOCATION, 0L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_TCP_NODELAY, 1L, &opt_err);
@@ -426,7 +374,7 @@ class CurlHttpEngine {
     ApplyOpt(raw_easy, CURLOPT_CONNECTTIMEOUT_MS, 60000L, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_TIMEOUT_MS, 0L, &opt_err);
 
-    ApplyOpt(raw_easy, CURLOPT_URL, transfer->current_url.c_str(), &opt_err);
+    ApplyOpt(raw_easy, CURLOPT_URL, op->url.c_str(), &opt_err);
     ApplyOpt(raw_easy, CURLOPT_PRIVATE, transfer.get(), &opt_err);
     ApplyOpt(raw_easy, CURLOPT_HEADERFUNCTION, OnCurlHeader, &opt_err);
     ApplyOpt(raw_easy, CURLOPT_HEADERDATA, transfer.get(), &opt_err);
@@ -437,14 +385,14 @@ class CurlHttpEngine {
       ApplyOpt(raw_easy, CURLOPT_PROXY, op->proxy_url.c_str(), &opt_err);
     }
 
-    bool has_expect = HasHeaderIgnoreCase(transfer->active_headers, "Expect");
+    bool has_expect = HasHeaderIgnoreCase(op->request_headers, "Expect");
     bool has_transfer_encoding =
-        HasHeaderIgnoreCase(transfer->active_headers, "Transfer-Encoding");
+        HasHeaderIgnoreCase(op->request_headers, "Transfer-Encoding");
     bool has_content_length =
-        HasHeaderIgnoreCase(transfer->active_headers, "Content-Length");
+        HasHeaderIgnoreCase(op->request_headers, "Content-Length");
 
     ::firebase::rest::curl::UniqueSList header_list;
-    for (const auto& kv : transfer->active_headers) {
+    for (const auto& kv : op->request_headers) {
       std::string line;
       line.reserve(kv.first.size() + kv.second.size() + 2);
       line.append(kv.first);
@@ -473,12 +421,11 @@ class CurlHttpEngine {
       } else if (is_get) {
         ApplyOpt(raw_easy, CURLOPT_HTTPGET, 1L, &opt_err);
       } else {
-        ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST,
-                 transfer->active_method.c_str(), &opt_err);
+        ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST, op->method.c_str(), &opt_err);
         if (!has_content_length &&
-            (AsciiEqualsIgnoreCase(transfer->active_method, "POST") ||
-             AsciiEqualsIgnoreCase(transfer->active_method, "PUT") ||
-             AsciiEqualsIgnoreCase(transfer->active_method, "PATCH"))) {
+            (AsciiEqualsIgnoreCase(op->method, "POST") ||
+             AsciiEqualsIgnoreCase(op->method, "PUT") ||
+             AsciiEqualsIgnoreCase(op->method, "PATCH"))) {
           if (!AppendSList(&header_list, "Content-Length: 0")) {
             op->MarkFailed("Out of memory building request headers.",
                            kHttpErrorOther);
@@ -487,9 +434,9 @@ class CurlHttpEngine {
         }
       }
     } else {
+      transfer->request_body_open = true;
       ApplyOpt(raw_easy, CURLOPT_UPLOAD, 1L, &opt_err);
-      ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST, transfer->active_method.c_str(),
-               &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST, op->method.c_str(), &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READFUNCTION, OnCurlRead, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READDATA, transfer.get(), &opt_err);
       if (content_length >= 0) {
@@ -571,9 +518,7 @@ class CurlHttpEngine {
                          kHttpErrorOther);
           continue;
         }
-        auto transfer =
-            BuildTransfer(op, op->url, op->method, op->request_headers,
-                          op->content_length, 0);
+        auto transfer = BuildTransfer(op);
         if (!transfer) {
           continue;
         }
@@ -619,7 +564,6 @@ class CurlHttpEngine {
         continue;
       }
 
-      bool added_redirect = false;
       int msgs_left = 0;
       while (CURLMsg* msg = curl_multi_info_read(multi_.get(), &msgs_left)) {
         if (msg->msg != CURLMSG_DONE) {
@@ -649,14 +593,7 @@ class CurlHttpEngine {
         }
 
         if (!owned_transfer->op->IsCanceled()) {
-          if (!owned_transfer->redirect_blocked_error.empty()) {
-            owned_transfer->op->MarkFailed(
-                owned_transfer->redirect_blocked_error, kHttpErrorOther);
-          } else if (!owned_transfer->redirect_url.empty()) {
-            if (HandleRedirect(std::move(owned_transfer))) {
-              added_redirect = true;
-            }
-          } else if (result == CURLE_OK) {
+          if (result == CURLE_OK) {
             if (!owned_transfer->headers_committed) {
               long code = 0;  // NOLINT
               curl_easy_getinfo(owned_transfer->easy.get(),
@@ -677,13 +614,6 @@ class CurlHttpEngine {
         }
       }
 
-      if (added_redirect) {
-        // Drive newly added redirect handles immediately with
-        // curl_multi_perform rather than sleeping up to 1000 ms in
-        // curl_multi_poll first.
-        continue;
-      }
-
       if (!active_.empty()) {
         int numfds = 0;
         CURLMcode poll_rc =
@@ -693,67 +623,6 @@ class CurlHttpEngine {
         }
       }
     }
-  }
-
-  bool HandleRedirect(std::unique_ptr<CurlTransfer> prev) {
-    if (!prev) {
-      return false;
-    }
-    auto op = prev->op;
-    if (prev->redirect_count >= kMaxRedirects) {
-      op->MarkFailed("Maximum HTTP redirects exceeded.", kHttpErrorOther);
-      return false;
-    }
-
-    int32_t status = prev->redirect_status;
-    std::string next_method = prev->active_method;
-    int64_t next_content_len = prev->active_content_length;
-    if ((status == 301 || status == 302 || status == 303) &&
-        !AsciiEqualsIgnoreCase(next_method, "GET") &&
-        !AsciiEqualsIgnoreCase(next_method, "HEAD")) {
-      next_method = "GET";
-      next_content_len = kNoRequestContent;
-      op->MarkRequestWriteClosed();
-    } else if (status == 303 && AsciiEqualsIgnoreCase(next_method, "HEAD")) {
-      next_content_len = kNoRequestContent;
-    } else if (next_content_len != kNoRequestContent && next_content_len != 0) {
-      op->MarkFailed("Cannot replay streamed request body across redirect.",
-                     kHttpErrorOther);
-      return false;
-    }
-
-    bool same_origin = IsSameOrigin(op->url, prev->redirect_url) &&
-                       IsSameOrigin(prev->current_url, prev->redirect_url);
-    std::vector<std::pair<std::string, std::string>> filtered;
-    filtered.reserve(prev->active_headers.size());
-    for (const auto& kv : prev->active_headers) {
-      if (!same_origin && (IsSensitiveRedirectHeader(kv.first) ||
-                           AsciiEqualsIgnoreCase(kv.first, "Host"))) {
-        continue;
-      }
-      if (next_content_len == kNoRequestContent &&
-          (AsciiEqualsIgnoreCase(kv.first, "Content-Type") ||
-           AsciiEqualsIgnoreCase(kv.first, "Content-Length") ||
-           AsciiEqualsIgnoreCase(kv.first, "Transfer-Encoding"))) {
-        continue;
-      }
-      filtered.push_back(kv);
-    }
-
-    auto next_transfer = BuildTransfer(
-        op, std::move(prev->redirect_url), std::move(next_method),
-        std::move(filtered), next_content_len, prev->redirect_count + 1);
-    if (!next_transfer) {
-      return false;
-    }
-    CURLMcode mc =
-        curl_multi_add_handle(multi_.get(), next_transfer->easy.get());
-    if (mc != CURLM_OK) {
-      op->MarkFailed(curl_multi_strerror(mc), kHttpErrorOther);
-      return false;
-    }
-    active_.emplace(op->id, std::move(next_transfer));
-    return true;
   }
 
   ::firebase::rest::curl::UniqueMulti multi_;

@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <unordered_map>
@@ -53,15 +52,6 @@ OperationRegistry& GetRegistry() {
 bool HasControlOrWhitespace(std::string_view s) {
   for (unsigned char ch : s) {
     if (ch <= 0x20 || ch == 0x7F) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool HasControlChars(std::string_view s) {
-  for (unsigned char ch : s) {
-    if (ch < 0x20 || ch == 0x7F) {
       return true;
     }
   }
@@ -174,6 +164,11 @@ bool IsValidHeaderName(std::string_view name) {
   return true;
 }
 
+bool IsValidHttpMethod(std::string_view method) {
+  // A method is a token, the same grammar as a header field-name.
+  return IsValidHeaderName(method);
+}
+
 bool IsValidHeaderValue(std::string_view value) {
   for (unsigned char ch : value) {
     if (ch == '\0' || ch == '\r' || ch == '\n' ||
@@ -214,9 +209,6 @@ bool TryParsePackedHeaders(
       return false;
     }
     size_t sep = line.find('\t');
-    if (sep == std::string_view::npos) {
-      sep = line.find(':');
-    }
     if (sep == std::string_view::npos || sep == 0) {
       out->clear();
       return false;
@@ -230,15 +222,6 @@ bool TryParsePackedHeaders(
     out->emplace_back(std::string(name), std::string(value));
   }
   return true;
-}
-
-std::vector<std::pair<std::string, std::string>> ParsePackedHeaders(
-    std::string_view packed) {
-  std::vector<std::pair<std::string, std::string>> result;
-  if (!TryParsePackedHeaders(packed, &result)) {
-    result.clear();
-  }
-  return result;
 }
 
 bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) {
@@ -266,243 +249,15 @@ std::string_view TrimAsciiWhitespace(std::string_view s) {
   return s;
 }
 
-std::optional<UrlOrigin> ParseUrlOrigin(std::string_view url) {
-  url = TrimAsciiWhitespace(url);
-  size_t scheme_end = url.find("://");
-  if (scheme_end == std::string_view::npos || scheme_end == 0) {
-    return std::nullopt;
-  }
-  std::string_view raw_scheme = url.substr(0, scheme_end);
-  int default_port = 0;
-  std::string norm_scheme;
-  if (AsciiEqualsIgnoreCase(raw_scheme, "http")) {
-    norm_scheme = "http";
-    default_port = 80;
-  } else if (AsciiEqualsIgnoreCase(raw_scheme, "https")) {
-    norm_scheme = "https";
-    default_port = 443;
-  } else {
-    return std::nullopt;
-  }
-
-  std::string_view rest = url.substr(scheme_end + 3);
-  size_t path_pos = rest.find_first_of("/?#");
-  std::string_view authority =
-      path_pos == std::string_view::npos ? rest : rest.substr(0, path_pos);
-  // Reject userinfo (`@`, where parsers disagree on first vs. last `@`),
-  // backslashes (which WHATWG/OkHttp treat as path delimiters, enabling
-  // `https://evil.com\@trusted.com` authority confusion), and control or
-  // whitespace characters inside authority.
-  if (authority.find('@') != std::string_view::npos ||
-      authority.find('\\') != std::string_view::npos ||
-      HasControlOrWhitespace(authority)) {
-    return std::nullopt;
-  }
-  if (authority.empty()) {
-    return std::nullopt;
-  }
-
-  std::string_view host_sv;
-  std::string_view port_sv;
-  if (authority.front() == '[') {
-    size_t close = authority.find(']');
-    if (close == std::string_view::npos || close <= 1) {
-      return std::nullopt;
-    }
-    host_sv = authority.substr(0, close + 1);
-    if (close + 1 < authority.size()) {
-      if (authority[close + 1] != ':') {
-        return std::nullopt;
-      }
-      port_sv = authority.substr(close + 2);
-    }
-  } else {
-    size_t colon = authority.rfind(':');
-    if (colon != std::string_view::npos) {
-      host_sv = authority.substr(0, colon);
-      port_sv = authority.substr(colon + 1);
-    } else {
-      host_sv = authority;
-    }
-    if (host_sv.find_first_of(":[]") != std::string_view::npos) {
-      return std::nullopt;
-    }
-  }
-  if (host_sv.empty()) {
-    return std::nullopt;
-  }
-
-  int port = default_port;
-  if (!port_sv.empty()) {
-    int parsed = 0;
-    auto [ptr, ec] = std::from_chars(port_sv.data(),
-                                     port_sv.data() + port_sv.size(), parsed);
-    if (ec != std::errc() || ptr != port_sv.data() + port_sv.size() ||
-        parsed <= 0 || parsed > 65535) {
-      return std::nullopt;
-    }
-    port = parsed;
-  }
-
-  std::string norm_host(host_sv.size(), '\0');
-  for (size_t i = 0; i < host_sv.size(); ++i) {
-    norm_host[i] =
-        static_cast<char>(std::tolower(static_cast<unsigned char>(host_sv[i])));
-  }
-
-  UrlOrigin out;
-  out.scheme = std::move(norm_scheme);
-  out.host = std::move(norm_host);
-  out.port = port;
-  return out;
-}
-
 bool IsHttpOrHttpsUrl(std::string_view url) {
-  return ParseUrlOrigin(url).has_value();
-}
-
-bool IsHttpsUrl(std::string_view url) {
-  auto origin = ParseUrlOrigin(url);
-  return origin.has_value() && origin->scheme == "https";
-}
-
-bool IsSameOrigin(std::string_view url_a, std::string_view url_b) {
-  auto a = ParseUrlOrigin(url_a);
-  auto b = ParseUrlOrigin(url_b);
-  if (!a || !b) {
-    return false;
-  }
-  return a->scheme == b->scheme && a->host == b->host && a->port == b->port;
-}
-
-bool IsSensitiveRedirectHeader(std::string_view header_name) {
-  return AsciiEqualsIgnoreCase(header_name, "Authorization") ||
-         AsciiEqualsIgnoreCase(header_name, "Proxy-Authorization") ||
-         AsciiEqualsIgnoreCase(header_name, "Cookie") ||
-         AsciiEqualsIgnoreCase(header_name, "X-Firebase-AppCheck") ||
-         AsciiEqualsIgnoreCase(header_name, "x-goog-api-key");
-}
-
-std::optional<std::string> ResolveRedirectUrl(std::string_view current_url,
-                                              std::string_view location) {
-  current_url = TrimAsciiWhitespace(current_url);
-  location = TrimAsciiWhitespace(location);
-  if (location.empty() || HasControlChars(location)) {
-    return std::nullopt;
-  }
-  // Reject leading backslashes or `/\` prefixes to prevent WHATWG/OkHttp
-  // scheme-relative authority confusion (`\/evil.com`, `/\evil.com`).
-  if (location.front() == '\\' ||
-      (location.size() >= 2 && location[0] == '/' && location[1] == '\\')) {
-    return std::nullopt;
-  }
-  auto base_origin = ParseUrlOrigin(current_url);
-  if (!base_origin) {
-    return std::nullopt;
-  }
-
-  // Detect an RFC 3986 leading URI scheme (`:` occurring before `/`, `\`, `?`,
-  // or `#`) so relative URLs containing `://` in query/fragment stay relative
-  // while non-HTTP(S) schemes like `data:`, `file:/...`, or `mailto:` are
-  // passed to `ParseUrlOrigin` and rejected.
-  size_t first_delim = location.find_first_of(":/\\?#");
-  if (first_delim == 0 && location[0] == ':') {
-    return std::nullopt;
-  }
-  bool has_scheme_prefix = first_delim != std::string_view::npos &&
-                           first_delim > 0 && location[first_delim] == ':';
-
-  std::string candidate;
-  if (has_scheme_prefix) {
-    candidate.assign(location.data(), location.size());
-  } else if (location.size() >= 2 && location[0] == '/' && location[1] == '/') {
-    candidate = base_origin->scheme + ":" + std::string(location);
-  } else {
-    size_t scheme_end = current_url.find("://");
-    size_t auth_start = scheme_end + 3;
-    size_t path_pos = current_url.find_first_of("/?#", auth_start);
-    std::string_view origin_prefix = path_pos == std::string_view::npos
-                                         ? current_url
-                                         : current_url.substr(0, path_pos);
-    std::string_view base_path = "/";
-    if (path_pos != std::string_view::npos && current_url[path_pos] == '/') {
-      size_t q_pos = current_url.find_first_of("?#", path_pos);
-      base_path = q_pos == std::string_view::npos
-                      ? current_url.substr(path_pos)
-                      : current_url.substr(path_pos, q_pos - path_pos);
-    }
-
-    if (location.front() == '/') {
-      candidate = std::string(origin_prefix) + std::string(location);
-    } else if (location.front() == '?') {
-      candidate = std::string(origin_prefix) + std::string(base_path) +
-                  std::string(location);
-    } else if (location.front() == '#') {
-      size_t frag_pos = current_url.find('#');
-      std::string_view without_frag = frag_pos == std::string_view::npos
-                                          ? current_url
-                                          : current_url.substr(0, frag_pos);
-      candidate = std::string(without_frag) + std::string(location);
-    } else {
-      size_t last_slash = base_path.rfind('/');
-      std::string_view dir = last_slash == std::string_view::npos
-                                 ? std::string_view("/")
-                                 : base_path.substr(0, last_slash + 1);
-      candidate =
-          std::string(origin_prefix) + std::string(dir) + std::string(location);
+  for (std::string_view scheme :
+       {std::string_view("http://"), std::string_view("https://")}) {
+    if (url.size() > scheme.size() &&
+        AsciiEqualsIgnoreCase(url.substr(0, scheme.size()), scheme)) {
+      return !HasControlOrWhitespace(url);
     }
   }
-
-  auto next_origin = ParseUrlOrigin(candidate);
-  if (!next_origin) {
-    return std::nullopt;
-  }
-  if (base_origin->scheme == "https" && next_origin->scheme != "https") {
-    return std::nullopt;
-  }
-
-  // Percent-encode ASCII spaces in the path/query/fragment so libcurl
-  // (`CURLOPT_URL`), NSURL, and java.net.URL all handle redirect targets
-  // containing spaces identically (spaces in the authority were already
-  // rejected by `ParseUrlOrigin` above).
-  if (candidate.find(' ') != std::string::npos) {
-    std::string encoded;
-    encoded.reserve(candidate.size() + 8);
-    for (char ch : candidate) {
-      if (ch == ' ') {
-        encoded.append("%20");
-      } else {
-        encoded.push_back(ch);
-      }
-    }
-    candidate = std::move(encoded);
-  }
-  return candidate;
-}
-
-std::optional<std::pair<std::string, int>> ParseProxyHostPort(
-    std::string_view proxy_url) {
-  proxy_url = TrimAsciiWhitespace(proxy_url);
-  if (proxy_url.empty()) {
-    return std::nullopt;
-  }
-  std::string normalized;
-  if (proxy_url.find("://") == std::string_view::npos) {
-    normalized = "http://" + std::string(proxy_url);
-    proxy_url = normalized;
-  }
-  auto origin = ParseUrlOrigin(proxy_url);
-  if (!origin) {
-    return std::nullopt;
-  }
-  std::string host = origin->host;
-  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-    host = host.substr(1, host.size() - 2);
-  }
-  if (host.empty()) {
-    return std::nullopt;
-  }
-  return std::make_pair(std::move(host), origin->port);
+  return false;
 }
 
 void PostCompletionEvent(int64_t handle, HttpEventKind kind) {
@@ -530,7 +285,9 @@ int64_t CreateOperation(HttpRequestOptions options) {
   }
 
   std::string validation_error;
-  if (op->content_length < kNoRequestContent) {
+  if (!IsValidHttpMethod(op->method)) {
+    validation_error = "Invalid HTTP request method.";
+  } else if (op->content_length < kNoRequestContent) {
     validation_error = "Invalid request content_length.";
   } else {
     for (const auto& kv : op->request_headers) {
@@ -550,7 +307,7 @@ int64_t CreateOperation(HttpRequestOptions options) {
     reg.operations.emplace(id, op);
   }
   if (!validation_error.empty()) {
-    op->MarkFailed(validation_error, kHttpErrorOther);
+    op->MarkFailed(validation_error, kHttpErrorInvalidRequest);
   }
   return id;
 }
@@ -811,7 +568,8 @@ int64_t HttpCreateRequestInternal(const char* method, const char* url,
   int64_t handle = http::CreateOperation(std::move(options));
   if (invalid_headers) {
     if (auto op = http::FindOperation(handle)) {
-      op->MarkFailed("Invalid HTTP request header.", http::kHttpErrorOther);
+      op->MarkFailed("Invalid HTTP request header.",
+                     http::kHttpErrorInvalidRequest);
     }
   }
   return handle;
@@ -830,9 +588,11 @@ int32_t HttpTryWriteRequestBodyInternal(int64_t handle, void* data,
   }
   if (length == 0) {
     std::lock_guard<std::mutex> lock(op->mutex);
-    if (op->failed || op->resp_eof || op->req_write_closed ||
-        op->IsCanceled()) {
+    if (op->failed || op->IsCanceled()) {
       return -1;
+    }
+    if (op->req_write_closed || op->resp_eof) {
+      return http::kHttpWriteClosed;
     }
     return 0;
   }
@@ -841,9 +601,11 @@ int32_t HttpTryWriteRequestBodyInternal(int64_t handle, void* data,
   int32_t to_write = 0;
   {
     std::lock_guard<std::mutex> lock(op->mutex);
-    if (op->failed || op->resp_eof || op->req_write_closed ||
-        op->IsCanceled()) {
+    if (op->failed || op->IsCanceled()) {
       return -1;
+    }
+    if (op->req_write_closed || op->resp_eof) {
+      return http::kHttpWriteClosed;
     }
     size_t available =
         op->req_buffered_bytes < http::kMaxRequestBufferBytes
@@ -880,6 +642,9 @@ void HttpFinishRequestBodyInternal(int64_t handle) {
   std::function<void()> notify_backend;
   {
     std::lock_guard<std::mutex> lock(op->mutex);
+    if (op->req_write_closed) {
+      return;
+    }
     op->req_eof = true;
     notify_backend = op->on_request_data_changed;
   }

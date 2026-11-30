@@ -44,12 +44,19 @@ int64_t HttpCreateRequestInternal(const char* method, const char* url,
 void HttpStartRequestInternal(int64_t handle);
 
 // Non-blocking write of up to `length` request body bytes into the bounded
-// upload pipe. Returns bytes accepted (`0` when full), or `-1` on failure,
-// invalid arguments, early server response, or cancellation.
+// upload pipe. Returns:
+//   `> 0` bytes accepted.
+//   `0`   the pipe is full (arming a request-space event).
+//   `-1`  the operation failed or was canceled, the handle is unknown, or the
+//         arguments are invalid.
+//   `-2`  the transport stopped consuming the request body because the server
+//         responded early or the response already completed. This is not an
+//         error: stop writing and wait for the response headers.
 int32_t HttpTryWriteRequestBodyInternal(int64_t handle, void* data,
                                         int32_t length);
 
-// Marks the end of the request body stream for `handle`.
+// Marks the end of the request body stream for `handle`. Does nothing once
+// the transport stopped consuming the request body.
 void HttpFinishRequestBodyInternal(int64_t handle);
 
 // Polls response header readiness. Returns HTTP status code (`> 0`) once
@@ -74,10 +81,13 @@ std::string HttpGetErrorInternal(int64_t handle);
 // Returns the structured error class for `handle`:
 //   0 = None
 //   1 = Canceled
-//   2 = Connect (DNS, refused, reset, unreachable, I/O abort)
-//   3 = TLS (certificate verification, handshake, SSL policy failure)
+//   2 = Connect (DNS, refused, reset, unreachable, TLS handshake or record
+//       failure, connection dropped mid-transfer)
+//   3 = Certificate (peer certificate or host name verification failed)
 //   4 = Timeout (connect or transfer timeout)
-//   5 = Other (invalid request/arguments, redirect policy, protocol, unknown)
+//   5 = Other (protocol error, unknown)
+//   6 = InvalidRequest (rejected before any network I/O: bad header, method,
+//       URL scheme, content length, or proxy URL)
 int32_t HttpGetErrorClassInternal(int64_t handle);
 
 // Cancels an in-flight HTTP operation immediately and wakes any armed waiters.
