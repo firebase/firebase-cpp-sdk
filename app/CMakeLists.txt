@@ -391,8 +391,11 @@ if (NOT ANDROID AND NOT IOS)
 endif()
 
 # Cross-platform native streaming HTTP transport (libcurl on desktop and
-# Android, NSURLSession on iOS/tvOS).
-add_subdirectory(http)
+# Android, NSURLSession on iOS/tvOS). On Android it brings in libcurl and
+# BoringSSL, so it is only built on request.
+if(NOT ANDROID OR FIREBASE_ANDROID_HTTP_CURL)
+  add_subdirectory(http)
+endif()
 
 if(FIREBASE_CPP_BUILD_TESTS)
   # Add the tests subdirectory
