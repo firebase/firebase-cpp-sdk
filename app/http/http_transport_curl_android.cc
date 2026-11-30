@@ -190,6 +190,11 @@ CURLcode TrustStore::ApplyTo(CURL* easy) {
   // CURLOPT_CAINFO_BLOB: libcurl parses a CA blob again for every new
   // connection (it only reuses the store it builds from a CA file or
   // directory), which here would mean every system certificate each time.
+  // Clear any default CA path/bundle so libcurl relies solely on UseTrustStore.
+  ApplyOpt(easy, CURLOPT_CAINFO, static_cast<const char*>(nullptr),
+           &first_error);
+  ApplyOpt(easy, CURLOPT_CAPATH, static_cast<const char*>(nullptr),
+           &first_error);
   ApplyOpt(easy, CURLOPT_SSL_CTX_FUNCTION, UseTrustStore, &first_error);
   ApplyOpt(easy, CURLOPT_SSL_CTX_DATA, store_, &first_error);
 

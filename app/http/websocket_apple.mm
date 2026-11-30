@@ -278,10 +278,13 @@ std::string FromNSString(NSString* ns) {
     if (out.kind == firebase::http::WebSocketOperation::Outgoing::kClose) {
       _localCloseSent = true;
       if (!_taskCompleted) {
-        // A Close frame without a status code cannot carry a reason.
-        NSURLSessionWebSocketCloseCode code = NSURLSessionWebSocketCloseCodeNoStatusReceived;
+        // RFC 6455 section 7.4.1 forbids sending 1005 (No Status Received) on
+        // the wire, and NSURLSessionWebSocketTask requires a wire-valid close
+        // code. Fall back to Normal Closure (1000) with no reason when the
+        // caller did not supply a wire-valid status code.
+        NSURLSessionWebSocketCloseCode code = NSURLSessionWebSocketCloseCodeNormalClosure;
         NSData* reason = nil;
-        if (out.close_code > 0) {
+        if (out.close_code > 0 && out.close_code != firebase::http::kWebSocketCloseNoStatus) {
           code = static_cast<NSURLSessionWebSocketCloseCode>(out.close_code);
           if (!out.close_reason.empty()) {
             reason = [NSData dataWithBytes:out.close_reason.data()
@@ -490,6 +493,10 @@ void StartPlatformWebSocket(const std::shared_ptr<WebSocketOperation>& ws) {
     if (![scheme isEqualToString:@"ws"] && ![scheme isEqualToString:@"wss"]) {
       ws->MarkFailed("Unsupported URI scheme; only ws and wss are allowed.",
                      kHttpErrorInvalidRequest);
+      return;
+    }
+    if (url.user != nil || url.password != nil) {
+      ws->MarkFailed("Request URL must not contain user information.", kHttpErrorInvalidRequest);
       return;
     }
 

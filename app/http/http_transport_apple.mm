@@ -834,6 +834,10 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
       op->MarkFailed("Invalid request URL.", kHttpErrorInvalidRequest);
       return;
     }
+    if (ns_url.user != nil || ns_url.password != nil) {
+      op->MarkFailed("Request URL must not contain user information.", kHttpErrorInvalidRequest);
+      return;
+    }
 
     // Validate proxy URL upfront and never silently fall back to direct.
     std::shared_ptr<AppleSessionSlot> slot;
