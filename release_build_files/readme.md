@@ -628,6 +628,8 @@ code.
       offline persistence cache as corrupted or null values.
     - Storage (Desktop): Fixed a crash when destroying a `Listener` that was
       never passed to a storage operation.
+    - App Check (Desktop): Fixed requests from any `App` other than the first
+      one created being sent without an App Check token.
 
 ### 14.2.0
 - Changes
