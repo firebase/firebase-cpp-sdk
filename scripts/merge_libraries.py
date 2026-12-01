@@ -258,20 +258,57 @@ def extract_archive(archive_file):
     run_command([FLAGS.binutils_ar_cmd, "x", archive_file], errors)
     return (file_list, errors)
   else:
-    # Duplicate filenames, so we must extract file by file and rename as we go.
-    file_counts = {}
-    output_file_list = []
+    # Duplicate filenames, so we can't extract everything at once (later
+    # copies would overwrite earlier ones). Instead, extract in rounds: in
+    # round N, extract the Nth copy of every filename that has at least N
+    # copies, then rename them to "N_filename" before the next round.
+    #
+    # Each "ar" invocation reads through the entire archive, so it's important
+    # to extract many files per invocation rather than one at a time; for
+    # large archives (e.g. a Windows Debug grpc.lib), extracting files
+    # individually took the better part of an hour.
+    file_counts = {}  # Preserves order of first appearance.
+    instance_numbers = []  # For each entry in file_list, which copy it is.
     for f in file_list:
-      file_counts[f] = file_counts[f] + 1 if f in file_counts else 1
+      file_counts[f] = file_counts.get(f, 0) + 1
+      instance_numbers.append(file_counts[f])
 
-      run_command(
-          [FLAGS.binutils_ar_cmd, "xN",
-           str(file_counts[f]), archive_file, f], errors)
-      new_f = os.path.join(
-          os.path.dirname(f), "%d_%s" % (file_counts[f], os.path.basename(f)))
-      os.rename(f, new_f)
-      output_file_list.append(new_f)
+    def renamed(f, n):
+      return os.path.join(os.path.dirname(f), "%d_%s" % (n, os.path.basename(f)))
+
+    for n in range(1, max(file_counts.values()) + 1):
+      names = [f for (f, count) in file_counts.items() if count >= n]
+      for chunk in _chunk_command_args(names):
+        run_command([FLAGS.binutils_ar_cmd, "xN", str(n), archive_file] + chunk,
+                    errors)
+      for f in names:
+        os.rename(f, renamed(f, n))
+    output_file_list = [renamed(f, n)
+                        for (f, n) in zip(file_list, instance_numbers)]
     return (output_file_list, errors)
+
+
+def _chunk_command_args(args, max_chars=32000):
+  """Split a list of command-line arguments into chunks of limited length.
+
+  Args:
+    args: List of arguments to split.
+    max_chars: Maximum total length of the arguments in each chunk.
+  Yields:
+    Lists of arguments, each with a total length of at most max_chars (or a
+    single argument, if that argument alone exceeds max_chars).
+  """
+  chunk = []
+  chunk_chars = 0
+  for arg in args:
+    if chunk and chunk_chars + len(arg) + 1 > max_chars:
+      yield chunk
+      chunk = []
+      chunk_chars = 0
+    chunk.append(arg)
+    chunk_chars += len(arg) + 1
+  if chunk:
+    yield chunk
 
 
 def list_objects_in_archive(archive_file):
@@ -960,6 +997,44 @@ def init_cache():
     _cache.update({"symbols": {}, "demangle": {}})
   if FLAGS.platform not in _cache["demangle"]:
     _cache["demangle"][FLAGS.platform] = {}
+  # _cache["namespaces"] is indexed by a key describing the libraries scanned
+  # (see namespaces_cache_key), and holds the namespaces found to hide.
+  _cache.setdefault("namespaces", {})
+  # _cache["cpp_renames"] is indexed by a key describing the namespaces being
+  # hidden (see cpp_renames_cache_key), then by C++ symbol, and holds the
+  # renamed symbol.
+  _cache.setdefault("cpp_renames", {})
+
+
+def namespaces_cache_key(library_paths):
+  """Key for caching the results of add_automatic_namespaces.
+
+  Within a single run of package.sh, the symbols in each library file are
+  cached by path, so the same set of libraries always produces the same set of
+  namespaces.
+
+  Args:
+    library_paths: Paths of all of the libraries being scanned.
+  Returns:
+    Hashable key.
+  """
+  return (FLAGS.platform,
+          tuple(sorted(set(os.path.abspath(p) for p in library_paths))),
+          tuple(sorted(FLAGS.ignore_cpp_namespaces)),
+          tuple(sorted(FLAGS.hide_cpp_namespaces)))
+
+
+def cpp_renames_cache_key():
+  """Key for caching the results of rename_symbol for C++ symbols.
+
+  rename_symbol's result for a C++ symbol depends only on the symbol itself
+  and the settings below, so it can be shared between runs of this script.
+
+  Returns:
+    Hashable key.
+  """
+  return (FLAGS.platform, FLAGS.rename_string, FLAGS.strict_cpp,
+          tuple(sorted(FLAGS.hide_cpp_namespaces)))
 
 
 def shutdown_cache():
@@ -1170,23 +1245,49 @@ def main(argv):
 
       # If we are set to scan for namespaces, do that now.
       if FLAGS.auto_hide_cpp_namespaces:
+        # Every product's merge (run by package.sh) scans the same set of
+        # libraries, so the namespaces found are the same each time. Compute
+        # them once and share them via the cache.
+        ns_key = namespaces_cache_key(
+            [p[1] for p in input_paths + additional_input_paths])
+        cached_namespaces = _cache["namespaces"].get(ns_key)
         demangle_misses_before = _demangle_cache_misses
         with timer.phase("find namespaces"):
-          add_automatic_namespaces(all_defined_symbols)
-        timer.log("Found %d namespaces to hide (%d symbols demangled)",
+          if cached_namespaces is not None:
+            FLAGS.hide_cpp_namespaces = list(cached_namespaces)
+          else:
+            add_automatic_namespaces(all_defined_symbols)
+            _cache["namespaces"][ns_key] = list(FLAGS.hide_cpp_namespaces)
+        timer.log("Found %d namespaces to hide (%s, %d symbols demangled)",
                   len(FLAGS.hide_cpp_namespaces),
+                  "cached" if cached_namespaces is not None else "not cached",
                   _demangle_cache_misses - demangle_misses_before)
 
+      # Likewise, renaming the C++ symbols is the same for every product,
+      # so cache the renamed symbols. Checking each symbol against every
+      # namespace is slow (minutes for a Windows Debug build).
+      cached_renames = _cache["cpp_renames"].setdefault(
+          cpp_renames_cache_key(), {})
       demangle_misses_before = _demangle_cache_misses
       num_cpp_symbols = 0
+      num_renames_cached = 0
       with timer.phase("compute C++ renames"):
         for symbol in cpp_symbols:
           if is_cpp_symbol(symbol):
             num_cpp_symbols += 1
-            rename_symbols.update(rename_symbol(symbol))
+            new_symbol = cached_renames.get(symbol)
+            if new_symbol is not None:
+              num_renames_cached += 1
+              rename_symbols[symbol] = new_symbol
+            else:
+              new_renames = rename_symbol(symbol)
+              rename_symbols.update(new_renames)
+              if symbol in new_renames:
+                cached_renames[symbol] = new_renames[symbol]
       timer.log("Checked %d C++ symbols against %d namespaces "
-                "(%d symbols demangled); %d total symbols to rename",
-                num_cpp_symbols, len(FLAGS.hide_cpp_namespaces),
+                "(%d cached, %d symbols demangled); %d total symbols to "
+                "rename", num_cpp_symbols, len(FLAGS.hide_cpp_namespaces),
+                num_renames_cached,
                 _demangle_cache_misses - demangle_misses_before,
                 len(rename_symbols))
       shutdown_demanglers()
