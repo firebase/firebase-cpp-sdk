@@ -167,6 +167,8 @@ struct CurlTransfer {
   bool headers_committed = false;
   // True while the request body pipe still feeds this transfer.
   bool request_body_open = false;
+  // Total request body bytes returned to libcurl from `OnCurlRead`.
+  uint64_t bytes_fed_to_curl = 0;
 
   int32_t staged_status = 0;
   std::string staged_reason;
@@ -290,6 +292,7 @@ size_t OnCurlRead(char* buffer, size_t size, size_t nitems, void* userdata) {
   size_t n = transfer->op->PopRequestBytes(reinterpret_cast<uint8_t*>(buffer),
                                            cap, &eof);
   if (n > 0) {
+    transfer->bytes_fed_to_curl += static_cast<uint64_t>(n);
     return n;
   }
   if (eof) {
@@ -652,11 +655,40 @@ class CurlHttpEngine {
       }
 
       if (!active_.empty()) {
+        // libcurl pauses socket writes (`Curl_xfer_pause_send`) whenever
+        // `OnCurlRead` returns `CURL_READFUNC_PAUSE`, even if bytes from an
+        // earlier read are still buffered in `data->req.sendbuf` after EAGAIN.
+        // While any paused upload still has unflushed bytes, poll briefly and
+        // bump it so `Curl_req_send_more` flushes `sendbuf` onto the wire.
+        std::vector<int64_t> stranded_uploads;
+        for (const auto& kv : active_) {
+          const CurlTransfer& t = *kv.second;
+          if (t.upload_paused && t.request_body_open &&
+              t.bytes_fed_to_curl > 0) {
+            curl_off_t sent = 0;
+            if (curl_easy_getinfo(t.easy.get(), CURLINFO_SIZE_UPLOAD_T,
+                                  &sent) == CURLE_OK &&
+                sent >= 0 &&
+                static_cast<uint64_t>(sent) < t.bytes_fed_to_curl) {
+              stranded_uploads.push_back(kv.first);
+            }
+          }
+        }
+        int poll_timeout_ms = stranded_uploads.empty() ? 1000 : 10;
         int numfds = 0;
-        CURLMcode poll_rc =
-            curl_multi_poll(multi_.get(), nullptr, 0, 1000, &numfds);
+        CURLMcode poll_rc = curl_multi_poll(multi_.get(), nullptr, 0,
+                                            poll_timeout_ms, &numfds);
         if (poll_rc != CURLM_OK) {
           FailAllActive(poll_rc);
+        } else {
+          for (int64_t id : stranded_uploads) {
+            auto it = active_.find(id);
+            if (it != active_.end() && it->second->upload_paused &&
+                it->second->request_body_open) {
+              it->second->upload_paused = false;
+              apply_pause_mask(*it->second);
+            }
+          }
         }
       }
     }
