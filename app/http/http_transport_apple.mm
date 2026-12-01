@@ -72,9 +72,81 @@ std::string ToLowerAscii(std::string_view s) {
   return out;
 }
 
+bool IsSecureTransportCertError(NSInteger code) {
+  // Exact OSStatus codes from <Security/SecBase.h> for server/client
+  // certificate and hostname verification failures (excludes TLS protocol,
+  // cipher negotiation, and handshake-alert failures which stay Connect).
+  switch (code) {
+    case -9807:  // errSSLXCertChainInvalid
+    case -9808:  // errSSLBadCert
+    case -9812:  // errSSLUnknownRootCert
+    case -9813:  // errSSLNoRootCert
+    case -9814:  // errSSLCertExpired
+    case -9815:  // errSSLCertNotYetValid
+    case -9825:  // errSSLPeerBadCert
+    case -9826:  // errSSLPeerUnsupportedCert
+    case -9827:  // errSSLPeerCertRevoked
+    case -9828:  // errSSLPeerCertExpired
+    case -9829:  // errSSLPeerCertUnknown
+    case -9831:  // errSSLPeerUnknownCA
+    case -9842:  // errSSLClientCertRequested
+    case -9843:  // errSSLHostNameMismatch
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 HttpErrorClass ClassifyNSError(NSError* error) {
+  // First walk the full error chain to detect certificate verification failures
+  // even when iOS NSURLSession / ATS wraps them inside a top-level
+  // NSURLErrorSecureConnectionFailed (-1200).
+  NSError* cert_scan = error;
+  for (int depth = 0; cert_scan != nil && depth < 6; ++depth) {
+    NSString* domain = cert_scan.domain;
+    NSInteger code = cert_scan.code;
+    if ([domain isEqualToString:NSURLErrorDomain]) {
+      switch (code) {
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorServerCertificateNotYetValid:
+        case NSURLErrorClientCertificateRejected:
+        case NSURLErrorClientCertificateRequired:
+          return kHttpErrorCertificate;
+        default:
+          break;
+      }
+    } else if ([domain isEqualToString:@"kCFErrorDomainCFNetwork"]) {
+      if (code <= -1201 && code >= -1206) {
+        return kHttpErrorCertificate;
+      }
+    } else if ([domain isEqualToString:NSOSStatusErrorDomain] &&
+               IsSecureTransportCertError(code)) {
+      return kHttpErrorCertificate;
+    }
+
+    if (cert_scan.userInfo[NSURLErrorFailingURLPeerTrustErrorKey] != nil) {
+      return kHttpErrorCertificate;
+    }
+    NSNumber* stream_domain = cert_scan.userInfo[@"_kCFStreamErrorDomainKey"];
+    NSNumber* stream_code = cert_scan.userInfo[@"_kCFStreamErrorCodeKey"];
+    if ([stream_domain isKindOfClass:[NSNumber class]] && stream_domain.integerValue == 3 &&
+        [stream_code isKindOfClass:[NSNumber class]] &&
+        IsSecureTransportCertError(stream_code.integerValue)) {
+      return kHttpErrorCertificate;
+    }
+
+    id underlying = cert_scan.userInfo[NSUnderlyingErrorKey];
+    if ([underlying isKindOfClass:[NSError class]]) {
+      cert_scan = static_cast<NSError*>(underlying);
+    } else {
+      break;
+    }
+  }
+
   NSError* current = error;
   for (int depth = 0; current != nil && depth < 6; ++depth) {
     NSString* domain = current.domain;
