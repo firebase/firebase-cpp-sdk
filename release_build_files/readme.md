@@ -626,6 +626,8 @@ code.
     - Database (Desktop): Fixed cached objects with priorities set (via
       `SetPriority()` or `SetValueAndPriority()`) being read back from the
       offline persistence cache as corrupted or null values.
+    - Firestore (Desktop): Fixed an assertion abort when `Auth::SignOut()`
+      races a Firestore token request.
     - Remote Config (Android): Fixed an out-of-bounds stack read when converting
       byte-array config values to `Variant` in `GetAll()`.
     - Storage (Desktop): Fixed a crash when destroying a `Listener` that was
