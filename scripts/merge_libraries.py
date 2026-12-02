@@ -354,6 +354,51 @@ def create_archive(output_archive_file, object_files, old_archive=None):
         errors)
 
 
+# Characters that replace_strings_in_archive patterns treat as wildcards.
+_NON_NAME_CHARS = re.compile(b"[^0-9a-zA-Z_]")
+
+
+def _build_trie_regex(patterns):
+  """Combine many patterns into one regex, factoring out common prefixes.
+
+  A plain alternation ("a|b|c|...") of hundreds of patterns makes the regex
+  engine try every alternative at every position. Sharing common prefixes in
+  a trie makes the combined regex fast enough to run over a large file.
+
+  Args:
+    patterns: List of bytes regexes, each consisting of literal [0-9a-zA-Z_]
+      characters and "." wildcards (as created for replace_strings_in_archive).
+  Returns:
+    Compiled regex that matches any of the patterns, preferring longer matches
+    when one pattern is a prefix of another.
+  """
+  trie = {}
+  for pattern in patterns:
+    node = trie
+    for i in range(len(pattern)):
+      node = node.setdefault(pattern[i:i + 1], {})
+    node[b""] = {}  # End of a pattern.
+
+  def build(node):
+    alternatives = [char + build(child)
+                    for (char, child) in sorted(node.items()) if char]
+    if not alternatives:
+      return b""
+    if len(alternatives) == 1:
+      joined = alternatives[0]
+    else:
+      joined = b"(?:" + b"|".join(alternatives) + b")"
+    if b"" in node:
+      # A pattern can also end here; make the rest optional (greedy, so the
+      # longer match is preferred).
+      if len(alternatives) == 1 and len(joined) > 1:
+        joined = b"(?:" + joined + b")"
+      return joined + b"?"
+    return joined
+
+  return re.compile(build(trie), re.DOTALL)
+
+
 def replace_strings_in_archive(archive_path, replacements):
   """Rename object files within a library archive.
 
@@ -376,7 +421,26 @@ def replace_strings_in_archive(archive_path, replacements):
       logging.error("Can't binary replace '%s' with '%s' (unequal length).",
                     match, replace)
       return None
-    file_bytes = re.sub(match, replace, file_bytes)
+  # Do all of the replacements in a single pass over the archive. (Running a
+  # separate re.sub() per replacement means re-scanning the whole archive once
+  # per object file, which took ~45 minutes for a Windows Debug grpc.lib.)
+  compiled = {match: re.compile(match, re.DOTALL) for match in replacements}
+
+  def replacement_for(m):
+    text = m.group(0)
+    # Each pattern is the original filename with its punctuation replaced by
+    # "." (match any character), so normally we can find which pattern
+    # matched by doing the same to the matched text.
+    key = _NON_NAME_CHARS.sub(b".", text)
+    if key in replacements:
+      return replacements[key]
+    for (match, regex) in compiled.items():
+      if regex.fullmatch(text):
+        return replacements[match]
+    return text
+
+  file_bytes = _build_trie_regex(list(replacements)).sub(replacement_for,
+                                                         file_bytes)
   named_tempfile = tempfile.NamedTemporaryFile(suffix=".a")
   _tempfiles.append(named_tempfile)  # Will be cleaned up on program exit.
   new_filename = os.path.abspath(named_tempfile.name)
@@ -1328,7 +1392,7 @@ def main(argv):
       # Create a unique directory name from a hash of the input filename.
       lib_name_hash = hashlib.md5(
           input_path[0].encode(DEFAULT_ENCODING)).hexdigest()
-      with timer.phase("extract archives", log=False):
+      with timer.phase("rename members", log=False):
         (obj_file_list, errors) = list_objects_in_archive(input_path[1])
         if errors:
           logging.fatal("Error listing archive %s: %s", input_path[1], errors)
@@ -1348,6 +1412,7 @@ def main(argv):
           input_path[1] = replace_strings_in_archive(input_path[1],
                                                      obj_file_renames)
 
+      with timer.phase("extract archives", log=False):
         logging.debug("Extracting input archive %s", input_path[1])
         (obj_file_list, errors) = extract_archive(input_path[1])
         if errors:
@@ -1368,8 +1433,10 @@ def main(argv):
       all_obj_files.extend([dest for (_, dest) in obj_file_moves])
       archive_elapsed = time.monotonic() - archive_start
       if archive_elapsed >= FLAGS.log_timing_archive_threshold:
-        timer.log("  %s: %.1fs (%d objects, %d renames)", archive_name,
-                  archive_elapsed, len(obj_file_list), num_renames)
+        timer.log("  %s: %.1fs (%d objects, %d renames%s)", archive_name,
+                  archive_elapsed, len(obj_file_list), num_renames,
+                  ", %d member names fixed" % len(obj_file_renames)
+                  if obj_file_renames else "")
 
     timer.log("Processed %d objects from %d input libraries (%d renames "
               "passed to objcopy in total)", len(all_obj_files),
