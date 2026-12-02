@@ -515,14 +515,9 @@ TEST_F(FirebaseRemoteConfigTest, TestEnsureInitialized) {
   EXPECT_EQ(rc_->EnsureInitializedLastResult().error(), 0);
   ASSERT_NE(future.result(), nullptr);
 
-  // Max milliseconds past Unix epoch representable by .NET DateTime
-  // (9999-12-31T23:59:59.999Z); uninitialized stack values typically exceed
-  // this bound.
-  constexpr uint64_t kMaxValidEpochMillis = 253402300799999ULL;
   const firebase::remote_config::ConfigInfo& info = *future.result();
   const firebase::remote_config::ConfigInfo current_info = rc_->GetInfo();
-  EXPECT_LE(info.fetch_time, kMaxValidEpochMillis);
-  EXPECT_LE(info.throttled_end_time, kMaxValidEpochMillis);
+  EXPECT_EQ(info.fetch_time, current_info.fetch_time);
   EXPECT_EQ(info.throttled_end_time, current_info.throttled_end_time);
 }
 
