@@ -24,6 +24,15 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_storage_desktop_listener_test
+  SOURCES
+    desktop/listener_desktop_test.cc
+  DEPENDS
+    firebase_rest_lib
+    firebase_storage
+)
+
+firebase_cpp_cc_test(
   firebase_storage_static_destruction_test
   SOURCES
     static_destruction_test.cc

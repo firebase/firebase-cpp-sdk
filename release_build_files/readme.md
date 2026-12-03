@@ -616,14 +616,36 @@ code.
 ### Upcoming
 - Changes
     - General: Fixed a crash at process exit when an `App` or Firebase product
-      instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Firestore`,
-      `Functions`, `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or
-      `UMP`) is owned by a static object (for example a static
-      `std::unique_ptr`) and destroyed after the SDK's own globals.
+      instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Functions`,
+      `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or `UMP`) is
+      owned by a static object (for example a static `std::unique_ptr`) and
+      destroyed after the SDK's own globals. An `AppCheck` instance must still
+      not be deleted after its `App`.
       ([#110](https://github.com/firebase/firebase-cpp-sdk/issues/110))
+    - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
+      uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
+      default member initializers to `ConfigInfo`, captured throttle end times
+      from Android `FetchAndActivate()`, and clamped negative/out-of-range
+      timestamps across Android, iOS, and Desktop.
+    - Database (Desktop): Added exponential backoff to Realtime Database
+      reconnection attempts to prevent tight reconnect loops.
     - General (Desktop): Fixed Auth and App Check staying registered with their
       `App` after being deleted. Previously a deleted `AppCheck` instance could
       be silently re-created by other products using the same `App`.
+    - Database (Desktop): Fixed `Database::set_persistence_enabled()` not being
+      preserved across recreated `Database` instances for the same `App` and
+      database URL.
+    - Database (Desktop): Fixed cached objects with priorities set (via
+      `SetPriority()` or `SetValueAndPriority()`) being read back from the
+      offline persistence cache as corrupted or null values.
+    - Firestore (Desktop): Fixed an assertion abort when `Auth::SignOut()`
+      races a Firestore token request.
+    - Remote Config (Android): Fixed an out-of-bounds stack read when converting
+      byte-array config values to `Variant` in `GetAll()`.
+    - Storage (Desktop): Fixed a crash when destroying a `Listener` that was
+      never passed to a storage operation.
+    - App Check (Desktop): Fixed requests from any `App` other than the first
+      one created being sent without an App Check token.
     - Installations: Fixed a crash when an `Installations` object is used
       after its `App` has been destroyed. Its methods now return an invalid
       `Future` in that state, and `Installations::GetInstance()` on a newly
