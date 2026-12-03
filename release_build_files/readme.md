@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
+      state notifications) runs concurrently with another thread calling
+      `Auth::current_user()`, such as Firestore token requests.
     - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
       uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
       default member initializers to `ConfigInfo`, captured throttle end times
