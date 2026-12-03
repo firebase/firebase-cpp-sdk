@@ -880,7 +880,13 @@ def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None):
   output = run_binutils_command(
       [FLAGS.binutils_objcopy_cmd] +
       (["--strip-debug"] if FLAGS.strip_debug else []) +
-      (["--remove-section", ".pdata"] if FLAGS.platform == "windows" else []) +
+      # On Windows, remove .pdata (unwind info referencing renamed symbols) and
+      # .drectve (linker directives such as /INCLUDE: and /EXPORT: that embed
+      # pre-rename symbol names in plain text; GNU objcopy inadvertently cleared
+      # IMAGE_SCN_LNK_INFO on .drectve so link.exe ignored it, whereas
+      # llvm-objcopy preserves IMAGE_SCN_LNK_INFO and causes LNK2001 errors).
+      (["--remove-section", ".pdata", "--remove-section", ".drectve"]
+       if FLAGS.platform == "windows" else []) +
       (["--redefine-syms=%s" % redefinition_file]
        if redefinition_file else []) +
       [src_obj_file, dest_obj_file], errors, True)
