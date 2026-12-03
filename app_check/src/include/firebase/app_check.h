@@ -123,6 +123,9 @@ class AppCheck {
  public:
   /// @brief Destructor. You may delete an instance of AppCheck when
   /// you are finished using it to shut down the AppCheck library.
+  ///
+  /// @note An App deletes its AppCheck instance when the App is destroyed, so
+  /// do not delete an AppCheck after its App.
   ~AppCheck();
 
   /// Gets the instance of AppCheck associated with the given

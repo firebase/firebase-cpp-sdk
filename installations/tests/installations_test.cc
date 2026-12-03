@@ -157,6 +157,7 @@ TEST_F(InstallationsTest, DestroyAppBeforeInstallationsClearsCachedInstance) {
   delete firebase_app_;
   firebase_app_ = nullptr;
   EXPECT_EQ(installations1->GetId().status(), kFutureStatusInvalid);
+  EXPECT_EQ(installations1->app(), nullptr);
 
   firebase_app_ = testing::CreateApp();
   ASSERT_THAT(firebase_app_, NotNull());

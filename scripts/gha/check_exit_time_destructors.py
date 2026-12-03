@@ -54,9 +54,11 @@ CHECKED_LIBRARIES = (
     'libfirebase_ump.a',
 )
 
-# Undefined symbols that register a destructor to run at exit. Mach-O prefixes
-# C symbols with an extra underscore.
-REGISTRATION_SYMBOL = re.compile(r'^_?(__cxa_atexit|atexit)$')
+# Undefined symbols that register a destructor to run at exit, or at thread
+# exit for a thread_local object. Mach-O prefixes C symbols with an extra
+# underscore.
+REGISTRATION_SYMBOL = re.compile(
+    r'^_?(__cxa_atexit|__cxa_thread_atexit|atexit)$')
 
 
 def find_libraries(build_dir):
@@ -66,13 +68,14 @@ def find_libraries(build_dir):
     build_dir (str): Directory to search recursively.
 
   Returns:
-    dict(str, str): Path of each library that was found, keyed by file name.
+    dict(str, list(str)): Paths of every copy of each library that was found,
+        keyed by file name.
   """
   found = {}
   for dirpath, _, filenames in os.walk(build_dir):
     for filename in filenames:
       if filename in CHECKED_LIBRARIES:
-        found.setdefault(filename, os.path.join(dirpath, filename))
+        found.setdefault(filename, []).append(os.path.join(dirpath, filename))
   return found
 
 
@@ -110,14 +113,15 @@ def main():
 
   failed = False
   for name in sorted(libraries):
-    offenders = find_offending_objects(libraries[name], args.nm)
-    if not offenders:
-      print('OK: %s' % libraries[name])
-      continue
-    failed = True
-    print('FAILED: %s registers exit-time destructors:' % libraries[name])
-    for offender in offenders:
-      print('  %s' % offender)
+    for library in sorted(libraries[name]):
+      offenders = find_offending_objects(library, args.nm)
+      if not offenders:
+        print('OK: %s' % library)
+        continue
+      failed = True
+      print('FAILED: %s registers exit-time destructors:' % library)
+      for offender in offenders:
+        print('  %s' % offender)
   if failed:
     print('Wrap the static objects defined in the files above in '
           'firebase::NoDestructor (app/src/no_destructor.h).')

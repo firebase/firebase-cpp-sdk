@@ -146,6 +146,7 @@ void Installations::DeleteInternal() {
       g_installations = nullptr;
     }
   }
+  app_ = nullptr;
 }
 
 Future<std::string> Installations::GetId() {
