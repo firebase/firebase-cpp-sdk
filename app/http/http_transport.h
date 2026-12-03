@@ -98,9 +98,11 @@ enum HttpErrorClass : int32_t {
 };
 
 // Bounded buffer limits per in-flight operation to preserve socket-level
-// backpressure in both upload and download directions.
-inline constexpr size_t kMaxRequestBufferBytes = 256 * 1024;
-inline constexpr size_t kLowWaterRequestBytes = 128 * 1024;
+// backpressure in both upload and download directions. Keeping 128 KiB of
+// hysteresis below the 1 MiB request cap keeps high-speed uploads saturated
+// without stalling slow links long enough to trip upload watchdogs.
+inline constexpr size_t kMaxRequestBufferBytes = 1 * 1024 * 1024;
+inline constexpr size_t kLowWaterRequestBytes = 896 * 1024;
 inline constexpr size_t kMaxResponseBufferBytes = 2 * 1024 * 1024;
 inline constexpr size_t kLowWaterResponseBytes = 1 * 1024 * 1024;
 
@@ -156,6 +158,12 @@ struct HttpOperation {
   bool req_write_closed = false;
   bool req_space_armed = false;
 
+  // Optional direct file-backed request body (set before `StartOperation`).
+  std::string request_body_file_path;
+  int64_t request_body_file_offset = 0;
+  int64_t request_body_file_length = 0;
+  std::atomic<int64_t> upload_bytes_sent{0};
+
   // Response header state (native backend -> caller).
   bool headers_ready = false;
   int32_t status_code = 0;
@@ -209,6 +217,16 @@ struct HttpOperation {
   void MarkFailed(std::string_view message,
                   HttpErrorClass err_class = kHttpErrorOther);
 
+  // Monotonically records request body bytes transmitted by the backend.
+  void RecordUploadBytesSent(int64_t total_bytes_sent) {
+    int64_t prev = upload_bytes_sent.load(std::memory_order_relaxed);
+    while (total_bytes_sent > prev &&
+           !upload_bytes_sent.compare_exchange_weak(
+               prev, total_bytes_sent, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+  }
+
   // Non-blocking drain of up to `max_bytes` from the request body queue.
   // Sets `out_eof` to true when the queue is empty and the caller finished
   // writing.
@@ -230,8 +248,10 @@ void CancelAllOperations();
 // `HttpWaitNextEventInternal`.
 void PostCompletionEvent(int64_t handle, HttpEventKind kind);
 
-// Platform-specific entry point implemented in `http_transport_{curl,apple}`.
+// Platform-specific entry points implemented in `http_transport_{curl,apple}`.
 void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op);
+bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length,
+                                     int64_t file_size);
 
 // Case-insensitive ASCII equality helper shared by platform backends.
 bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b);

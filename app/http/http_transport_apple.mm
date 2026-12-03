@@ -252,6 +252,8 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   // explicitly from `scheduleOutputStream:` until `closeOnStreamThread` clears
   // `stream.delegate = nil` and removes `stream` from the run loop.
   FIRFirebaseHttpStreamBridge* _selfRetain;
+  // Coalesces redundant `performSelector:onThread:` wakes from rapid writes.
+  std::atomic<bool> _pumpScheduled;
 }
 
 + (NSThread*)streamThread {
@@ -291,6 +293,7 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   self = [super init];
   if (self != nil) {
     _state = std::move(state);
+    _pumpScheduled.store(false, std::memory_order_relaxed);
   }
   return self;
 }
@@ -330,6 +333,9 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 }
 
 - (void)pumpWriteStream {
+  if (_pumpScheduled.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
   [self performSelector:@selector(pumpOnStreamThread)
                onThread:[FIRFirebaseHttpStreamBridge streamThread]
              withObject:nil
@@ -375,6 +381,9 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 }
 
 - (void)pumpOnStreamThread {
+  // Clear before popping so any write arriving concurrently re-schedules a
+  // wake if it misses this drain pass.
+  _pumpScheduled.store(false, std::memory_order_release);
   auto state = _state;
   if (!state || state->op->IsCanceled()) {
     [self closeOnStreamThread];
@@ -390,7 +399,7 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     stream = _ownedStream;
   }
 
-  constexpr size_t kSliceSize = 64 * 1024;
+  constexpr size_t kSliceSize = 256 * 1024;
   while ([stream hasSpaceAvailable]) {
     if (state->pending_write_offset >= state->pending_write_chunk.size()) {
       bool eof = false;
@@ -519,6 +528,13 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     return;
   }
 
+  if (!state->op->request_body_file_path.empty()) {
+    NSInputStream* file_stream = [NSInputStream
+        inputStreamWithFileAtPath:firebase::http::ToNSString(state->op->request_body_file_path)];
+    completionHandler(file_stream);
+    return;
+  }
+
   // NSURLSession asks for a new body stream when it resends the request (for
   // example after a stale keep-alive connection was reset). The upload pipe
   // cannot be rewound: bytes already popped from it are gone. So the request
@@ -554,6 +570,23 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   }
   [new_bridge scheduleOutputStream:out_stream];
   completionHandler(in_stream);
+}
+
+- (void)URLSession:(NSURLSession*)session
+                        task:(NSURLSessionTask*)task
+             didSendBodyData:(int64_t)bytesSent
+              totalBytesSent:(int64_t)totalBytesSent
+    totalBytesExpectedToSend:(int64_t)totalBytesExpectedToSend {
+  (void)session;
+  (void)bytesSent;
+  (void)totalBytesExpectedToSend;
+  if (totalBytesSent <= 0) {
+    return;
+  }
+  auto state = [self findState:task];
+  if (state && state->op) {
+    state->op->RecordUploadBytesSent(totalBytesSent);
+  }
 }
 
 - (void)URLSession:(NSURLSession*)session
@@ -959,13 +992,35 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
     state->op = op;
     state->session_slot = slot;
 
+    bool use_file_body = !op->request_body_file_path.empty();
     FIRFirebaseHttpStreamBridge* stream_bridge = nil;
     NSOutputStream* out_stream = nil;
-    if (op->content_length == 0 && !is_get && !is_head) {
+    NSURLSessionDataTask* task = nil;
+    if (use_file_body) {
+      if (!has_content_length) {
+        [req setValue:[NSString
+                          stringWithFormat:@"%lld", static_cast<long long>(op->content_length)]
+            forHTTPHeaderField:@"Content-Length"];
+      }
+      state->body_closed = true;
+      NSURL* file_url = [NSURL fileURLWithPath:ToNSString(op->request_body_file_path)
+                                   isDirectory:NO];
+      if (file_url == nil) {
+        op->MarkFailed("Invalid request body file path.", kHttpErrorInvalidRequest);
+        state->session_slot.reset();
+        ReleaseSessionSlot(slot, /*cancel_now=*/false);
+        return;
+      }
+      // `NSURLSessionUploadTask` subclasses `NSURLSessionDataTask`; handing the
+      // file URL directly lets `nsurlsessiond` stream from disk out-of-process
+      // instead of copying through bound `NSStream` buffers over XPC.
+      task = [slot->session uploadTaskWithRequest:req fromFile:file_url];
+    } else if (op->content_length == 0 && !is_get && !is_head) {
       req.HTTPBody = [NSData data];
       if (!has_content_length) {
         [req setValue:@"0" forHTTPHeaderField:@"Content-Length"];
       }
+      task = [slot->session dataTaskWithRequest:req];
     } else if (op->content_length > 0 || op->content_length == kChunkedRequestContent) {
       NSInputStream* in_stream = nil;
       [NSStream getBoundStreamsWithBufferSize:kMaxRequestBufferBytes
@@ -977,17 +1032,32 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
                           stringWithFormat:@"%lld", static_cast<long long>(op->content_length)]
             forHTTPHeaderField:@"Content-Length"];
       }
-      stream_bridge = [[FIRFirebaseHttpStreamBridge alloc] initWithState:state];
-      state->body_output_stream = out_stream;
-      state->stream_bridge = stream_bridge;
+      task = [slot->session dataTaskWithRequest:req];
     } else if (!has_content_length && (AsciiEqualsIgnoreCase(op->method, "POST") ||
                                        AsciiEqualsIgnoreCase(op->method, "PUT") ||
                                        AsciiEqualsIgnoreCase(op->method, "PATCH"))) {
       req.HTTPBody = [NSData data];
       [req setValue:@"0" forHTTPHeaderField:@"Content-Length"];
+      task = [slot->session dataTaskWithRequest:req];
+    } else {
+      task = [slot->session dataTaskWithRequest:req];
     }
 
-    NSURLSessionDataTask* task = [slot->session dataTaskWithRequest:req];
+    if (task == nil) {
+      op->MarkFailed("Failed to create NSURLSession task.", kHttpErrorOther);
+      state->session_slot.reset();
+      ReleaseSessionSlot(slot, /*cancel_now=*/false);
+      return;
+    }
+
+    if (out_stream != nil) {
+      // Attach `stream_bridge` only after `task != nil` so an early return
+      // cannot leave a C++ `shared_ptr` <-> ObjC ARC retain cycle.
+      stream_bridge = [[FIRFirebaseHttpStreamBridge alloc] initWithState:state];
+      state->body_output_stream = out_stream;
+      state->stream_bridge = stream_bridge;
+    }
+
     NSString* key = [NSString stringWithFormat:@"%lld", static_cast<long long>(op->id)];
     task.taskDescription = key;
     {
@@ -1082,6 +1152,14 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
       }
     }
   }
+}
+
+bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length,
+                                     int64_t file_size) {
+  // `NSURLSession uploadTaskWithRequest:fromFile:` streams the entire file from
+  // byte 0 out-of-process in `nsurlsessiond`; partial resumes fall back to the
+  // streaming body pipe.
+  return offset == 0 && length > 0 && file_size == length;
 }
 
 }  // namespace http

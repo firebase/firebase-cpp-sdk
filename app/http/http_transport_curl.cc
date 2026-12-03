@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -28,6 +29,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sys/types.h>
+#endif
 
 #include "app/http/http_transport.h"
 #include "app/http/http_transport_curl_internal.h"
@@ -157,15 +164,65 @@ std::optional<CurlSetupError> ApplyCurlConnectionOptions(
 
 namespace {
 
+struct FileCloser {
+  void operator()(std::FILE* f) const {
+    if (f != nullptr) {
+      std::fclose(f);
+    }
+  }
+};
+
+using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
+
+UniqueFile OpenReadOnlyBinaryFile(const std::string& path) {
+#if defined(_WIN32)
+  int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                     path.c_str(), -1, nullptr, 0);
+  if (wide_len <= 0) {
+    return nullptr;
+  }
+  std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1,
+                          wide.data(), wide_len) <= 0) {
+    return nullptr;
+  }
+  FILE* raw_file = nullptr;
+  if (_wfopen_s(&raw_file, wide.c_str(), L"rb") != 0) {
+    return nullptr;
+  }
+  return UniqueFile(raw_file);
+#else
+  return UniqueFile(std::fopen(path.c_str(), "rb"));
+#endif
+}
+
+bool SeekFile(std::FILE* f, int64_t offset) {
+  if (offset == 0) {
+    return true;
+  }
+#if defined(_WIN32)
+  return _fseeki64(f, offset, SEEK_SET) == 0;
+#else
+  off_t pos = static_cast<off_t>(offset);
+  if (static_cast<int64_t>(pos) != offset) {
+    return false;
+  }
+  return fseeko(f, pos, SEEK_SET) == 0;
+#endif
+}
+
 struct CurlTransfer {
   std::shared_ptr<HttpOperation> op;
   ::firebase::rest::curl::UniqueEasy easy;
   ::firebase::rest::curl::UniqueSList headers;
+  UniqueFile upload_file;
+  int64_t upload_file_remaining = 0;
+  std::string file_read_error;
   char error_buf[CURL_ERROR_SIZE] = {};
   bool upload_paused = false;
   bool download_paused = false;
   bool headers_committed = false;
-  // True while the request body pipe still feeds this transfer.
+  // True while the request body pipe or file still feeds this transfer.
   bool request_body_open = false;
   // Total request body bytes returned to libcurl from `OnCurlRead`.
   uint64_t bytes_fed_to_curl = 0;
@@ -205,6 +262,7 @@ size_t OnCurlHeader(char* buffer, size_t size, size_t nitems, void* userdata) {
         // arrives (CURLOPT_KEEP_SENDING_ON_ERROR is off), so wake a writer
         // waiting for pipe space. The headers are already committed.
         transfer->request_body_open = false;
+        transfer->upload_file.reset();
         transfer->op->MarkRequestWriteClosed();
       }
     }
@@ -288,6 +346,29 @@ size_t OnCurlRead(char* buffer, size_t size, size_t nitems, void* userdata) {
     return CURL_READFUNC_PAUSE;
   }
 
+  if (transfer->upload_file != nullptr) {
+    if (transfer->upload_file_remaining <= 0) {
+      transfer->upload_file.reset();
+      return 0;
+    }
+    size_t want = static_cast<size_t>(
+        (std::min)(static_cast<uint64_t>(cap),
+                   static_cast<uint64_t>(transfer->upload_file_remaining)));
+    size_t n = std::fread(buffer, 1, want, transfer->upload_file.get());
+    if (n > 0) {
+      transfer->upload_file_remaining -= static_cast<int64_t>(n);
+      transfer->bytes_fed_to_curl += static_cast<uint64_t>(n);
+      if (transfer->upload_file_remaining == 0) {
+        transfer->upload_file.reset();
+      }
+      return n;
+    }
+    transfer->upload_file.reset();
+    transfer->file_read_error =
+        "Upload file ended unexpectedly or could not be read.";
+    return CURL_READFUNC_ABORT;
+  }
+
   bool eof = false;
   size_t n = transfer->op->PopRequestBytes(reinterpret_cast<uint8_t*>(buffer),
                                            cap, &eof);
@@ -300,6 +381,18 @@ size_t OnCurlRead(char* buffer, size_t size, size_t nitems, void* userdata) {
   }
   transfer->upload_paused = true;
   return CURL_READFUNC_PAUSE;
+}
+
+int OnCurlXferInfo(void* clientp, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/,
+                   curl_off_t /*ultotal*/, curl_off_t ulnow) {
+  auto* transfer = static_cast<CurlTransfer*>(clientp);
+  if (transfer == nullptr || transfer->op->IsCanceled()) {
+    return 1;
+  }
+  if (ulnow > 0) {
+    transfer->op->RecordUploadBytesSent(static_cast<int64_t>(ulnow));
+  }
+  return 0;
 }
 
 class CurlHttpEngine {
@@ -474,11 +567,26 @@ class CurlHttpEngine {
         }
       }
     } else {
+      if (!op->request_body_file_path.empty()) {
+        transfer->upload_file =
+            OpenReadOnlyBinaryFile(op->request_body_file_path);
+        if (transfer->upload_file == nullptr ||
+            !SeekFile(transfer->upload_file.get(),
+                      op->request_body_file_offset)) {
+          op->MarkFailed("Failed to open or seek request body file.",
+                         kHttpErrorOther);
+          return nullptr;
+        }
+        transfer->upload_file_remaining = op->request_body_file_length;
+      }
       transfer->request_body_open = true;
       ApplyOpt(raw_easy, CURLOPT_UPLOAD, 1L, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST, op->method.c_str(), &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READFUNCTION, OnCurlRead, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READDATA, transfer.get(), &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_NOPROGRESS, 0L, &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_XFERINFOFUNCTION, OnCurlXferInfo, &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_XFERINFODATA, transfer.get(), &opt_err);
       if (content_length >= 0) {
         ApplyOpt(raw_easy, CURLOPT_INFILESIZE_LARGE,
                  static_cast<curl_off_t>(content_length), &opt_err);
@@ -645,9 +753,11 @@ class CurlHttpEngine {
             }
             owned_transfer->op->MarkResponseComplete();
           } else {
-            std::string err = owned_transfer->error_buf[0] != '\0'
-                                  ? std::string(owned_transfer->error_buf)
-                                  : std::string(curl_easy_strerror(result));
+            std::string err = !owned_transfer->file_read_error.empty()
+                                  ? owned_transfer->file_read_error
+                                  : (owned_transfer->error_buf[0] != '\0'
+                                         ? std::string(owned_transfer->error_buf)
+                                         : std::string(curl_easy_strerror(result)));
             owned_transfer->op->MarkFailed(
                 err, ClassifyCurlError(result, owned_transfer->op->IsCanceled()));
           }
@@ -709,6 +819,20 @@ class CurlHttpEngine {
 
 void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
   CurlHttpEngine::Instance().StartOperation(op);
+}
+
+bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length,
+                                     int64_t file_size) {
+  if (offset < 0 || length <= 0 || file_size < 0 || offset > file_size ||
+      length > file_size - offset) {
+    return false;
+  }
+#if !defined(_WIN32)
+  if (static_cast<int64_t>(static_cast<off_t>(offset)) != offset) {
+    return false;
+  }
+#endif
+  return true;
 }
 
 }  // namespace http

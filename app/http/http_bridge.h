@@ -40,6 +40,21 @@ int64_t HttpCreateRequestInternal(const char* method, const char* url,
                                   const char* proxy_url,
                                   int64_t content_length);
 
+// Configures `handle` (before `HttpStartRequestInternal`) to stream its
+// request body directly from the local file at UTF-8 `file_path`, starting at
+// `offset` bytes for `length` bytes (`offset >= 0`, `length > 0`, matching
+// `content_length` passed to `HttpCreateRequestInternal`). Returns `1` on
+// success or `0` if the operation cannot use direct file streaming (already
+// started, invalid arguments, unsupported subrange on the active backend, or
+// unreadable/short file). Returning `0` leaves `handle` unchanged so the
+// caller may fall back to `HttpTryWriteRequestBodyInternal`.
+int32_t HttpSetRequestBodyFileInternal(int64_t handle, const char* file_path,
+                                       int64_t offset, int64_t length);
+
+// Returns the monotonic number of request body bytes sent by the native
+// transport so far for `handle` (`>= 0`), or `-1` if `handle` is unknown.
+int64_t HttpGetUploadBytesSentInternal(int64_t handle);
+
 // Starts the platform-native HTTP operation for `handle`.
 void HttpStartRequestInternal(int64_t handle);
 

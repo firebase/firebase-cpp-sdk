@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -1714,6 +1715,201 @@ TEST(HttpTransportCurlTest, WriteAfterResponseCompleteAndAfterCancel) {
   EXPECT_EQ(HttpTryWriteRequestBodyInternal(h_cancel, early, sizeof(early)),
             -1);
   EXPECT_EQ(HttpTryWriteRequestBodyInternal(h_cancel, early, 0), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h_cancel), kHttpErrorCanceled);
+  HttpDestroyRequestInternal(h_cancel);
+}
+
+TEST(HttpTransportCurlTest, FileBodyUploadFullAndSubrangeAndEarlyError) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  constexpr size_t kFileSize = 1536 * 1024;  // 1.5 MiB
+  std::string temp_path =
+      testing::TempDir() + "firebase_http_curl_file_upload_test.bin";
+  std::vector<uint8_t> expected(kFileSize);
+  for (size_t i = 0; i < kFileSize; ++i) {
+    expected[i] = PatternByte(i);
+  }
+  {
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(expected.data()),
+              static_cast<std::streamsize>(expected.size()));
+    ASSERT_TRUE(out.good());
+  }
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() { std::remove(path.c_str()); }
+  } cleanup{temp_path};
+
+  // 1. Full file upload + subrange upload verified byte-for-byte.
+  std::mutex rx_mu;
+  std::vector<uint8_t> last_received;
+  LoopbackHttpServer server([&](const ParsedRequest& req, SocketFd fd) {
+    {
+      std::lock_guard<std::mutex> lock(rx_mu);
+      last_received.assign(req.body.begin(), req.body.end());
+    }
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\nok");
+  });
+
+  int64_t h_full = HttpCreateRequestInternal(
+      "POST", server.Url("/upload-full").c_str(),
+      "Content-Type\tapplication/octet-stream\n", "",
+      static_cast<int64_t>(kFileSize));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h_full, temp_path.c_str(), 0,
+                                           static_cast<int64_t>(kFileSize)),
+            1);
+  HttpStartRequestInternal(h_full);
+  ASSERT_EQ(WaitHeaders(&demux, h_full), 200);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h_full, &body));
+  EXPECT_EQ(body, "ok");
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_full),
+            static_cast<int64_t>(kFileSize));
+  {
+    std::lock_guard<std::mutex> lock(rx_mu);
+    EXPECT_EQ(last_received, expected);
+  }
+  HttpDestroyRequestInternal(h_full);
+
+  // 2. Subrange resumed upload [offset, offset + length).
+  constexpr size_t kOffset = 12345;
+  constexpr size_t kSliceLen = 300 * 1024;
+  int64_t h_slice = HttpCreateRequestInternal(
+      "POST", server.Url("/upload-slice").c_str(),
+      "Content-Type\tapplication/octet-stream\n", "",
+      static_cast<int64_t>(kSliceLen));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(
+                h_slice, temp_path.c_str(), static_cast<int64_t>(kOffset),
+                static_cast<int64_t>(kSliceLen)),
+            1);
+  HttpStartRequestInternal(h_slice);
+  ASSERT_EQ(WaitHeaders(&demux, h_slice), 200);
+  body.clear();
+  ASSERT_TRUE(ReadAllBody(&demux, h_slice, &body));
+  EXPECT_EQ(body, "ok");
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_slice),
+            static_cast<int64_t>(kSliceLen));
+  {
+    std::lock_guard<std::mutex> lock(rx_mu);
+    ASSERT_EQ(last_received.size(), kSliceLen);
+    EXPECT_TRUE(std::equal(last_received.begin(), last_received.end(),
+                           expected.begin() + kOffset));
+  }
+  HttpDestroyRequestInternal(h_slice);
+
+  // 3. Early 413 response while streaming from file delivers error cleanly.
+  LoopbackHttpServer reject_server(nullptr, [&](SocketFd fd) {
+    if (!ReadRequestHeadAndBody(fd, 128 * 1024)) {
+      ADD_FAILURE() << "Connection closed before initial file bytes arrived";
+      return;
+    }
+    SendAll(fd,
+            "HTTP/1.1 413 Payload Too Large\r\n"
+            "Content-Length: 9\r\n"
+            "Connection: close\r\n\r\ntoo large");
+    EXPECT_TRUE(WaitForPeerClose(fd, 5000));
+  });
+  int64_t h_reject = HttpCreateRequestInternal(
+      "POST", reject_server.Url("/reject-file").c_str(),
+      "Content-Type\tapplication/octet-stream\n", "",
+      static_cast<int64_t>(kFileSize));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h_reject, temp_path.c_str(), 0,
+                                           static_cast<int64_t>(kFileSize)),
+            1);
+  HttpStartRequestInternal(h_reject);
+  ASSERT_EQ(WaitHeaders(&demux, h_reject), 413);
+  body.clear();
+  ASSERT_TRUE(ReadAllBody(&demux, h_reject, &body));
+  EXPECT_EQ(body, "too large");
+  EXPECT_EQ(HttpGetErrorClassInternal(h_reject), kHttpErrorNone);
+  HttpDestroyRequestInternal(h_reject);
+
+  // 4. Truncated file reports our file_read_error message (not libcurl's
+  //    generic "operation aborted by callback").
+  std::string trunc_path =
+      testing::TempDir() + "firebase_http_curl_trunc_test.bin";
+  {
+    std::ofstream out(trunc_path, std::ios::binary | std::ios::trunc);
+    std::string data(512 * 1024, 'T');
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good());
+  }
+  struct TruncCleanup {
+    std::string path;
+    ~TruncCleanup() { std::remove(path.c_str()); }
+  } trunc_cleanup{trunc_path};
+  int64_t h_trunc = HttpCreateRequestInternal(
+      "POST", server.Url("/upload-trunc").c_str(),
+      "Content-Type\tapplication/octet-stream\n", "", 512 * 1024);
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h_trunc, trunc_path.c_str(), 0,
+                                           512 * 1024),
+            1);
+  // Truncate the file before starting so OnCurlRead hits premature EOF.
+  {
+    std::ofstream out(trunc_path, std::ios::binary | std::ios::trunc);
+    std::string short_data(64, 'S');
+    out.write(short_data.data(), static_cast<std::streamsize>(short_data.size()));
+    ASSERT_TRUE(out.good());
+  }
+  HttpStartRequestInternal(h_trunc);
+  EXPECT_EQ(WaitHeaders(&demux, h_trunc), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h_trunc), kHttpErrorOther);
+  EXPECT_NE(HttpGetErrorInternal(h_trunc).find("Upload file ended unexpectedly"),
+            std::string::npos);
+  HttpDestroyRequestInternal(h_trunc);
+
+  // 5. Missing file at Start fails cleanly in BuildTransfer.
+  std::string vanished_path =
+      testing::TempDir() + "firebase_http_curl_vanished_test.bin";
+  {
+    std::ofstream out(vanished_path, std::ios::binary | std::ios::trunc);
+    out.write("1234", 4);
+    ASSERT_TRUE(out.good());
+  }
+  int64_t h_vanished = HttpCreateRequestInternal(
+      "POST", server.Url("/upload-vanished").c_str(), "", "", 4);
+  ASSERT_EQ(
+      HttpSetRequestBodyFileInternal(h_vanished, vanished_path.c_str(), 0, 4),
+      1);
+  std::remove(vanished_path.c_str());
+  HttpStartRequestInternal(h_vanished);
+  EXPECT_EQ(WaitHeaders(&demux, h_vanished), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h_vanished), kHttpErrorOther);
+  EXPECT_NE(HttpGetErrorInternal(h_vanished).find("Failed to open or seek"),
+            std::string::npos);
+  HttpDestroyRequestInternal(h_vanished);
+
+  // 6. Mid-upload cancellation of a file upload aborts promptly.
+  std::mutex cancel_mu;
+  std::condition_variable cancel_cv;
+  bool cancel_connected = false;
+  LoopbackHttpServer slow_server(nullptr, [&](SocketFd fd) {
+    {
+      std::lock_guard<std::mutex> lock(cancel_mu);
+      cancel_connected = true;
+    }
+    cancel_cv.notify_all();
+    (void)WaitForPeerClose(fd, 5000);
+  });
+  int64_t h_cancel = HttpCreateRequestInternal(
+      "POST", slow_server.Url("/upload-cancel").c_str(),
+      "Content-Type\tapplication/octet-stream\n", "",
+      static_cast<int64_t>(kFileSize));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h_cancel, temp_path.c_str(), 0,
+                                           static_cast<int64_t>(kFileSize)),
+            1);
+  HttpStartRequestInternal(h_cancel);
+  {
+    std::unique_lock<std::mutex> lock(cancel_mu);
+    ASSERT_TRUE(cancel_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&]() { return cancel_connected; }));
+  }
+  HttpCancelRequestInternal(h_cancel);
+  EXPECT_EQ(WaitHeaders(&demux, h_cancel), -1);
   EXPECT_EQ(HttpGetErrorClassInternal(h_cancel), kHttpErrorCanceled);
   HttpDestroyRequestInternal(h_cancel);
 }

@@ -18,7 +18,19 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <cstdio>
+#include <sys/stat.h>
+#include <sys/types.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "app/http/http_transport.h"
 #include "app/http/websocket.h"
@@ -554,6 +566,51 @@ size_t HttpOperation::PopRequestBytes(uint8_t* dest, size_t max_bytes,
   return copied;
 }
 
+std::optional<int64_t> TryStatReadableRegularFile(const char* path) {
+  if (path == nullptr || path[0] == '\0') {
+    return std::nullopt;
+  }
+#if defined(_WIN32)
+  int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                     nullptr, 0);
+  if (wide_len <= 0) {
+    return std::nullopt;
+  }
+  std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide.data(),
+                          wide_len) <= 0) {
+    return std::nullopt;
+  }
+  struct _stat64 st = {};
+  if (_wstat64(wide.c_str(), &st) != 0 || (st.st_mode & _S_IFREG) == 0 ||
+      st.st_size < 0) {
+    return std::nullopt;
+  }
+  FILE* probe = nullptr;
+  if (_wfopen_s(&probe, wide.c_str(), L"rb") != 0 || probe == nullptr) {
+    return std::nullopt;
+  }
+  std::fclose(probe);
+  return static_cast<int64_t>(st.st_size);
+#else
+  int open_flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+  open_flags |= O_CLOEXEC;
+#endif
+  int fd = ::open(path, open_flags);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  struct stat st = {};
+  int rc = ::fstat(fd, &st);
+  ::close(fd);
+  if (rc != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(st.st_size);
+#endif
+}
+
 }  // namespace http
 
 int64_t HttpCreateRequestInternal(const char* method, const char* url,
@@ -581,6 +638,55 @@ int64_t HttpCreateRequestInternal(const char* method, const char* url,
     }
   }
   return handle;
+}
+
+int32_t HttpSetRequestBodyFileInternal(int64_t handle, const char* file_path,
+                                       int64_t offset, int64_t length) {
+  if (file_path == nullptr || file_path[0] == '\0' || offset < 0 ||
+      length <= 0) {
+    return 0;
+  }
+  auto op = http::FindOperation(handle);
+  if (!op) {
+    return 0;
+  }
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    if (op->started.load(std::memory_order_acquire) || op->failed ||
+        op->IsCanceled() || op->content_length != length ||
+        !op->req_chunks.empty() ||
+        http::AsciiEqualsIgnoreCase(op->method, "GET") ||
+        http::AsciiEqualsIgnoreCase(op->method, "HEAD")) {
+      return 0;
+    }
+  }
+
+  std::optional<int64_t> file_size =
+      http::TryStatReadableRegularFile(file_path);
+  if (!file_size.has_value() ||
+      !http::PlatformSupportsRequestBodyFile(offset, length, *file_size)) {
+    return 0;
+  }
+
+  std::lock_guard<std::mutex> lock(op->mutex);
+  if (op->started.load(std::memory_order_acquire) || op->failed ||
+      op->IsCanceled() || op->content_length != length ||
+      !op->req_chunks.empty()) {
+    return 0;
+  }
+  op->request_body_file_path = file_path;
+  op->request_body_file_offset = offset;
+  op->request_body_file_length = length;
+  op->req_eof = true;
+  return 1;
+}
+
+int64_t HttpGetUploadBytesSentInternal(int64_t handle) {
+  auto op = http::FindOperation(handle);
+  if (!op) {
+    return -1;
+  }
+  return op->upload_bytes_sent.load(std::memory_order_acquire);
 }
 
 void HttpStartRequestInternal(int64_t handle) { http::StartOperation(handle); }

@@ -18,6 +18,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -406,6 +408,94 @@ TEST(HttpTransportCommonTest, StartOperationSingleStartFlag) {
   EXPECT_TRUE(op->started.load());
 
   HttpDestroyRequestInternal(handle);
+}
+
+TEST(HttpTransportCommonTest, SetRequestBodyFileValidationAndUploadBytesSent) {
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(9999999), -1);
+
+  std::string temp_path =
+      testing::TempDir() + "firebase_http_common_file_body_test.bin";
+  {
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    std::string data(1024, 'Z');
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good());
+  }
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() { std::remove(path.c_str()); }
+  } cleanup{temp_path};
+
+  // Invalid handles, arguments, GET/HEAD, directory, mismatched length, and
+  // out-of-range slices return 0 without failing the handle.
+  int64_t h_get = HttpCreateRequestInternal("GET", "http://127.0.0.1:80/get", "",
+                                            "", 1024);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_get, temp_path.c_str(), 0, 1024),
+            0);
+  HttpDestroyRequestInternal(h_get);
+
+  int64_t h_head = HttpCreateRequestInternal("HEAD", "http://127.0.0.1:80/head",
+                                             "", "", 1024);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_head, temp_path.c_str(), 0, 1024),
+            0);
+  HttpDestroyRequestInternal(h_head);
+
+  int64_t h_post = HttpCreateRequestInternal("POST", "http://127.0.0.1:80/post",
+                                             "", "", 512);
+  ASSERT_GT(h_post, 0);
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_post), 0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, nullptr, 0, 512), 0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, "", 0, 512), 0);
+  EXPECT_EQ(
+      HttpSetRequestBodyFileInternal(h_post, testing::TempDir().c_str(), 0, 512),
+      0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), -1, 512),
+            0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 0), 0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 1024),
+            0);
+  EXPECT_EQ(
+      HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 600, 512), 0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(
+                h_post, (temp_path + ".missing").c_str(), 0, 512),
+            0);
+  // Handle stays healthy after rejected file-body calls and accepts valid range.
+  EXPECT_EQ(HttpGetErrorClassInternal(h_post), kHttpErrorNone);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 256, 512),
+            1);
+
+  auto op = FindOperation(h_post);
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->request_body_file_path, temp_path);
+  EXPECT_EQ(op->request_body_file_offset, 256);
+  EXPECT_EQ(op->request_body_file_length, 512);
+
+  // Monotonic upload progress tracking never moves backward.
+  op->RecordUploadBytesSent(128);
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_post), 128);
+  op->RecordUploadBytesSent(64);
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_post), 128);
+  op->RecordUploadBytesSent(512);
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h_post), 512);
+
+  // Rejects re-binding once started or canceled.
+  op->started.store(true, std::memory_order_release);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 512),
+            0);
+  HttpCancelRequestInternal(h_post);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 512),
+            0);
+  HttpDestroyRequestInternal(h_post);
+
+  // Rejects binding after pipe bytes have already been queued.
+  int64_t h_piped = HttpCreateRequestInternal(
+      "POST", "http://127.0.0.1:80/piped", "", "", 512);
+  ASSERT_GT(h_piped, 0);
+  uint8_t byte = 0x5A;
+  EXPECT_EQ(HttpTryWriteRequestBodyInternal(h_piped, &byte, 1), 1);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_piped, temp_path.c_str(), 0, 512),
+            0);
+  HttpDestroyRequestInternal(h_piped);
 }
 
 }  // namespace
