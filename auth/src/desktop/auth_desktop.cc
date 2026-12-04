@@ -15,6 +15,7 @@
 #include "auth/src/desktop/auth_desktop.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -169,10 +170,13 @@ bool Auth::GetAuthTokenForRegistry(App* app, void* /*unused*/, void* out) {
     // Make sure the persistent cache is loaded.
     (void)auth->current_user();
 
-    auto result = static_cast<std::string*>(out);
-    MutexLock lock(auth->auth_data_->token_listener_mutex);
-    auto auth_impl = static_cast<AuthImpl*>(auth->auth_data_->auth_impl);
-    *result = auth_impl->token_refresh_thread.CurrentAuthToken();
+    if (out) {
+      auto result = static_cast<std::string*>(out);
+      result->clear();
+      UserView::TryRead(auth->auth_data_, [&](const UserView::Reader& user) {
+        *result = user->id_token;
+      });
+    }
     return true;
   }
   return false;
@@ -543,15 +547,18 @@ class CurrentUserBlockListener : public firebase::auth::AuthStateListener {
 User Auth::current_user() {
   if (!auth_data_) return User(nullptr);
 
-  // Add a listener and wait for the first trigger.
-  CurrentUserBlockListener listener;
-  AddAuthStateListener(&listener);
-  // If the persistent cache has not be loaded, this would wait until the
-  // loading is finished and OnAuthStateChanged() is triggered.
-  // If it has been loaded, OnAuthStateChanged() should be triggered recursively
-  // and synchronously when AddAuthStateListener() is called.
-  listener.WaitForEvent();
-  RemoveAuthStateListener(&listener);
+  if (auth_data_->persistent_cache_load_pending.load(
+          std::memory_order_acquire)) {
+    // Add a listener and wait for the first trigger.
+    CurrentUserBlockListener listener;
+    AddAuthStateListener(&listener);
+    // If the persistent cache has not been loaded, this waits until loading
+    // finishes and OnAuthStateChanged() is triggered.
+    // If it finished racing with the check above, OnAuthStateChanged() is
+    // triggered synchronously inside AddAuthStateListener().
+    listener.WaitForEvent();
+    RemoveAuthStateListener(&listener);
+  }
 
   {
     MutexLock lock(auth_data_->future_impl.mutex());
