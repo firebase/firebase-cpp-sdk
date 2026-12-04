@@ -128,13 +128,13 @@ TEST_F(AuthRequestHeartbeatTest, TestResetPasswordRequestHasHeartbeat) {
 #endif  // FIREBASE_PLATFORM_DESKTOP
 
 #if FIREBASE_PLATFORM_DESKTOP
-TEST_F(AuthRequestHeartbeatTest, TestSecureTokenRequestDoesNotHaveHeartbeat) {
+TEST_F(AuthRequestHeartbeatTest, TestSecureTokenRequestHasHeartbeat) {
   SecureTokenRequest request(*app_, "APIKEY", "email");
 
-  // SecureTokenRequest should not have heartbeat payload since it is sent
-  // to a backend that does not support the payload.
-  EXPECT_EQ("", request.options().header[app_common::kApiClientHeader]);
-  EXPECT_EQ("", request.options().header[app_common::kXFirebaseGmpIdHeader]);
+  // The request headers should include both heartbeat payload and GMP App ID.
+  EXPECT_NE("", request.options().header[app_common::kApiClientHeader]);
+  EXPECT_EQ("com.google.firebase.testing",
+            request.options().header[app_common::kXFirebaseGmpIdHeader]);
 }
 #endif  // FIREBASE_PLATFORM_DESKTOP
 
