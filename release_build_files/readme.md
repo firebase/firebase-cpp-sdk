@@ -84,7 +84,7 @@ distributed as part of the core Firebase
 
 Feature                    | Required Libraries and Gradle Packages
 -------------------------- | --------------------------------------
-All Firebase SDKs          | platform(com.google.firebase:firebase-bom:35.1.0)
+All Firebase SDKs          | platform(com.google.firebase:firebase-bom:35.2.0)
 |                          | (Android Bill of Materials)
 Firebase Analytics         | libfirebase_analytics.a
 |                          | libfirebase_app.a
@@ -219,45 +219,45 @@ Feature                    | Required Frameworks and Cocoapods
 -------------------------- | ---------------------------------------
 Firebase Analytics         | firebase_analytics.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Analytics (13.1.1)
+|                          | Firebase/Analytics (13.2.0)
 Firebase App Check         | firebase_app_check.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/AppCheck (13.1.1)
+|                          | Firebase/AppCheck (13.2.0)
 Firebase Authentication    | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Auth (13.2.0)
 Cloud Firestore            | firebase_firestore.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Firestore (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Firestore (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Functions         | firebase_functions.xcframework
 |                          | firebase_auth.xcframework (optional)
 |                          | firebase.xcframework
-|                          | Firebase/Functions (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Functions (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Installations     | firebase_installations.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Installations (13.1.1)
+|                          | Firebase/Installations (13.2.0)
 Firebase Cloud Messaging   | firebase_messaging.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Messaging (13.1.1)
+|                          | Firebase/Messaging (13.2.0)
 Firebase Realtime Database | firebase_database.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Database (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Database (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Remote Config     | firebase_remote_config.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/RemoteConfig (13.1.1)
+|                          | Firebase/RemoteConfig (13.2.0)
 Firebase Storage           | firebase_storage.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Storage (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Storage (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 User Messaging Platform    | firebase_ump.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/CoreOnly (13.1.1)
+|                          | Firebase/CoreOnly (13.2.0)
 |                          | GoogleUserMessagingPlatform (3.1.0)
 
 Important: Each version of the Firebase C++ SDK supports a specific version of
@@ -278,45 +278,45 @@ Feature                    | Required Libraries and Cocoapods
 -------------------------- | -----------------------------------------
 Firebase Analytics         | libfirebase_analytics.a
 |                          | libfirebase_app.a
-|                          | Firebase/Analytics (13.1.1)
+|                          | Firebase/Analytics (13.2.0)
 Firebase App Check         | firebase_app_check.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/AppCheck (13.1.1)
+|                          | Firebase/AppCheck (13.2.0)
 Firebase Authentication    | libfirebase_auth.a
 |                          | libfirebase_app.a
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Auth (13.2.0)
 Cloud Firestore            | libfirebase_firestore.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Firestore (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Firestore (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Functions         | libfirebase_functions.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a (optional)
-|                          | Firebase/Functions (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Functions (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Installations     | libfirebase_installations.a
 |                          | libfirebase_app.a
-|                          | Firebase/Installations (13.1.1)
+|                          | Firebase/Installations (13.2.0)
 Firebase Cloud Messaging   | libfirebase_messaging.a
 |                          | libfirebase_app.a
-|                          | Firebase/Messaging (13.1.1)
+|                          | Firebase/Messaging (13.2.0)
 Firebase Realtime Database | libfirebase_database.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Database (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Database (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 Firebase Remote Config     | libfirebase_remote_config.a
 |                          | libfirebase_app.a
-|                          | Firebase/RemoteConfig (13.1.1)
+|                          | Firebase/RemoteConfig (13.2.0)
 Firebase Storage           | libfirebase_storage.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Storage (13.1.1)
-|                          | Firebase/Auth (13.1.1)
+|                          | Firebase/Storage (13.2.0)
+|                          | Firebase/Auth (13.2.0)
 User Messaging Platform    | libfirebase_ump.a
 |                          | libfirebase_app.a
-|                          | Firebase/CoreOnly (13.1.1)
+|                          | Firebase/CoreOnly (13.2.0)
 |                          | GoogleUserMessagingPlatform (3.1.0)
 
 Important: Each version of the Firebase C++ SDK supports a specific version of
@@ -461,7 +461,7 @@ Authentication       | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32`
 App Check            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32`
 Firestore            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32, shell32, dbghelp`
 Functions            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32`
-Realtime Database    | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, psapi, userenv, shell32`
+Realtime Database    | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, shell32`
 Remote Config        | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32, icu`
 Storage              | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32`
 
@@ -615,14 +615,72 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
-    - App Check: Default-initialized `AppCheckToken::expire_time_millis` to `0`
-      and populated it from the JWT `exp` claim in iOS token change
+    - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
+      uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
+      default member initializers to `ConfigInfo`, captured throttle end times
+      from Android `FetchAndActivate()`, and clamped negative/out-of-range
+      timestamps across Android, iOS, and Desktop.
+    - Database (Desktop): Added exponential backoff to Realtime Database
+      reconnection attempts to prevent tight reconnect loops.
+    - General (Desktop): Fixed Auth and App Check staying registered with their
+      `App` after being deleted. Previously a deleted `AppCheck` instance could
+      be silently re-created by other products using the same `App`.
+    - Database (Desktop): Fixed `Database::set_persistence_enabled()` not being
+      preserved across recreated `Database` instances for the same `App` and
+      database URL.
+    - Database (Desktop): Fixed cached objects with priorities set (via
+      `SetPriority()` or `SetValueAndPriority()`) being read back from the
+      offline persistence cache as corrupted or null values.
+    - Firestore (Desktop): Fixed an assertion abort when `Auth::SignOut()`
+      races a Firestore token request.
+    - Remote Config (Android): Fixed an out-of-bounds stack read when converting
+      byte-array config values to `Variant` in `GetAll()`.
+    - Storage (Desktop): Fixed a crash when destroying a `Listener` that was
+      never passed to a storage operation.
+    - App Check (Desktop): Fixed requests from any `App` other than the first
+      one created being sent without an App Check token.
+
+### 14.2.0
+- Changes
+    - General (Android): Update to Firebase Android BoM version 35.2.0.
+    - General (iOS): Update to Firebase CocoaPods version 13.2.0.
+    - App Check (Desktop): The App Check Debug Provider now automatically loads
+      CLI-provisioned debug tokens from `~/.config/configstore/firebase-appcheck.json`
+      and the `FIREBASE_APPCHECK_DEBUG_TOKEN` / `AppCheckDebugToken` environment
+      variables, and logs an actionable recovery hint when a debug token is
+      rejected with HTTP 403.
+    - App Check: Initialized `AppCheckToken::expire_time_millis` to `0` by
+      default and populated it from the JWT `exp` claim in iOS token change
       notifications, fixing an `ArgumentOutOfRangeException` crash on iOS when
       listening to `TokenChanged` in Unity.
     - General (Desktop): Updated the bundled libcurl from 7.73.0 to 8.23.0.
       Windows apps linking the desktop libraries must now also link the
       `bcrypt`, `iphlpapi`, and `secur32` Windows SDK libraries, and macOS apps
-      must now also link the `SystemConfiguration` framework.
+      must now also link the `SystemConfiguration` framework. Builds that
+      supply their own libcurl via `CURL_SOURCE_DIR` require libcurl 8.14.0 or
+      newer built with WebSocket support.
+    - Database (Desktop): Replaced the uWebSockets/libuv WebSocket transport
+      with libcurl's WebSocket implementation, driven by one lightweight
+      event-driven thread per connection. Windows apps no longer need to link
+      `psapi` or `userenv` for the Realtime Database. Realtime Database
+      connections now honor the same proxy environment variables
+      (`https_proxy`, `all_proxy`, `no_proxy`, ...) as the REST transport.
+    - General (Desktop): REST and WebSocket connections now share one TLS
+      policy: peer and hostname verification are always on, TLS 1.2 is the
+      minimum version, and certificates are validated against the OS trust
+      store (Schannel on Windows, the keychain on macOS) or the distribution's
+      CA bundle on Linux. The same policy applies to the TLS connection to an
+      HTTPS proxy, if one is configured.
+    - General (Linux Desktop): Fixed TLS connections failing with
+      `CURLE_SSL_CACERT_BADFILE` on distributions whose CA bundle lives at a
+      different path than on the machine the SDK was built on (for example
+      RHEL, Fedora, or openSUSE). The CA bundle and directory are now located
+      at runtime; the `CURL_CA_BUNDLE`, `SSL_CERT_FILE`, and `SSL_CERT_DIR`
+      environment variables are honored if set before the first request
+      (they are ignored in setuid/setgid processes).
+    - Database (Desktop): Fixed writes being silently dropped, and the
+      following request corrupted, when the serialized request was an exact
+      multiple of 16384 bytes long.
     - General (Linux Desktop): Fixed a potential 1-byte buffer underflow and file
       descriptor leak when reading `/etc/timezone` in `GetTimezone()`.
     - Database, Functions, Storage (Android): Fixed a crash in `GetInstance()`

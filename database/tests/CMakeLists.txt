@@ -201,6 +201,16 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_rtdb_desktop_level_db_persistence_storage_engine_test
+  SOURCES
+    desktop/persistence/level_db_persistence_storage_engine_test.cc
+  DEPENDS
+    firebase_database
+    firebase_testing
+    leveldb
+)
+
+firebase_cpp_cc_test(
   firebase_rtdb_desktop_flatbuffer_conversion_test
   SOURCES
     desktop/persistence/flatbuffer_conversions_test.cc
@@ -328,6 +338,16 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_rtdb_desktop_database_desktop_test
+  SOURCES
+    desktop/database_desktop_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_database
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
   firebase_rtdb_common_database_reference_test
   SOURCES
     common/database_reference_test.cc
@@ -342,21 +362,41 @@ firebase_cpp_cc_test(
   SOURCES
     desktop/connection/web_socket_client_impl_test.cc
   INCLUDES
+    ${CURL_SOURCE_DIR}/include
     ${OPENSSL_INCLUDE_DIR}
-    ${UWEBSOCKETS_SOURCE_DIR}/..
   DEPENDS
     firebase_database
     firebase_testing
+    libcurl
     ${OPENSSL_CRYPTO_LIBRARY}
-    libuWS
 )
 
 if(MSVC)
+  # - WIN32_LEAN_AND_MEAN prevents <windows.h> from pulling in legacy
+  #   <winsock.h>, which conflicts with <winsock2.h>.
+  # - CURL_STATICLIB=1 tells <curl/curl.h> (included via
+  #   web_socket_client_impl.h) that libcurl is linked statically rather than
+  #   imported from a DLL (__declspec(dllimport)).
   target_compile_definitions(firebase_rtdb_desktop_connection_web_socket_client_impl_test
     PRIVATE
       -DWIN32_LEAN_AND_MEAN
+      -DCURL_STATICLIB=1
+  )
+  # TestWebSocketEchoServer calls Winsock2 socket APIs directly.
+  target_link_libraries(firebase_rtdb_desktop_connection_web_socket_client_impl_test
+    PRIVATE
+      ws2_32
   )
 endif()
+
+firebase_cpp_cc_test(
+  firebase_rtdb_desktop_connection_retry_helper_test
+  SOURCES
+    desktop/connection/retry_helper_test.cc
+  DEPENDS
+    firebase_database
+    firebase_testing
+)
 
 firebase_cpp_cc_test(
   firebase_rtdb_desktop_connection_connection_test
@@ -364,12 +404,24 @@ firebase_cpp_cc_test(
     desktop/connection/connection_test.cc
   INCLUDES
     ${OPENSSL_INCLUDE_DIR}
-    ${UWEBSOCKETS_SOURCE_DIR}/..
   DEPENDS
     ${OPENSSL_CRYPTO_DIR}
-    libuWS
     firebase_app_for_testing
     firebase_database
     firebase_testing
 )
+
+if(MSVC)
+  # connection_test.cc includes <winsock2.h> (GetClosedLoopbackPort) after
+  # SDK headers that include <windows.h>; WIN32_LEAN_AND_MEAN keeps
+  # <windows.h> from pulling in the conflicting legacy <winsock.h>.
+  target_compile_definitions(firebase_rtdb_desktop_connection_connection_test
+    PRIVATE
+      -DWIN32_LEAN_AND_MEAN
+  )
+  target_link_libraries(firebase_rtdb_desktop_connection_connection_test
+    PRIVATE
+      ws2_32
+  )
+endif()
 
