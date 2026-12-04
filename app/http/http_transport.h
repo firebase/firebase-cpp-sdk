@@ -176,6 +176,8 @@ struct HttpOperation {
   size_t resp_buffered_bytes = 0;
   bool resp_eof = false;
   bool resp_read_armed = false;
+  std::vector<size_t> resp_wait_targets;
+  size_t resp_wait_min_target = 0;
 
   // Terminal failure / cancellation / single-start state.
   std::atomic<bool> started{false};

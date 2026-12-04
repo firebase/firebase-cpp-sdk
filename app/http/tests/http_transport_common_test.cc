@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -496,6 +498,239 @@ TEST(HttpTransportCommonTest, SetRequestBodyFileValidationAndUploadBytesSent) {
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_piped, temp_path.c_str(), 0, 512),
             0);
   HttpDestroyRequestInternal(h_piped);
+}
+
+TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) {
+  auto wait_for_waiter_count = [](const std::shared_ptr<HttpOperation>& target_op,
+                                  size_t expected_count) {
+    for (int i = 0; i < 500; ++i) {
+      {
+        std::lock_guard<std::mutex> lock(target_op->mutex);
+        if (target_op->resp_wait_targets.size() == expected_count) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+
+  // 1. Validation, unknown handle, and zero-timeout non-blocking behavior.
+  uint8_t probe[16] = {};
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(999999999, probe, 16, 10),
+            kHttpReadErrorOrCanceled);
+
+  int64_t h = HttpCreateRequestInternal("GET", "http://127.0.0.1:80/coalesce",
+                                        "", "", kNoRequestContent);
+  ASSERT_GT(h, 0);
+  auto op = FindOperation(h);
+  ASSERT_NE(op, nullptr);
+
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, nullptr, 16, 10),
+            kHttpReadErrorOrCanceled);
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 0, 10),
+            kHttpReadErrorOrCanceled);
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 16, -1),
+            kHttpReadErrorOrCanceled);
+
+  // timeout_ms == 0 returns WouldBlock immediately without arming resp_read_armed.
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 16, 0),
+            kHttpReadWouldBlock);
+  // Non-zero timeout on empty buffer also returns WouldBlock without arming.
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 16, 5),
+            kHttpReadWouldBlock);
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    EXPECT_FALSE(op->resp_read_armed);
+  }
+
+  // timeout_ms == 0 drains immediately when data is already buffered.
+  const uint8_t quick[4] = {'a', 'b', 'c', 'd'};
+  op->PushResponseBytes(quick, sizeof(quick));
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, sizeof(probe), 0), 4);
+  EXPECT_EQ(std::memcmp(probe, quick, 4), 0);
+
+  // 2. Coalesces four 16 KiB chunks after reader is deterministically waiting.
+  std::thread producer([op, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op, 1));
+    std::vector<uint8_t> part(16 * 1024);
+    for (int i = 0; i < 4; ++i) {
+      std::fill(part.begin(), part.end(), static_cast<uint8_t>(0x10 + i));
+      op->PushResponseBytes(part.data(), part.size());
+    }
+  });
+  std::vector<uint8_t> out(64 * 1024);
+  int32_t n = HttpReadResponseBodyWaitInternal(
+      h, out.data(), static_cast<int32_t>(out.size()), 5000);
+  producer.join();
+  EXPECT_EQ(n, 64 * 1024);
+  EXPECT_EQ(out[0], 0x10);
+  EXPECT_EQ(out[16 * 1024], 0x11);
+  EXPECT_EQ(out[48 * 1024], 0x13);
+
+  // 3. Partial buffer (< target) returns available bytes cleanly after timeout.
+  const uint8_t partial[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  op->PushResponseBytes(partial, sizeof(partial));
+  int32_t partial_n = HttpReadResponseBodyWaitInternal(
+      h, out.data(), static_cast<int32_t>(out.size()), 15);
+  EXPECT_EQ(partial_n, 10);
+  EXPECT_EQ(std::memcmp(out.data(), partial, sizeof(partial)), 0);
+
+  // 4. Target clamping above kLowWaterResponseBytes + low-water resume hook.
+  std::atomic<int> resume_calls{0};
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    op->on_response_space_available = [&resume_calls]() {
+      resume_calls.fetch_add(1, std::memory_order_relaxed);
+    };
+  }
+  const size_t huge_want = kLowWaterResponseBytes * 2;
+  std::vector<uint8_t> huge_out(huge_want);
+  std::thread clamp_producer([op, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op, 1));
+    std::vector<uint8_t> chunk(kLowWaterResponseBytes, 0xAB);
+    op->PushResponseBytes(chunk.data(), chunk.size());
+  });
+  auto t_clamp = std::chrono::steady_clock::now();
+  int32_t clamp_n = HttpReadResponseBodyWaitInternal(
+      h, huge_out.data(), static_cast<int32_t>(huge_out.size()), 5000);
+  auto clamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t_clamp)
+                      .count();
+  clamp_producer.join();
+  EXPECT_EQ(static_cast<size_t>(clamp_n), kLowWaterResponseBytes);
+  EXPECT_LT(clamp_ms, 1000);
+  EXPECT_EQ(resume_calls.load(), 1);
+
+  // 5. Partial tail + MarkResponseComplete wakes immediately instead of waiting.
+  std::thread eof_producer([op, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op, 1));
+    const uint8_t tail[5] = {'t', 'a', 'i', 'l', '!'};
+    op->PushResponseBytes(tail, sizeof(tail));
+    op->MarkResponseComplete();
+  });
+  auto t0 = std::chrono::steady_clock::now();
+  int32_t tail_n = HttpReadResponseBodyWaitInternal(
+      h, out.data(), static_cast<int32_t>(out.size()), 5000);
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  eof_producer.join();
+  EXPECT_EQ(tail_n, 5);
+  EXPECT_LT(elapsed_ms, 1000);
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(
+                h, out.data(), static_cast<int32_t>(out.size()), 5000),
+            0);
+  HttpDestroyRequestInternal(h);
+
+  // 6. MarkFailed wakes a waiting reader immediately (empty and buffered cases).
+  int64_t h_fail = HttpCreateRequestInternal(
+      "GET", "http://127.0.0.1:80/wait-fail", "", "", kNoRequestContent);
+  ASSERT_GT(h_fail, 0);
+  auto op_fail = FindOperation(h_fail);
+  ASSERT_NE(op_fail, nullptr);
+  std::thread failer([op_fail, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op_fail, 1));
+    op_fail->MarkFailed("boom", kHttpErrorConnect);
+  });
+  auto tf0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(
+                h_fail, out.data(), static_cast<int32_t>(out.size()), 5000),
+            kHttpReadErrorOrCanceled);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - tf0)
+                .count(),
+            1000);
+  failer.join();
+  HttpDestroyRequestInternal(h_fail);
+
+  // Buffered bytes pushed before MarkFailed are drained before returning error.
+  int64_t h_fail_buf = HttpCreateRequestInternal(
+      "GET", "http://127.0.0.1:80/wait-fail-buf", "", "", kNoRequestContent);
+  ASSERT_GT(h_fail_buf, 0);
+  auto op_fail_buf = FindOperation(h_fail_buf);
+  ASSERT_NE(op_fail_buf, nullptr);
+  std::thread failer_buf([op_fail_buf, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op_fail_buf, 1));
+    const uint8_t pre[3] = {'x', 'y', 'z'};
+    op_fail_buf->PushResponseBytes(pre, sizeof(pre));
+    op_fail_buf->MarkFailed("mid-stream failure", kHttpErrorConnect);
+  });
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(
+                h_fail_buf, out.data(), static_cast<int32_t>(out.size()), 5000),
+            3);
+  failer_buf.join();
+  EXPECT_EQ(HttpReadResponseBodyWaitInternal(
+                h_fail_buf, out.data(), static_cast<int32_t>(out.size()), 5000),
+            kHttpReadErrorOrCanceled);
+  HttpDestroyRequestInternal(h_fail_buf);
+
+  // 7. Cancellation wakes a waiting reader immediately.
+  int64_t h_cancel = HttpCreateRequestInternal(
+      "GET", "http://127.0.0.1:80/wait-cancel", "", "", kNoRequestContent);
+  ASSERT_GT(h_cancel, 0);
+  auto op_cancel = FindOperation(h_cancel);
+  ASSERT_NE(op_cancel, nullptr);
+  std::thread canceler([h_cancel, op_cancel, &wait_for_waiter_count]() {
+    ASSERT_TRUE(wait_for_waiter_count(op_cancel, 1));
+    HttpCancelRequestInternal(h_cancel);
+  });
+  auto tc0 = std::chrono::steady_clock::now();
+  int32_t rc = HttpReadResponseBodyWaitInternal(
+      h_cancel, out.data(), static_cast<int32_t>(out.size()), 5000);
+  auto cancel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - tc0)
+                       .count();
+  canceler.join();
+  EXPECT_EQ(rc, kHttpReadErrorOrCanceled);
+  EXPECT_LT(cancel_ms, 1000);
+  HttpDestroyRequestInternal(h_cancel);
+
+  // 8. Non-LIFO concurrent waiters: exiting waiter A (larger target, shorter
+  // timeout) must not clobber waiter B's smaller target.
+  int64_t h_non_lifo = HttpCreateRequestInternal(
+      "GET", "http://127.0.0.1:80/wait-non-lifo", "", "", kNoRequestContent);
+  ASSERT_GT(h_non_lifo, 0);
+  auto op_non_lifo = FindOperation(h_non_lifo);
+  ASSERT_NE(op_non_lifo, nullptr);
+
+  int32_t res_a = 0;
+  std::thread waiter_a([h_non_lifo, &res_a]() {
+    std::vector<uint8_t> buf(64 * 1024);
+    res_a = HttpReadResponseBodyWaitInternal(
+        h_non_lifo, buf.data(), static_cast<int32_t>(buf.size()), 150);
+  });
+  ASSERT_TRUE(wait_for_waiter_count(op_non_lifo, 1));
+
+  int32_t res_b = 0;
+  int64_t waiter_b_ms = 0;
+  std::thread waiter_b([h_non_lifo, &res_b, &waiter_b_ms]() {
+    std::vector<uint8_t> buf(16 * 1024);
+    auto tb0 = std::chrono::steady_clock::now();
+    res_b = HttpReadResponseBodyWaitInternal(
+        h_non_lifo, buf.data(), static_cast<int32_t>(buf.size()), 5000);
+    waiter_b_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - tb0)
+                      .count();
+  });
+  ASSERT_TRUE(wait_for_waiter_count(op_non_lifo, 2));
+
+  // Wait for waiter_a to time out and exit while waiter_b stays parked.
+  waiter_a.join();
+  EXPECT_EQ(res_a, kHttpReadWouldBlock);
+  {
+    std::lock_guard<std::mutex> lock(op_non_lifo->mutex);
+    ASSERT_EQ(op_non_lifo->resp_wait_targets.size(), 1u);
+    EXPECT_EQ(op_non_lifo->resp_wait_min_target, 16u * 1024u);
+  }
+
+  // Pushing exactly 16 KiB must wake waiter_b immediately (not wait for 5s).
+  std::vector<uint8_t> payload_b(16 * 1024, 0x7E);
+  op_non_lifo->PushResponseBytes(payload_b.data(), payload_b.size());
+  waiter_b.join();
+  EXPECT_EQ(res_b, 16 * 1024);
+  EXPECT_LT(waiter_b_ms, 1000);
+  HttpDestroyRequestInternal(h_non_lifo);
 }
 
 }  // namespace

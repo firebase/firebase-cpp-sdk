@@ -90,6 +90,16 @@ std::string HttpGetResponseHeadersInternal(int64_t handle);
 int32_t HttpTryReadResponseBodyInternal(int64_t handle, void* dest,
                                         int32_t max_length);
 
+// Coalesced blocking read of up to `max_length` response body bytes. Waits up
+// to `timeout_ms` (`>= 0`) for `min(max_length, kLowWaterResponseBytes)` bytes
+// to accumulate, clean EOF, transport error, or cancellation, then copies
+// whatever is buffered. Returns bytes copied (`> 0`), `0` on clean EOF, `-2`
+// if nothing arrived within `timeout_ms` (without arming the event pump), or
+// `-1` on invalid arguments, transport error, or cancellation.
+int32_t HttpReadResponseBodyWaitInternal(int64_t handle, void* dest,
+                                         int32_t max_length,
+                                         int32_t timeout_ms);
+
 // Returns the terminal transport error message for `handle`, if any.
 std::string HttpGetErrorInternal(int64_t handle);
 

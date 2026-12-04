@@ -435,6 +435,7 @@ bool HttpOperation::PushResponseBytes(const uint8_t* bytes, size_t length) {
   chunk.data.assign(bytes, bytes + length);
 
   bool notify = false;
+  bool wake_waiter = false;
   bool over_high_water = false;
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -448,6 +449,13 @@ bool HttpOperation::PushResponseBytes(const uint8_t* bytes, size_t length) {
       resp_read_armed = false;
       notify = true;
     }
+    if (!resp_wait_targets.empty() &&
+        resp_buffered_bytes >= resp_wait_min_target) {
+      wake_waiter = true;
+    }
+  }
+  if (wake_waiter) {
+    resp_cv.notify_all();
   }
   if (notify) {
     PostCompletionEvent(id, kHttpEventResponseBodyAvailable);
@@ -482,6 +490,7 @@ void HttpOperation::MarkResponseComplete() {
     }
   }
   req_cv.notify_all();
+  resp_cv.notify_all();
   if (notify_req) {
     PostCompletionEvent(id, kHttpEventRequestSpaceAvailable);
   }
@@ -805,6 +814,70 @@ std::string HttpGetResponseHeadersInternal(int64_t handle) {
   return out;
 }
 
+namespace {
+
+struct DrainResult {
+  size_t copied = 0;
+  std::function<void()> resume_backend;
+};
+
+// Registers a waiting reader's byte threshold on `op->resp_wait_targets` while
+// `op->mutex` is held and keeps `op->resp_wait_min_target` exact even when
+// concurrent waiters exit out of order (non-LIFO).
+class ScopedResponseWaiter {
+ public:
+  ScopedResponseWaiter(http::HttpOperation* op, size_t target)
+      : op_(op), target_(target) {
+    op_->resp_wait_targets.push_back(target_);
+    RecomputeMin();
+  }
+
+  ~ScopedResponseWaiter() {
+    auto it = std::find(op_->resp_wait_targets.begin(),
+                        op_->resp_wait_targets.end(), target_);
+    if (it != op_->resp_wait_targets.end()) {
+      op_->resp_wait_targets.erase(it);
+    }
+    RecomputeMin();
+  }
+
+ private:
+  void RecomputeMin() {
+    op_->resp_wait_min_target =
+        op_->resp_wait_targets.empty()
+            ? 0
+            : *std::min_element(op_->resp_wait_targets.begin(),
+                                op_->resp_wait_targets.end());
+  }
+
+  http::HttpOperation* op_;
+  size_t target_;
+};
+
+DrainResult DrainResponseBytesLocked(http::HttpOperation* op, uint8_t* out,
+                                     size_t want) {
+  DrainResult result;
+  size_t before = op->resp_buffered_bytes;
+  while (result.copied < want && !op->resp_chunks.empty()) {
+    http::ByteChunk& front = op->resp_chunks.front();
+    size_t take = (std::min)(want - result.copied, front.remaining());
+    std::memcpy(out + result.copied, front.data.data() + front.offset, take);
+    front.offset += take;
+    result.copied += take;
+    op->resp_buffered_bytes -= take;
+    if (front.remaining() == 0) {
+      op->resp_chunks.pop_front();
+    }
+  }
+  if (result.copied > 0 && before >= http::kLowWaterResponseBytes &&
+      op->resp_buffered_bytes <= http::kLowWaterResponseBytes) {
+    result.resume_backend = op->on_response_space_available;
+  }
+  return result;
+}
+
+}  // namespace
+
 int32_t HttpTryReadResponseBodyInternal(int64_t handle, void* dest,
                                         int32_t max_length) {
   if (max_length <= 0 || dest == nullptr) {
@@ -815,35 +888,15 @@ int32_t HttpTryReadResponseBodyInternal(int64_t handle, void* dest,
     return http::kHttpReadErrorOrCanceled;
   }
 
-  size_t copied = 0;
-  bool crossed_low_water = false;
-  std::function<void()> resume_backend;
+  DrainResult drain;
   {
     std::lock_guard<std::mutex> lock(op->mutex);
     if (op->IsCanceled()) {
       return http::kHttpReadErrorOrCanceled;
     }
-    size_t before = op->resp_buffered_bytes;
-    auto* out = static_cast<uint8_t*>(dest);
-    size_t want = static_cast<size_t>(max_length);
-    while (copied < want && !op->resp_chunks.empty()) {
-      http::ByteChunk& front = op->resp_chunks.front();
-      size_t take = (std::min)(want - copied, front.remaining());
-      std::memcpy(out + copied, front.data.data() + front.offset, take);
-      front.offset += take;
-      copied += take;
-      op->resp_buffered_bytes -= take;
-      if (front.remaining() == 0) {
-        op->resp_chunks.pop_front();
-      }
-    }
-    if (copied > 0) {
-      if (before >= http::kLowWaterResponseBytes &&
-          op->resp_buffered_bytes <= http::kLowWaterResponseBytes) {
-        crossed_low_water = true;
-        resume_backend = op->on_response_space_available;
-      }
-    } else {
+    drain = DrainResponseBytesLocked(op.get(), static_cast<uint8_t*>(dest),
+                                     static_cast<size_t>(max_length));
+    if (drain.copied == 0) {
       if (op->failed) {
         return http::kHttpReadErrorOrCanceled;
       }
@@ -855,15 +908,63 @@ int32_t HttpTryReadResponseBodyInternal(int64_t handle, void* dest,
     }
   }
 
-  if (crossed_low_water) {
-    op->resp_cv.notify_all();
-    if (resume_backend) {
-      resume_backend();
-    }
-  } else if (copied > 0) {
-    op->resp_cv.notify_all();
+  op->resp_cv.notify_all();
+  if (drain.resume_backend) {
+    drain.resume_backend();
   }
-  return static_cast<int32_t>(copied);
+  return static_cast<int32_t>(drain.copied);
+}
+
+int32_t HttpReadResponseBodyWaitInternal(int64_t handle, void* dest,
+                                         int32_t max_length,
+                                         int32_t timeout_ms) {
+  if (max_length <= 0 || dest == nullptr || timeout_ms < 0) {
+    return http::kHttpReadErrorOrCanceled;
+  }
+  auto op = http::FindOperation(handle);
+  if (!op) {
+    return http::kHttpReadErrorOrCanceled;
+  }
+
+  const size_t want = static_cast<size_t>(max_length);
+  // Clamp the coalescing target strictly below kMaxResponseBufferBytes so the
+  // backend never pauses on high-water backpressure while we are waiting.
+  const size_t target = (std::min)(want, http::kLowWaterResponseBytes);
+
+  DrainResult drain;
+  {
+    std::unique_lock<std::mutex> lock(op->mutex);
+    if (!op->IsCanceled() && !op->failed && !op->resp_eof &&
+        op->resp_buffered_bytes < target && timeout_ms > 0) {
+      ScopedResponseWaiter waiter(op.get(), target);
+      op->resp_cv.wait_for(
+          lock, std::chrono::milliseconds(timeout_ms), [&op, target]() {
+            return op->resp_buffered_bytes >= target || op->resp_eof ||
+                   op->failed || op->IsCanceled();
+          });
+    }
+
+    if (op->IsCanceled()) {
+      return http::kHttpReadErrorOrCanceled;
+    }
+    drain = DrainResponseBytesLocked(op.get(), static_cast<uint8_t*>(dest),
+                                     want);
+    if (drain.copied == 0) {
+      if (op->failed) {
+        return http::kHttpReadErrorOrCanceled;
+      }
+      if (op->resp_eof) {
+        return 0;
+      }
+      return http::kHttpReadWouldBlock;
+    }
+  }
+
+  op->resp_cv.notify_all();
+  if (drain.resume_backend) {
+    drain.resume_backend();
+  }
+  return static_cast<int32_t>(drain.copied);
 }
 
 std::string HttpGetErrorInternal(int64_t handle) {
