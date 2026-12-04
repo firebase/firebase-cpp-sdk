@@ -1384,8 +1384,8 @@ def main(argv):
         # actually appear in this archive.
         with timer.phase("filter renames", log=False):
           (_, archive_symbols) = get_archive_symbols(input_path[1])
-          archive_renames = {old: new for (old, new) in rename_symbols.items()
-                             if old in archive_symbols}
+          archive_renames = {old: rename_symbols[old] for old in archive_symbols
+                             if old in rename_symbols}
           logging.debug(
               "Creating symbol redefinition file for %d of %d symbols",
               len(archive_renames), len(rename_symbols))
