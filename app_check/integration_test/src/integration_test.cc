@@ -494,6 +494,98 @@ firebase::database::DatabaseReference FirebaseAppCheckTest::CreateWorkingPath(
 }
 
 // Test cases below.
+TEST_F(FirebaseAppCheckTest, TestNamedAppWithoutDefaultApp) {
+  // Run before any test initializes the default App so that no default FIRApp
+  // exists on iOS. Creating a named App invokes App Check's app-created
+  // callback and must bind to the named App rather than the default App.
+  ASSERT_EQ(firebase::App::GetInstance(), nullptr);
+
+  firebase::AppOptions options;
+  options.set_app_id("1:123456789012:ios:1234567890abcdef");
+  options.set_api_key("fake-api-key");
+  options.set_project_id("fake-project-id");
+  options.set_messaging_sender_id("123456789012");
+
+  {
+#if defined(__ANDROID__)
+    std::unique_ptr<firebase::App> named_app(firebase::App::Create(
+        options, "named_app_without_default", app_framework::GetJniEnv(),
+        app_framework::GetActivity()));
+#else
+    std::unique_ptr<firebase::App> named_app(
+        firebase::App::Create(options, "named_app_without_default"));
+#endif  // defined(__ANDROID__)
+    ASSERT_NE(named_app, nullptr);
+
+    std::unique_ptr<::firebase::app_check::AppCheck> app_check(
+        ::firebase::app_check::AppCheck::GetInstance(named_app.get()));
+    ASSERT_NE(app_check, nullptr);
+    EXPECT_EQ(app_check->app(), named_app.get());
+  }
+
+  // Also verify creating a named App and fetching a token with a custom
+  // provider factory installed, still with no default App configured.
+  class StubAppCheckProvider : public firebase::app_check::AppCheckProvider {
+   public:
+    void GetToken(std::function<void(firebase::app_check::AppCheckToken, int,
+                                     const std::string&)>
+                      completion_callback) override {
+      firebase::app_check::AppCheckToken token;
+      token.token = "named-app-stub-token";
+      token.expire_time_millis =
+          static_cast<int64_t>(std::time(nullptr)) * 1000 + 3600000;
+      completion_callback(token, firebase::app_check::kAppCheckErrorNone, "");
+    }
+  };
+
+  class StubAppCheckProviderFactory
+      : public firebase::app_check::AppCheckProviderFactory {
+   public:
+    firebase::app_check::AppCheckProvider* CreateProvider(
+        firebase::App* app) override {
+      last_app_ = app;
+      return &provider_;
+    }
+
+    firebase::App* last_app_ = nullptr;
+    StubAppCheckProvider provider_;
+  };
+
+  StubAppCheckProviderFactory factory;
+  firebase::app_check::AppCheck::SetAppCheckProviderFactory(&factory);
+  struct ResetFactoryGuard {
+    ~ResetFactoryGuard() {
+      firebase::app_check::AppCheck::SetAppCheckProviderFactory(nullptr);
+    }
+  } reset_factory_guard;
+
+  {
+#if defined(__ANDROID__)
+    std::unique_ptr<firebase::App> named_app_with_factory(firebase::App::Create(
+        options, "named_app_with_factory_without_default",
+        app_framework::GetJniEnv(), app_framework::GetActivity()));
+#else
+    std::unique_ptr<firebase::App> named_app_with_factory(firebase::App::Create(
+        options, "named_app_with_factory_without_default"));
+#endif  // defined(__ANDROID__)
+    ASSERT_NE(named_app_with_factory, nullptr);
+
+    std::unique_ptr<::firebase::app_check::AppCheck> app_check_with_factory(
+        ::firebase::app_check::AppCheck::GetInstance(
+            named_app_with_factory.get()));
+    ASSERT_NE(app_check_with_factory, nullptr);
+    EXPECT_EQ(app_check_with_factory->app(), named_app_with_factory.get());
+    app_check_with_factory->SetTokenAutoRefreshEnabled(false);
+
+    firebase::Future<::firebase::app_check::AppCheckToken> future =
+        app_check_with_factory->GetAppCheckToken(true);
+    ASSERT_TRUE(WaitForCompletion(future, "NamedAppWithoutDefault GetToken"));
+    ASSERT_NE(future.result(), nullptr);
+    EXPECT_EQ(future.result()->token, "named-app-stub-token");
+    EXPECT_EQ(factory.last_app_, named_app_with_factory.get());
+  }
+}
+
 TEST_F(FirebaseAppCheckTest, TestInitializeAndTerminate) {
   InitializeAppCheckWithDebug();
   InitializeApp();
@@ -624,6 +716,63 @@ TEST_F(FirebaseAppCheckTest, TestRemoveTokenChangedListener) {
   EXPECT_TRUE(WaitForCompletion(future, "GetToken"));
 
   ASSERT_EQ(token_changed_listener.num_token_changes_, 0);
+}
+
+TEST_F(FirebaseAppCheckTest, TestNamedAppListenerIsolation) {
+  InitializeAppCheckWithDebug();
+  InitializeApp();
+
+  firebase::AppOptions options = app_->options();
+#if defined(__ANDROID__)
+  std::unique_ptr<firebase::App> secondary_app(firebase::App::Create(
+      options, "secondary_app", app_framework::GetJniEnv(),
+      app_framework::GetActivity()));
+#else
+  std::unique_ptr<firebase::App> secondary_app(
+      firebase::App::Create(options, "secondary_app"));
+#endif  // defined(__ANDROID__)
+  ASSERT_NE(secondary_app, nullptr);
+
+  ::firebase::app_check::AppCheck* default_app_check =
+      ::firebase::app_check::AppCheck::GetInstance(app_);
+  std::unique_ptr<::firebase::app_check::AppCheck> secondary_app_check(
+      ::firebase::app_check::AppCheck::GetInstance(secondary_app.get()));
+  ASSERT_NE(default_app_check, nullptr);
+  ASSERT_NE(secondary_app_check, nullptr);
+  EXPECT_NE(default_app_check, secondary_app_check.get());
+  EXPECT_EQ(secondary_app_check->app(), secondary_app.get());
+
+  TestAppCheckListener default_listener;
+  TestAppCheckListener secondary_listener;
+  default_app_check->AddAppCheckListener(&default_listener);
+  secondary_app_check->AddAppCheckListener(&secondary_listener);
+
+  // Refreshing the secondary app's token should only notify its own listener.
+  firebase::Future<::firebase::app_check::AppCheckToken> secondary_future =
+      secondary_app_check->GetAppCheckToken(true);
+  if (WaitForCompletion(secondary_future, "Secondary GetToken") &&
+      secondary_future.result() != nullptr) {
+    EXPECT_NE(secondary_future.result()->token, "");
+    EXPECT_EQ(secondary_listener.num_token_changes_, 1);
+    EXPECT_EQ(default_listener.num_token_changes_, 0);
+  } else {
+    ADD_FAILURE() << "Secondary GetToken failed or returned null result.";
+  }
+
+  // Refreshing the default app's token should only notify the default listener.
+  firebase::Future<::firebase::app_check::AppCheckToken> default_future =
+      default_app_check->GetAppCheckToken(true);
+  if (WaitForCompletion(default_future, "Default GetToken") &&
+      default_future.result() != nullptr) {
+    EXPECT_NE(default_future.result()->token, "");
+    EXPECT_EQ(default_listener.num_token_changes_, 1);
+    EXPECT_EQ(secondary_listener.num_token_changes_, 1);
+  } else {
+    ADD_FAILURE() << "Default GetToken failed or returned null result.";
+  }
+
+  default_app_check->RemoveAppCheckListener(&default_listener);
+  secondary_app_check->RemoveAppCheckListener(&secondary_listener);
 }
 
 TEST_F(FirebaseAppCheckTest, TestSignIn) {
