@@ -40,7 +40,7 @@ EXIT /B %status%
   mkdir windows_%~1
   pushd windows_%~1
 
-  cmake .. -DFIREBASE_CPP_BUILD_TESTS=ON -DPROTOBUF_SRC_ROOT_FOLDER=%PROTOBUF_SRC_ROOT_FOLDER% %~2
+  cmake .. -DCMAKE_BUILD_TYPE=Debug -DFIREBASE_CPP_BUILD_TESTS=ON -DPROTOBUF_SRC_ROOT_FOLDER=%PROTOBUF_SRC_ROOT_FOLDER% %~2
 
   :: Check for errors, and return if there were any
   if %errorlevel% neq 0 (

@@ -291,10 +291,10 @@ if(DESKTOP)
   # The call below to build_external_dependencies will make sure that these
   # libraries exist before the libraries are imported via add_library.
   if (MSVC)
-    if (CMAKE_BUILD_TYPE)
-      set(BORINGSSL_LIB_SUBDIR "${CMAKE_BUILD_TYPE}")
-    else()
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
       set(BORINGSSL_LIB_SUBDIR "Debug")
+    else()
+      set(BORINGSSL_LIB_SUBDIR "Release")
     endif()
     set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/ssl.lib CACHE FILEPATH "" FORCE)
     set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/crypto.lib CACHE FILEPATH "" FORCE)
