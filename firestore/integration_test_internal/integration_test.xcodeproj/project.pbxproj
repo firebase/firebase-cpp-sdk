@@ -919,8 +919,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/firebase/firebase-ios-sdk.git";
 			requirement = {
-				kind = exactVersion;
-				version = 13.2.0;
+				kind = revision;
+				revision = 5ecd830ad336a187db05d245ac33297ba863942a;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
