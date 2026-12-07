@@ -5,9 +5,8 @@
 PLATFORM='Desktop'
 TEST_ONLY=''
 ARCH=''
-SSL=''
 # check options
-while getopts ":p:a:t:s:" opt; do
+while getopts ":p:a:t:" opt; do
     case $opt in
         p)
             PLATFORM=$OPTARG
@@ -20,9 +19,6 @@ while getopts ":p:a:t:s:" opt; do
                 TEST_ONLY="--running_only"
             fi
             ;;
-        s)
-            SSL=$OPTARG
-            ;;
         *)
             echo "unknown parameter"
             echo $OPTARG
@@ -34,7 +30,6 @@ done
 echo "PLATFORM: ${PLATFORM}"
 echo "ARCH: ${ARCH}"
 echo "TEST_ONLY: ${TEST_ONLY}"
-echo "SSL: ${SSL}"
 
 OS=''
 case "$OSTYPE" in
@@ -63,13 +58,12 @@ if [[ "${PLATFORM}" == "Desktop" ]]; then
         VCPKG_TRIPLET="x64-linux"
     elif [[ "${OS}" == "Mac" ]]; then
         VCPKG_TRIPLET="x64-osx"
-        echo "OPENSSL_ROOT_DIR=/usr/local/opt/openssl@1.1" >> $GITHUB_ENV
     elif [[ "${OS}" == "Windows" ]]; then
         VCPKG_TRIPLET="x64-windows-static"
     fi
     echo "VCPKG_TRIPLET=${VCPKG_TRIPLET}" >> $GITHUB_ENV
     echo "VCPKG_RESPONSE_FILE=external/vcpkg_${VCPKG_TRIPLET}_response_file.txt" >> $GITHUB_ENV
-    python3 scripts/gha/install_prereqs_desktop.py --gha_build --arch "${ARCH}" --ssl "${SSL}" ${TEST_ONLY} 
+    python3 scripts/gha/install_prereqs_desktop.py --gha_build --arch "${ARCH}" ${TEST_ONLY}
 fi
 
 if [[ "${TEST_ONLY}" == "" ]]; then

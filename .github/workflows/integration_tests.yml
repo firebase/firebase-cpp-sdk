@@ -23,10 +23,6 @@ on:
         description: 'CSV of VMs to run on'
         default: 'ubuntu-22.04,windows-2022,macos-26'
         required: true
-      desktop_ssl_variants:
-        description: 'CSV of desktop SSL variants to use'
-        default: 'openssl,boringssl'
-        required: true
       mobile_test_on:
         description: 'Run mobile tests on real and/or virtual devices? (separated by commas)'
         default: 'real,virtual'
@@ -71,7 +67,6 @@ jobs:
       matrix_arch_macos: ${{ steps.matrix_config.outputs.matrix_arch_macos }}
       matrix_arch_windows_linux: ${{ steps.matrix_config.outputs.matrix_arch_windows_linux }}
       matrix_arch_combined: ${{ steps.matrix_config.outputs.matrix_arch_combined }}
-      matrix_ssl: ${{ steps.matrix_config.outputs.matrix_ssl }}
       apis: ${{ steps.matrix_config.outputs.apis }}
       mobile_test_on: ${{ steps.matrix_config.outputs.mobile_test_on }}
       android_device: ${{ steps.matrix_config.outputs.android_device }}
@@ -194,7 +189,6 @@ jobs:
         GITHUB_EVENT_INPUTS_PLATFORMS: ${{github.event.inputs.platforms}}
         GITHUB_EVENT_INPUTS_OPERATING_SYSTEMS: ${{github.event.inputs.operating_systems}}
         GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK: ${{ github.event.inputs.test_packaged_sdk }}
-        GITHUB_EVENT_INPUTS_DESKTOP_SSL_VARIANTS: ${{github.event.inputs.desktop_ssl_variants}}
         GITHUB_EVENT_INPUTS_MOBILE_TEST_ON: ${{github.event.inputs.mobile_test_on}}
       run: |
         if [[ "${STEPS_SET_OUTPUTS_OUTPUTS_REQUESTED_TESTS}" == "expanded" ]]; then
@@ -250,14 +244,8 @@ jobs:
         matrix_arch_combined_json=["$(echo ${matrix_arch_combined} | sed 's/ /,/g')"]
         echo "matrix_arch_combined=${matrix_arch_combined_json}" >> $GITHUB_OUTPUT
         
-        # If building against a packaged SDK, consider it as using boringssl, as the packaged SDK uses boringssl under the hood.
-        # This avoids trying to install openssl on the system when compiling against the packaged SDK.
-        # As an added bonus, we ensure that the packaged SDK works even without openssl explicitly installed.
         if [[ -n "${GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK}" ]]; then
           echo "::warning ::Downloading SDK package from previous run: https://github.com/${{github.repository}}/actions/runs/${GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK}"
-          echo "matrix_ssl=$( python scripts/gha/print_matrix_configuration.py -w integration_tests ${TEST_MATRIX_PARAM} -k ssl_lib -o boringssl )" >> $GITHUB_OUTPUT
-        else
-          echo "matrix_ssl=$( python scripts/gha/print_matrix_configuration.py -w integration_tests ${TEST_MATRIX_PARAM} -k ssl_lib -o "${GITHUB_EVENT_INPUTS_DESKTOP_SSL_VARIANTS}" )" >> $GITHUB_OUTPUT
         fi
         mobile_test_on=$( python scripts/gha/print_matrix_configuration.py -c -w integration_tests -k mobile_test_on -o "${GITHUB_EVENT_INPUTS_MOBILE_TEST_ON}")
         echo "mobile_test_on=${mobile_test_on}" >> $GITHUB_OUTPUT
@@ -281,7 +269,7 @@ jobs:
         STEPS_SET_OUTPUTS_OUTPUTS_GITHUB_REF: ${{steps.set_outputs.outputs.github_ref}}
 
   build_desktop:
-    name: build-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+    name: build-desktop-${{ matrix.os }}-${{ matrix.arch }}
     needs: [check_and_prepare]
     runs-on: ${{ matrix.os }}
     permissions:
@@ -295,7 +283,6 @@ jobs:
       matrix:
         os: ${{ fromJson(needs.check_and_prepare.outputs.matrix_os) }}
         arch: ${{ fromJson(needs.check_and_prepare.outputs.matrix_arch_combined) }}
-        ssl_variant: ${{ fromJson(needs.check_and_prepare.outputs.matrix_ssl) }}
         # Because matrix_arch_combined combines Mac, Linux, and Windows, we need
         # a few exclusions. These are standard exclusions used in several
         # places.
@@ -308,16 +295,6 @@ jobs:
         # Do not attempt to use x86 on Mac.
         - os: macos-26
           arch: x86
-        # Until we support building openssl from source, we can't use the
-        # system's openssl when cross-compiling, except on Linux. Builds on Linux
-        # happen on x64 machines, so x86 is technically cross-compiling. Builds on
-        # Mac happen on arm64 machines, so x64 is technically cross-compiling.
-        - os: windows-2022
-          ssl_variant: openssl
-          arch: x86
-        - os: macos-26
-          ssl_variant: openssl
-          arch: x64
     steps:
       - uses: lukka/get-cmake@591817e96fcad43505fb4eae36172462abb3a42e # ratchet:lukka/get-cmake@latest
         with:
@@ -343,7 +320,7 @@ jobs:
           shell: bash
           timeout_minutes: 15
           max_attempts: 3
-          command: scripts/gha/install_test_workflow_prereqs.sh -p Desktop -a '${{ matrix.arch }}' -s '${{ matrix.ssl_variant }}'
+          command: scripts/gha/install_test_workflow_prereqs.sh -p Desktop -a '${{ matrix.arch }}'
       - name: Add msbuild to PATH (Windows)
         if: startsWith(matrix.os, 'windows')
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # ratchet:microsoft/setup-msbuild@v3
@@ -365,7 +342,6 @@ jobs:
         env:
           CCACHE_DIR: ${{ github.workspace }}/ccache_dir
           GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK: ${{ github.event.inputs.test_packaged_sdk }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
           GITHUB_EVENT_INPUTS_FIRESTORE_DEP_SOURCE: ${{ github.event.inputs.firestore_dep_source }}
           NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS: ${{ needs.check_and_prepare.outputs.apis }}
@@ -379,14 +355,6 @@ jobs:
             mkdir downloaded_sdk
             unzip -q firebase_cpp_sdk.zip -d downloaded_sdk/
             additional_flags+=(--packaged_sdk downloaded_sdk/firebase_cpp_sdk)
-          else
-            # Building integration tests against the SDK source.
-            #
-            # When building the SDK from source, the default SSL is openssl.
-            # To build using boringssl, a cmake flag must be added:
-            if [[ "${MATRIX_SSL_VARIANT}" == "boringssl" ]]; then
-              additional_flags+=(--cmake_flag=-DFIREBASE_USE_BORINGSSL=ON)
-            fi
           fi
           if [[ "${GITHUB_EVENT_SCHEDULE}" == "0 11 * * *" ]]; then
             # at 3am PST/4am PDT. Running firestore desktop integration test aginst tip-of-tree ios repo
@@ -398,7 +366,7 @@ jobs:
           VERBOSE=1 python scripts/gha/build_testapps.py --p Desktop \
             --t ${CLEAN_APIS} \
             --output_directory "${{ github.workspace }}" \
-            --artifact_name "desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}" \
+            --artifact_name "desktop-${MATRIX_OS}-${MATRIX_ARCH}" \
             --noadd_timestamp \
             --short_output_paths \
             --gha_build \
@@ -408,50 +376,48 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         shell: bash
         run: |
-          find "testapps-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}" -name integration_test.exe -exec dirname {} \; | while read dir; do cp analytics/windows/google_analytics.dll "$dir/"; done
+          find "testapps-desktop-${MATRIX_OS}-${MATRIX_ARCH}" -name integration_test.exe -exec dirname {} \; | while read dir; do cp analytics/windows/google_analytics.dll "$dir/"; done
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_ARCH: ${{ matrix.arch }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
       - name: Upload Desktop Cmake
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: cmake-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+          name: cmake-${{ matrix.os }}-${{ matrix.arch }}
           path: D:/a/firebase-cpp-sdk/firebase-cpp-sdk/ta/firestore/iti/CMakeFiles/
           retention-days: 1
       - name: Prepare results summary artifact
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          if [ ! -f build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log.json ]; then
+          if [ ! -f build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log.json ]; then
             # No summary was created, make a placeholder one.
-            echo "__SUMMARY_MISSING__" > build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log.json
+            echo "__SUMMARY_MISSING__" > build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log.json
           fi
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_ARCH: ${{ matrix.arch }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
       - name: Upload Desktop integration tests artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
-          path: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+          name: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}
           retention-days: ${{ env.binaryArtifactRetentionDays }}
       - name: Upload Desktop build results artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: log-artifact-build-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
-          path: build-results-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}*
+          name: log-artifact-build-${{ matrix.os }}-${{ matrix.arch }}
+          path: build-results-desktop-${{ matrix.os }}-${{ matrix.arch }}*
           retention-days: ${{ env.logArtifactRetentionDays }}
       - name: Download log artifacts
         if: ${{ needs.check_and_prepare.outputs.pr_number && failure() && !cancelled() }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
           path: test_results
-          name: log-artifact-build-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+          name: log-artifact-build-${{ matrix.os }}-${{ matrix.arch }}
       - name: Update PR label and comment
         if: ${{ needs.check_and_prepare.outputs.pr_number && failure() && !cancelled() }}
         shell: bash
@@ -470,14 +436,13 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cat build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log
+          cat build-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log
           if [[ "${JOB_STATUS}" != "success" ]]; then
             exit 1
           fi
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_ARCH: ${{ matrix.arch }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
           JOB_STATUS: ${{ job.status }}
 
   build_android:
@@ -869,7 +834,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
 
   test_desktop:
-    name: test-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+    name: test-desktop-${{ matrix.os }}-${{ matrix.arch }}
     needs: [check_and_prepare, build_desktop]
     runs-on: ${{ matrix.os }}
     permissions:
@@ -881,7 +846,6 @@ jobs:
       matrix:
         os: ${{ fromJson(needs.check_and_prepare.outputs.matrix_os) }}
         arch: ${{ fromJson(needs.check_and_prepare.outputs.matrix_arch_combined) }}
-        ssl_variant: ${{ fromJson(needs.check_and_prepare.outputs.matrix_ssl) }}
         # Because matrix_arch_combined combines Mac, Linux, and Windows, we need
         # a few exclusions. These are standard exclusions used in several
         # places.
@@ -894,16 +858,6 @@ jobs:
         # Do not attempt to use x86 on Mac.
         - os: macos-26
           arch: x86
-        # Until we support building openssl from source, we can't use the
-        # system's openssl when cross-compiling, except on Linux. Builds on Linux
-        # happen on x64 machines, so x86 is technically cross-compiling. Builds on
-        # Mac happen on arm64 machines, so x64 is technically cross-compiling.
-        - os: windows-2022
-          ssl_variant: openssl
-          arch: x86
-        - os: macos-26
-          ssl_variant: openssl
-          arch: x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
         with:
@@ -912,8 +866,8 @@ jobs:
       - name: Download Desktop integration tests artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
-          path: testapps/testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
-          name: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+          path: testapps/testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          name: testapps-desktop-${{ matrix.os }}-${{ matrix.arch }}
       - name: Setup python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # ratchet:actions/setup-python@v7
         with:
@@ -930,7 +884,7 @@ jobs:
           shell: bash
           timeout_minutes: 15
           max_attempts: 3
-          command: scripts/gha/install_test_workflow_prereqs.sh -p Desktop -t true -a '${{ matrix.arch }}' -s '${{ matrix.ssl_variant }}'
+          command: scripts/gha/install_test_workflow_prereqs.sh -p Desktop -t true -a '${{ matrix.arch }}'
       - name: Set up Node (18)
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # ratchet:actions/setup-node@v7
         with:
@@ -956,7 +910,7 @@ jobs:
         env:
           USE_FIRESTORE_EMULATOR: true
           NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS: ${{ needs.check_and_prepare.outputs.apis }}
-          LOGFILE_NAME: "desktop-${{matrix.os}}-${{matrix.arch}}-${{matrix.ssl_variant}}"
+          LOGFILE_NAME: "desktop-${{matrix.os}}-${{matrix.arch}}"
         shell: bash
         run: |
           if [[ "${NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS}" == *"firestore"* ]]; then
@@ -969,26 +923,25 @@ jobs:
         shell: bash
         run: |
           # If testapps do not exist, then it's a build error not test error.
-          if [ -d "testapps/testapps-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}" ] && [ ! -f testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log.json ]; then
-            mkdir -p testapps && echo "__SUMMARY_MISSING__" > testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log.json
+          if [ -d "testapps/testapps-desktop-${MATRIX_OS}-${MATRIX_ARCH}" ] && [ ! -f testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log.json ]; then
+            mkdir -p testapps && echo "__SUMMARY_MISSING__" > testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log.json
           fi
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_ARCH: ${{ matrix.arch }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
       - name: Upload Desktop test results artifact
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         with:
-          name: log-artifact-test-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
-          path: testapps/test-results-desktop-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}*
+          name: log-artifact-test-${{ matrix.os }}-${{ matrix.arch }}
+          path: testapps/test-results-desktop-${{ matrix.os }}-${{ matrix.arch }}*
           retention-days: ${{ env.logArtifactRetentionDays }}
       - name: Download log artifacts
         if: ${{ needs.check_and_prepare.outputs.pr_number && failure() && !cancelled() }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
         with:
           path: test_results
-          name: log-artifact-test-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ssl_variant }}
+          name: log-artifact-test-${{ matrix.os }}-${{ matrix.arch }}
       - name: Update PR label and comment
         if: ${{ needs.check_and_prepare.outputs.pr_number && failure() && !cancelled() }}
         shell: bash
@@ -1006,14 +959,13 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cat testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}-${MATRIX_SSL_VARIANT}.log
+          cat testapps/test-results-desktop-${MATRIX_OS}-${MATRIX_ARCH}.log
           if [[ "${JOB_STATUS}" != "success" ]]; then
             exit 1
           fi
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_ARCH: ${{ matrix.arch }}
-          MATRIX_SSL_VARIANT: ${{ matrix.ssl_variant }}
           JOB_STATUS: ${{ job.status }}
 
   test_android:

@@ -42,7 +42,7 @@ mkdir cmake-build-debug
 cd cmake-build-debug
 
 # Generate build files
-cmake .. # Or OPENSSL_ROOT_DIR=${PATH_TO_OPENSSL} cmake ..
+cmake ..
 # Build SDK and tests
 cmake --build . -j
 ```
