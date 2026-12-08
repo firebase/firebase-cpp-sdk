@@ -515,11 +515,11 @@ TEST_F(FirebaseAppCheckTest, TestNamedAppWithoutDefaultApp) {
     std::unique_ptr<firebase::App> named_app(
         firebase::App::Create(options, "named_app_without_default"));
 #endif  // defined(__ANDROID__)
-    ASSERT_NE(named_app, nullptr);
+    ASSERT_NE(named_app.get(), nullptr);
 
     std::unique_ptr<::firebase::app_check::AppCheck> app_check(
         ::firebase::app_check::AppCheck::GetInstance(named_app.get()));
-    ASSERT_NE(app_check, nullptr);
+    ASSERT_NE(app_check.get(), nullptr);
     EXPECT_EQ(app_check->app(), named_app.get());
   }
 
@@ -568,12 +568,12 @@ TEST_F(FirebaseAppCheckTest, TestNamedAppWithoutDefaultApp) {
     std::unique_ptr<firebase::App> named_app_with_factory(firebase::App::Create(
         options, "named_app_with_factory_without_default"));
 #endif  // defined(__ANDROID__)
-    ASSERT_NE(named_app_with_factory, nullptr);
+    ASSERT_NE(named_app_with_factory.get(), nullptr);
 
     std::unique_ptr<::firebase::app_check::AppCheck> app_check_with_factory(
         ::firebase::app_check::AppCheck::GetInstance(
             named_app_with_factory.get()));
-    ASSERT_NE(app_check_with_factory, nullptr);
+    ASSERT_NE(app_check_with_factory.get(), nullptr);
     EXPECT_EQ(app_check_with_factory->app(), named_app_with_factory.get());
     app_check_with_factory->SetTokenAutoRefreshEnabled(false);
 
@@ -731,14 +731,14 @@ TEST_F(FirebaseAppCheckTest, TestNamedAppListenerIsolation) {
   std::unique_ptr<firebase::App> secondary_app(
       firebase::App::Create(options, "secondary_app"));
 #endif  // defined(__ANDROID__)
-  ASSERT_NE(secondary_app, nullptr);
+  ASSERT_NE(secondary_app.get(), nullptr);
 
   ::firebase::app_check::AppCheck* default_app_check =
       ::firebase::app_check::AppCheck::GetInstance(app_);
   std::unique_ptr<::firebase::app_check::AppCheck> secondary_app_check(
       ::firebase::app_check::AppCheck::GetInstance(secondary_app.get()));
   ASSERT_NE(default_app_check, nullptr);
-  ASSERT_NE(secondary_app_check, nullptr);
+  ASSERT_NE(secondary_app_check.get(), nullptr);
   EXPECT_NE(default_app_check, secondary_app_check.get());
   EXPECT_EQ(secondary_app_check->app(), secondary_app.get());
 
