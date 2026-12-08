@@ -115,10 +115,10 @@
 
 @end
 
-@implementation AppCheckNotificationCenterWrapper
-
-// A collection of NSValues containing AppCheckListener*
-NSMutableArray* listeners_;
+@implementation AppCheckNotificationCenterWrapper {
+  // A collection of NSValues containing AppCheckListener*
+  NSMutableArray* listeners_;
+}
 
 - (id)initWithAppCheck:(FIRAppCheck* _Nullable)appCheck {
   self = [super init];
