@@ -162,8 +162,8 @@ std::string GenerateWebSocketKey() {
     nonce[i + 3] = static_cast<char>(v & 0xFF);
   }
   std::string encoded;
-  firebase::internal::Base64EncodeWithPadding(
-      std::string(nonce, sizeof(nonce)), &encoded);
+  firebase::internal::Base64EncodeWithPadding(std::string(nonce, sizeof(nonce)),
+                                              &encoded);
   return encoded;
 }
 
@@ -575,8 +575,8 @@ class CurlWebSocketEngine {
                      kHttpErrorOther);
       return nullptr;
     }
-    if (auto setup_error = ApplyCurlConnectionOptions(
-            easy.get(), "ws,wss", ws->url, ws->proxy_url)) {
+    if (auto setup_error = ApplyCurlConnectionOptions(easy.get(), "ws,wss",
+                                                      ws->url, ws->proxy_url)) {
       ws->MarkFailed(setup_error->message, setup_error->error_class);
       return nullptr;
     }
@@ -603,8 +603,8 @@ class CurlWebSocketEngine {
       headers_ok =
           headers_ok && append_header(CurlHeaderLine(kv.first, kv.second));
     }
-    headers_ok =
-        headers_ok && append_header(CurlHeaderLine("Sec-WebSocket-Key", ws_key));
+    headers_ok = headers_ok &&
+                 append_header(CurlHeaderLine("Sec-WebSocket-Key", ws_key));
     if (!ws->subprotocols.empty()) {
       std::string line = "Sec-WebSocket-Protocol: ";
       for (size_t i = 0; i < ws->subprotocols.size(); ++i) {

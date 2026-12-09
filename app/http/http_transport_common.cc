@@ -22,10 +22,11 @@
 #include <unordered_map>
 
 #if defined(_WIN32)
-#include <windows.h>
-#include <cstdio>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <windows.h>
+
+#include <cstdio>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -244,8 +245,8 @@ bool IsValidHttpMethod(std::string_view method) {
 
 bool IsValidHeaderValue(std::string_view value) {
   for (unsigned char ch : value) {
-    if (ch == '\0' || ch == '\r' || ch == '\n' ||
-        (ch < 0x20 && ch != '\t') || ch == 0x7F) {
+    if (ch == '\0' || ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t') ||
+        ch == 0x7F) {
       return false;
     }
   }
@@ -698,8 +699,8 @@ std::optional<int64_t> TryStatReadableRegularFile(const char* path) {
     return std::nullopt;
   }
 #if defined(_WIN32)
-  int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                                     nullptr, 0);
+  int wide_len =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
   if (wide_len <= 0) {
     return std::nullopt;
   }
@@ -1065,8 +1066,8 @@ int32_t HttpReadResponseBodyWaitInternal(int64_t handle, void* dest,
     if (op->IsCanceled()) {
       return http::kHttpReadErrorOrCanceled;
     }
-    drain = DrainResponseBytesLocked(op.get(), static_cast<uint8_t*>(dest),
-                                     want);
+    drain =
+        DrainResponseBytesLocked(op.get(), static_cast<uint8_t*>(dest), want);
     if (drain.copied == 0) {
       if (op->failed) {
         return http::kHttpReadErrorOrCanceled;

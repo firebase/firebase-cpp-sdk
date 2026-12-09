@@ -334,9 +334,8 @@ std::string FromNSString(NSString* ns) {
   }
   _lingering = true;
   auto now = std::chrono::steady_clock::now();
-  std::chrono::milliseconds max_linger =
-      firebase::http::WebSocketDestroyLingerTimeout() +
-      firebase::http::WebSocketCloseReplyTimeout();
+  std::chrono::milliseconds max_linger = firebase::http::WebSocketDestroyLingerTimeout() +
+                                         firebase::http::WebSocketCloseReplyTimeout();
   _lingerDeadline = now + max_linger;
   if (_localCloseSent) {
     // Our Close is already out: shorten the wait for the peer's answer.
@@ -383,10 +382,10 @@ std::string FromNSString(NSString* ns) {
   }
   _receiving = true;
   __weak FIRFirebaseHttpWebSocketDelegate* weakSelf = self;
-  [_task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message,
-                                               NSError* error) {
-    [weakSelf didReceiveMessage:message error:error];
-  }];
+  [_task
+      receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+        [weakSelf didReceiveMessage:message error:error];
+      }];
 }
 
 - (void)didReceiveMessage:(NSURLSessionWebSocketMessage*)message error:(NSError*)error {
@@ -458,8 +457,7 @@ std::string FromNSString(NSString* ns) {
       if (out.close_code > 0 && out.close_code != firebase::http::kWebSocketCloseNoStatus) {
         code = static_cast<NSURLSessionWebSocketCloseCode>(out.close_code);
         if (!out.close_reason.empty()) {
-          reason = [NSData dataWithBytes:out.close_reason.data()
-                                  length:out.close_reason.size()];
+          reason = [NSData dataWithBytes:out.close_reason.data() length:out.close_reason.size()];
         }
       }
       [_task cancelWithCloseCode:code reason:reason];
@@ -668,10 +666,9 @@ std::string FromNSString(NSString* ns) {
     // close code falls through to `failWithMessage:`.
     NSURLSessionWebSocketCloseCode code = _task.closeCode;
     bool has_peer_code = code != NSURLSessionWebSocketCloseCodeInvalid;
-    bool is_cancel_error =
-        _completionError != nil &&
-        [_completionError.domain isEqualToString:NSURLErrorDomain] &&
-        _completionError.code == NSURLErrorCancelled;
+    bool is_cancel_error = _completionError != nil &&
+                           [_completionError.domain isEqualToString:NSURLErrorDomain] &&
+                           _completionError.code == NSURLErrorCancelled;
     if ((_completionError == nil) || (is_cancel_error && has_peer_code)) {
       NSData* reason = has_peer_code ? _task.closeReason : nil;
       [self recordPeerCloseCode:code reason:reason];
@@ -691,8 +688,8 @@ std::string FromNSString(NSString* ns) {
     handshake_status = static_cast<NSHTTPURLResponse*>(_task.response).statusCode;
   }
   if (handshake_status != 0 && handshake_status != 101) {
-    std::string message = "WebSocket handshake failed with HTTP status " +
-                          std::to_string(handshake_status) + ".";
+    std::string message =
+        "WebSocket handshake failed with HTTP status " + std::to_string(handshake_status) + ".";
     [self failWithMessage:message errorClass:firebase::http::kHttpErrorOther];
   } else if (_localCloseSent && _transportErrorSeen) {
     // The task ended because of our Close; the earlier error is why the

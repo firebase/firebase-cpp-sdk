@@ -78,12 +78,12 @@ TEST(HttpTransportCommonTest, IsValidHttpMethodRequiresToken) {
 
 TEST(HttpTransportCommonTest, ParsePackedHeadersPreservesDuplicates) {
   std::vector<std::pair<std::string, std::string>> headers;
-  ASSERT_TRUE(TryParsePackedHeaders(
-      "Authorization\tBearer tok\n"
-      "X-Multi\tfirst\r\n"
-      "X-Multi\tsecond\n"
-      "Content-Type\tapplication/json\n",
-      &headers));
+  ASSERT_TRUE(
+      TryParsePackedHeaders("Authorization\tBearer tok\n"
+                            "X-Multi\tfirst\r\n"
+                            "X-Multi\tsecond\n"
+                            "Content-Type\tapplication/json\n",
+                            &headers));
   ASSERT_EQ(headers.size(), 4u);
   EXPECT_EQ(headers[0], std::make_pair(std::string("Authorization"),
                                        std::string("Bearer tok")));
@@ -159,8 +159,8 @@ TEST(HttpTransportCommonTest, InvalidReadWriteArgsAndContentLength) {
   EXPECT_FALSE(HttpGetErrorInternal(bad_len).empty());
   HttpDestroyRequestInternal(bad_len);
 
-  int64_t h = HttpCreateRequestInternal("POST", "http://127.0.0.1:80/args", "",
-                                        "", 16);
+  int64_t h =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/args", "", "", 16);
   ASSERT_GT(h, 0);
   uint8_t buf[16] = {};
   // S5: invalid read arguments must return error (-1), never 0 (EOF).
@@ -445,8 +445,8 @@ TEST(HttpTransportCommonTest, SetRequestBodyFileValidationAndUploadBytesSent) {
 
   // Invalid handles, arguments, GET/HEAD, directory, mismatched length, and
   // out-of-range slices return 0 without failing the handle.
-  int64_t h_get = HttpCreateRequestInternal("GET", "http://127.0.0.1:80/get", "",
-                                            "", 1024);
+  int64_t h_get =
+      HttpCreateRequestInternal("GET", "http://127.0.0.1:80/get", "", "", 1024);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_get, temp_path.c_str(), 0, 1024),
             0);
   HttpDestroyRequestInternal(h_get);
@@ -463,20 +463,21 @@ TEST(HttpTransportCommonTest, SetRequestBodyFileValidationAndUploadBytesSent) {
   EXPECT_EQ(HttpGetUploadBytesSentInternal(h_post), 0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, nullptr, 0, 512), 0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, "", 0, 512), 0);
-  EXPECT_EQ(
-      HttpSetRequestBodyFileInternal(h_post, testing::TempDir().c_str(), 0, 512),
-      0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, testing::TempDir().c_str(),
+                                           0, 512),
+            0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), -1, 512),
             0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 0), 0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 0, 1024),
             0);
-  EXPECT_EQ(
-      HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 600, 512), 0);
+  EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 600, 512),
+            0);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(
                 h_post, (temp_path + ".missing").c_str(), 0, 512),
             0);
-  // Handle stays healthy after rejected file-body calls and accepts valid range.
+  // Handle stays healthy after rejected file-body calls and accepts valid
+  // range.
   EXPECT_EQ(HttpGetErrorClassInternal(h_post), kHttpErrorNone);
   EXPECT_EQ(HttpSetRequestBodyFileInternal(h_post, temp_path.c_str(), 256, 512),
             1);
@@ -515,20 +516,22 @@ TEST(HttpTransportCommonTest, SetRequestBodyFileValidationAndUploadBytesSent) {
   HttpDestroyRequestInternal(h_piped);
 }
 
-TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) {
-  auto wait_for_waiter_count = [](const std::shared_ptr<HttpOperation>& target_op,
-                                  size_t expected_count) {
-    for (int i = 0; i < 500; ++i) {
-      {
-        std::lock_guard<std::mutex> lock(target_op->mutex);
-        if (target_op->resp_wait_targets.size() == expected_count) {
-          return true;
+TEST(HttpTransportCommonTest,
+     ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) {
+  auto wait_for_waiter_count =
+      [](const std::shared_ptr<HttpOperation>& target_op,
+         size_t expected_count) {
+        for (int i = 0; i < 500; ++i) {
+          {
+            std::lock_guard<std::mutex> lock(target_op->mutex);
+            if (target_op->resp_wait_targets.size() == expected_count) {
+              return true;
+            }
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
-  };
+        return false;
+      };
 
   // 1. Validation, unknown handle, and zero-timeout non-blocking behavior.
   uint8_t probe[16] = {};
@@ -548,7 +551,8 @@ TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) 
   EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 16, -1),
             kHttpReadErrorOrCanceled);
 
-  // timeout_ms == 0 returns WouldBlock immediately without arming resp_read_armed.
+  // timeout_ms == 0 returns WouldBlock immediately without arming
+  // resp_read_armed.
   EXPECT_EQ(HttpReadResponseBodyWaitInternal(h, probe, 16, 0),
             kHttpReadWouldBlock);
   // Non-zero timeout on empty buffer also returns WouldBlock without arming.
@@ -617,7 +621,8 @@ TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) 
   EXPECT_LT(clamp_ms, 1000);
   EXPECT_EQ(resume_calls.load(), 1);
 
-  // 5. Partial tail + MarkResponseComplete wakes immediately instead of waiting.
+  // 5. Partial tail + MarkResponseComplete wakes immediately instead of
+  // waiting.
   std::thread eof_producer([op, &wait_for_waiter_count]() {
     ASSERT_TRUE(wait_for_waiter_count(op, 1));
     const uint8_t tail[5] = {'t', 'a', 'i', 'l', '!'};
@@ -638,7 +643,8 @@ TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) 
             0);
   HttpDestroyRequestInternal(h);
 
-  // 6. MarkFailed wakes a waiting reader immediately (empty and buffered cases).
+  // 6. MarkFailed wakes a waiting reader immediately (empty and buffered
+  // cases).
   int64_t h_fail = HttpCreateRequestInternal(
       "GET", "http://127.0.0.1:80/wait-fail", "", "", kNoRequestContent);
   ASSERT_GT(h_fail, 0);
@@ -770,9 +776,8 @@ int32_t WriteRequestText(int64_t handle, std::string text) {
 }
 
 TEST(HttpTransportCommonTest, TryRewindRequestBodyStartsAgainAtByteZero) {
-  int64_t handle =
-      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/rewind", "", "",
-                                kChunkedRequestContent);
+  int64_t handle = HttpCreateRequestInternal(
+      "POST", "http://127.0.0.1:80/rewind", "", "", kChunkedRequestContent);
   auto op = FindOperation(handle);
   ASSERT_NE(op, nullptr);
 
@@ -814,9 +819,9 @@ TEST(HttpTransportCommonTest, TryRewindRequestBodyStartsAgainAtByteZero) {
   HttpDestroyRequestInternal(handle);
 
   // Neither can the request of a failed or canceled operation.
-  int64_t failed = HttpCreateRequestInternal(
-      "POST", "http://127.0.0.1:80/rewind-failed", "", "",
-      kChunkedRequestContent);
+  int64_t failed =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/rewind-failed", "",
+                                "", kChunkedRequestContent);
   auto failed_op = FindOperation(failed);
   ASSERT_NE(failed_op, nullptr);
   ASSERT_EQ(WriteRequestText(failed, "payload"), 7);
@@ -825,9 +830,9 @@ TEST(HttpTransportCommonTest, TryRewindRequestBodyStartsAgainAtByteZero) {
   EXPECT_FALSE(failed_op->TryRewindRequestBody());
   HttpDestroyRequestInternal(failed);
 
-  int64_t canceled = HttpCreateRequestInternal(
-      "POST", "http://127.0.0.1:80/rewind-canceled", "", "",
-      kChunkedRequestContent);
+  int64_t canceled =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/rewind-canceled",
+                                "", "", kChunkedRequestContent);
   auto canceled_op = FindOperation(canceled);
   ASSERT_NE(canceled_op, nullptr);
   ASSERT_EQ(WriteRequestText(canceled, "payload"), 7);
@@ -910,8 +915,7 @@ TEST(HttpTransportCommonTest, BridgeReturnsPeerTextAsValidUtf8) {
   auto op = FindOperation(handle);
   ASSERT_NE(op, nullptr);
   op->CommitResponseHeaders(
-      200, "Caf\xE9",
-      {{"X-Latin1", "na\xEFve"}, {"X-Utf8", "na\xC3\xAFve"}});
+      200, "Caf\xE9", {{"X-Latin1", "na\xEFve"}, {"X-Utf8", "na\xC3\xAFve"}});
   EXPECT_EQ(HttpGetResponseHeadersInternal(handle),
             "Caf\xC3\xA9\nX-Latin1\tna\xC3\xAFve\nX-Utf8\tna\xC3\xAFve\n");
   op->MarkFailed("reset by \xFF", kHttpErrorConnect);

@@ -433,8 +433,7 @@ int OnCurlSeek(void* userdata, curl_off_t offset, int origin) {
   if (!op.request_body_file_path.empty()) {
     // The file is closed once its last byte was read, so open it again.
     UniqueFile file = OpenReadOnlyBinaryFile(op.request_body_file_path);
-    if (file == nullptr ||
-        !SeekFile(file.get(), op.request_body_file_offset)) {
+    if (file == nullptr || !SeekFile(file.get(), op.request_body_file_offset)) {
       return CURL_SEEKFUNC_FAIL;
     }
     transfer->upload_file = std::move(file);
@@ -569,8 +568,8 @@ class CurlHttpEngine {
       return nullptr;
     }
 
-    if (auto setup_error = ApplyCurlConnectionOptions(
-            easy.get(), "http,https", op->url, op->proxy_url)) {
+    if (auto setup_error = ApplyCurlConnectionOptions(easy.get(), "http,https",
+                                                      op->url, op->proxy_url)) {
       op->MarkFailed(setup_error->message, setup_error->error_class);
       return nullptr;
     }
@@ -872,13 +871,15 @@ class CurlHttpEngine {
             }
             owned_transfer->op->MarkResponseComplete();
           } else {
-            std::string err = !owned_transfer->file_read_error.empty()
-                                  ? owned_transfer->file_read_error
-                                  : (owned_transfer->error_buf[0] != '\0'
-                                         ? std::string(owned_transfer->error_buf)
-                                         : std::string(curl_easy_strerror(result)));
+            std::string err =
+                !owned_transfer->file_read_error.empty()
+                    ? owned_transfer->file_read_error
+                    : (owned_transfer->error_buf[0] != '\0'
+                           ? std::string(owned_transfer->error_buf)
+                           : std::string(curl_easy_strerror(result)));
             owned_transfer->op->MarkFailed(
-                err, ClassifyCurlError(result, owned_transfer->op->IsCanceled()));
+                err,
+                ClassifyCurlError(result, owned_transfer->op->IsCanceled()));
           }
         }
       }
@@ -911,8 +912,8 @@ class CurlHttpEngine {
           poll_timeout_ms = static_cast<int>(idle_wait.count());
         }
         int numfds = 0;
-        CURLMcode poll_rc = curl_multi_poll(multi_.get(), nullptr, 0,
-                                            poll_timeout_ms, &numfds);
+        CURLMcode poll_rc =
+            curl_multi_poll(multi_.get(), nullptr, 0, poll_timeout_ms, &numfds);
         if (poll_rc != CURLM_OK) {
           FailAllActive(poll_rc);
         } else {

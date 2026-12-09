@@ -1491,13 +1491,13 @@ TEST(WebSocketCurlTest, TwentyMebibyteSendArrivesIntact) {
       return;
     }
     auto frame = connection.ReadFrame(15000);
-    bool ok = frame.has_value() && frame->opcode == kOpBinary &&
-              frame->payload.size() == kSize &&
-              frame->payload.front() == static_cast<char>(PatternByte(0)) &&
-              frame->payload[kSize / 2] ==
-                  static_cast<char>(PatternByte(kSize / 2)) &&
-              frame->payload.back() ==
-                  static_cast<char>(PatternByte(kSize - 1));
+    bool ok =
+        frame.has_value() && frame->opcode == kOpBinary &&
+        frame->payload.size() == kSize &&
+        frame->payload.front() == static_cast<char>(PatternByte(0)) &&
+        frame->payload[kSize / 2] ==
+            static_cast<char>(PatternByte(kSize / 2)) &&
+        frame->payload.back() == static_cast<char>(PatternByte(kSize - 1));
     verified.Put(ok);
     connection.SendClose(1000, "got-20m");
   });
@@ -1505,7 +1505,8 @@ TEST(WebSocketCurlTest, TwentyMebibyteSendArrivesIntact) {
   const std::string payload = PatternBytes(0, kSize);
   int64_t handle = Connect(server.Url("/send-20m"));
   ASSERT_TRUE(WaitOpen(&demux, handle));
-  ASSERT_TRUE(SendMessage(&demux, handle, kWebSocketBinary, payload, 512 * 1024));
+  ASSERT_TRUE(
+      SendMessage(&demux, handle, kWebSocketBinary, payload, 512 * 1024));
   EXPECT_EQ(verified.Take(15000), std::optional<bool>(true));
   Received closed = ReceiveMessage(&demux, handle, 15000);
   EXPECT_EQ(closed.status, kWebSocketReceiveClosed);

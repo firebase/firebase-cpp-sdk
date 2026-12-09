@@ -1023,9 +1023,9 @@ TEST(HttpTransportCurlTest, SseIdleCancelUnblocksPromptly) {
   // BEFORE HttpDestroyRequestInternal is called (T1).
   {
     std::unique_lock<std::mutex> lock(close_mu);
-    EXPECT_TRUE(close_cv.wait_for(lock, std::chrono::seconds(3),
-                                  [&]() { return server_observed_close; }))
-        << "Server did not observe TCP socket closure after cancel";
+    EXPECT_TRUE(close_cv.wait_for(lock, std::chrono::seconds(3), [&]() {
+      return server_observed_close;
+    })) << "Server did not observe TCP socket closure after cancel";
   }
 
   HttpDestroyRequestInternal(h);
@@ -1225,8 +1225,8 @@ TEST(HttpTransportCurlTest, ErrorClassesConnectAndTlsHandshake) {
   taddr.sin_family = AF_INET;
   taddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   taddr.sin_port = 0;
-  ASSERT_EQ(bind(tls_listen, reinterpret_cast<sockaddr*>(&taddr), sizeof(taddr)),
-            0);
+  ASSERT_EQ(
+      bind(tls_listen, reinterpret_cast<sockaddr*>(&taddr), sizeof(taddr)), 0);
   ASSERT_EQ(listen(tls_listen, 4), 0);
   sockaddr_in tbound{};
 #if defined(_WIN32)
@@ -1250,8 +1250,7 @@ TEST(HttpTransportCurlTest, ErrorClassesConnectAndTlsHandshake) {
 #else
       socklen_t clen = sizeof(cli);
 #endif
-      SocketFd c =
-          accept(tls_listen, reinterpret_cast<sockaddr*>(&cli), &clen);
+      SocketFd c = accept(tls_listen, reinterpret_cast<sockaddr*>(&cli), &clen);
       if (c == kInvalidSocket) {
         break;
       }
@@ -1386,8 +1385,8 @@ TEST(HttpTransportCurlTest,
       "PUT", server.Url("/upload").c_str(),
       "Content-Type\tapplication/octet-stream\n", "", kChunkedRequestContent);
   HttpStartRequestInternal(h_up);
-  ASSERT_TRUE(
-      WriteAllBody(&demux, h_up, expected_upload.data(), expected_upload.size()));
+  ASSERT_TRUE(WriteAllBody(&demux, h_up, expected_upload.data(),
+                           expected_upload.size()));
   ASSERT_EQ(WaitHeaders(&demux, h_up), 200);
   std::string up_resp;
   ASSERT_TRUE(ReadAllBody(&demux, h_up, &up_resp));
@@ -1763,10 +1762,10 @@ TEST(HttpTransportCurlTest, FileBodyUploadFullAndSubrangeAndEarlyError) {
             "Connection: close\r\n\r\nok");
   });
 
-  int64_t h_full = HttpCreateRequestInternal(
-      "POST", server.Url("/upload-full").c_str(),
-      "Content-Type\tapplication/octet-stream\n", "",
-      static_cast<int64_t>(kFileSize));
+  int64_t h_full =
+      HttpCreateRequestInternal("POST", server.Url("/upload-full").c_str(),
+                                "Content-Type\tapplication/octet-stream\n", "",
+                                static_cast<int64_t>(kFileSize));
   ASSERT_EQ(HttpSetRequestBodyFileInternal(h_full, temp_path.c_str(), 0,
                                            static_cast<int64_t>(kFileSize)),
             1);
@@ -1786,13 +1785,13 @@ TEST(HttpTransportCurlTest, FileBodyUploadFullAndSubrangeAndEarlyError) {
   // 2. Subrange resumed upload [offset, offset + length).
   constexpr size_t kOffset = 12345;
   constexpr size_t kSliceLen = 300 * 1024;
-  int64_t h_slice = HttpCreateRequestInternal(
-      "POST", server.Url("/upload-slice").c_str(),
-      "Content-Type\tapplication/octet-stream\n", "",
-      static_cast<int64_t>(kSliceLen));
-  ASSERT_EQ(HttpSetRequestBodyFileInternal(
-                h_slice, temp_path.c_str(), static_cast<int64_t>(kOffset),
-                static_cast<int64_t>(kSliceLen)),
+  int64_t h_slice =
+      HttpCreateRequestInternal("POST", server.Url("/upload-slice").c_str(),
+                                "Content-Type\tapplication/octet-stream\n", "",
+                                static_cast<int64_t>(kSliceLen));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h_slice, temp_path.c_str(),
+                                           static_cast<int64_t>(kOffset),
+                                           static_cast<int64_t>(kSliceLen)),
             1);
   HttpStartRequestInternal(h_slice);
   ASSERT_EQ(WaitHeaders(&demux, h_slice), 200);
@@ -1860,14 +1859,16 @@ TEST(HttpTransportCurlTest, FileBodyUploadFullAndSubrangeAndEarlyError) {
   {
     std::ofstream out(trunc_path, std::ios::binary | std::ios::trunc);
     std::string short_data(64, 'S');
-    out.write(short_data.data(), static_cast<std::streamsize>(short_data.size()));
+    out.write(short_data.data(),
+              static_cast<std::streamsize>(short_data.size()));
     ASSERT_TRUE(out.good());
   }
   HttpStartRequestInternal(h_trunc);
   EXPECT_EQ(WaitHeaders(&demux, h_trunc), -1);
   EXPECT_EQ(HttpGetErrorClassInternal(h_trunc), kHttpErrorOther);
-  EXPECT_NE(HttpGetErrorInternal(h_trunc).find("Upload file ended unexpectedly"),
-            std::string::npos);
+  EXPECT_NE(
+      HttpGetErrorInternal(h_trunc).find("Upload file ended unexpectedly"),
+      std::string::npos);
   HttpDestroyRequestInternal(h_trunc);
 
   // 5. Missing file at Start fails cleanly in BuildTransfer.
@@ -1977,8 +1978,8 @@ class DyingKeepAliveServer {
 // Leaves one idle kept-alive connection to `server` in the transport's pool.
 void WarmUpConnection(BlockingEventDemux* demux,
                       const DyingKeepAliveServer& server) {
-  int64_t h = HttpCreateRequestInternal(
-      "GET", server.Url("/warm-up").c_str(), "", "", kNoRequestContent);
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/warm-up").c_str(),
+                                        "", "", kNoRequestContent);
   HttpStartRequestInternal(h);
   ASSERT_EQ(WaitHeaders(demux, h), 200);
   std::string body;
@@ -2003,9 +2004,9 @@ TEST(HttpTransportCurlTest, PipedBodyIsSentAgainWhenKeptAliveConnectionDies) {
   ASSERT_FALSE(testing::Test::HasFatalFailure());
 
   const std::string payload = PatternString(96 * 1024 + 7);
-  int64_t h = HttpCreateRequestInternal("POST", server.Url("/piped").c_str(),
-                                        "", "",
-                                        static_cast<int64_t>(payload.size()));
+  int64_t h =
+      HttpCreateRequestInternal("POST", server.Url("/piped").c_str(), "", "",
+                                static_cast<int64_t>(payload.size()));
   HttpStartRequestInternal(h);
   ASSERT_TRUE(WriteAllBody(&demux, h,
                            reinterpret_cast<const uint8_t*>(payload.data()),
@@ -2089,9 +2090,9 @@ TEST(HttpTransportCurlTest, BodyOverTheReplayLimitFailsAsConnectError) {
   // The dying connection takes the whole body, which is more than the
   // transport keeps for a second attempt.
   const std::string payload = PatternString(kMaxRequestReplayBytes + 4096);
-  int64_t h = HttpCreateRequestInternal("POST", server.Url("/too-big").c_str(),
-                                        "", "",
-                                        static_cast<int64_t>(payload.size()));
+  int64_t h =
+      HttpCreateRequestInternal("POST", server.Url("/too-big").c_str(), "", "",
+                                static_cast<int64_t>(payload.size()));
   HttpStartRequestInternal(h);
   ASSERT_TRUE(WriteAllBody(&demux, h,
                            reinterpret_cast<const uint8_t*>(payload.data()),
@@ -2229,9 +2230,10 @@ class PatternDownloadServer {
 
  private:
   void Serve(SocketFd fd) {
-    SendAll(fd, "HTTP/1.1 200 OK\r\n"
-                "Content-Length: " +
-                    std::to_string(size_) + "\r\nConnection: close\r\n\r\n");
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: " +
+                std::to_string(size_) + "\r\nConnection: close\r\n\r\n");
     SetNonBlocking(fd);
     std::vector<char> block(64 * 1024);
     size_t sent = 0;
@@ -2380,9 +2382,9 @@ TEST(HttpTransportCurlTest, UploadWaitingForTheCallerDoesNotTimeOut) {
   });
 
   std::vector<uint8_t> payload(2 * kHalf, 0x6B);
-  int64_t h = HttpCreateRequestInternal("POST", server.Url("/slow-caller").c_str(),
-                                        "", "",
-                                        static_cast<int64_t>(payload.size()));
+  int64_t h =
+      HttpCreateRequestInternal("POST", server.Url("/slow-caller").c_str(), "",
+                                "", static_cast<int64_t>(payload.size()));
   HttpStartRequestInternal(h);
   ASSERT_EQ(WriteBody(&demux, h, payload.data(), kHalf), 0);
   {
@@ -2492,7 +2494,8 @@ TEST(HttpTransportCurlTest, ReadResponseBodyWaitResumesAPausedDownload) {
   HttpDestroyRequestInternal(h);
 }
 
-TEST(HttpTransportCurlTest, LargeUploadToSlowReaderFillsPipeAndCountsWireBytes) {
+TEST(HttpTransportCurlTest,
+     LargeUploadToSlowReaderFillsPipeAndCountsWireBytes) {
   BlockingEventDemux demux;
   demux.DrainStale();
 
@@ -2784,8 +2787,8 @@ TEST(HttpTransportCurlTest, SecondStartSendsNothing) {
 
   // A request started afterwards: the worker would have begun anything the
   // extra starts caused before it.
-  int64_t after = HttpCreateRequestInternal(
-      "GET", server.Url("/after").c_str(), "", "", kNoRequestContent);
+  int64_t after = HttpCreateRequestInternal("GET", server.Url("/after").c_str(),
+                                            "", "", kNoRequestContent);
   HttpStartRequestInternal(after);
   finish(after);
   HttpDestroyRequestInternal(once);

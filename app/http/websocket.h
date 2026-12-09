@@ -243,8 +243,7 @@ std::chrono::milliseconds WebSocketPongTimeout();
 void SetWebSocketPongTimeoutForTesting(std::chrono::milliseconds timeout);
 
 std::chrono::milliseconds WebSocketCloseReplyTimeout();
-void SetWebSocketCloseReplyTimeoutForTesting(
-    std::chrono::milliseconds timeout);
+void SetWebSocketCloseReplyTimeoutForTesting(std::chrono::milliseconds timeout);
 
 std::chrono::milliseconds WebSocketDestroyLingerTimeout();
 void SetWebSocketDestroyLingerTimeoutForTesting(

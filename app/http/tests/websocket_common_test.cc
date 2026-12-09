@@ -295,15 +295,13 @@ TEST(WebSocketCommonTest, LargeSendAbove16MiBIsAccepted) {
   // 10 MiB fragments.
   constexpr size_t kHalf = 10 * 1024 * 1024;
   std::vector<uint8_t> half(kHalf, 0x22);
-  ASSERT_EQ(
-      WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
-                               static_cast<int32_t>(half.size()), false),
-      1);
+  ASSERT_EQ(WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
+                                     static_cast<int32_t>(half.size()), false),
+            1);
   half.assign(kHalf, 0x33);
-  ASSERT_EQ(
-      WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
-                               static_cast<int32_t>(half.size()), true),
-      1);
+  ASSERT_EQ(WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
+                                     static_cast<int32_t>(half.size()), true),
+            1);
 
   WebSocketOperation::Outgoing out = ws->PopOutgoing();
   ASSERT_EQ(out.kind, WebSocketOperation::Outgoing::kMessage);
@@ -879,14 +877,14 @@ TEST(WebSocketCommonTest, KeepaliveAndCloseTimeoutsHaveExpectedDefaults) {
 }
 
 TEST(WebSocketCommonTest, BridgeReturnsPeerTextAsValidUtf8) {
-  int64_t closed = WebSocketCreateInternal("ws://127.0.0.1:9/latin1", "", "", "");
+  int64_t closed =
+      WebSocketCreateInternal("ws://127.0.0.1:9/latin1", "", "", "");
   auto ws = FindWebSocket(closed);
   ASSERT_NE(ws, nullptr);
   ws->MarkOpen("chat\xE9");
   EXPECT_EQ(WebSocketGetSubprotocolInternal(closed), "chat\xC3\xA9");
   ws->MarkPeerClosed(1000, "au revoir \xE0 tous");
-  EXPECT_EQ(WebSocketGetCloseReasonInternal(closed),
-            "au revoir \xC3\xA0 tous");
+  EXPECT_EQ(WebSocketGetCloseReasonInternal(closed), "au revoir \xC3\xA0 tous");
   WebSocketDestroyInternal(closed);
 
   int64_t failed = CreateOpenSocket("ws://127.0.0.1:9/latin1-error");

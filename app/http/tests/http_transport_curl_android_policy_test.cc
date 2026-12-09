@@ -185,11 +185,11 @@ TEST(SystemProxyForCurlTest, AsksAboutTheHttpOrHttpsFormOfTheUrl) {
   ASSERT_TRUE(SystemProxyForCurl(platform, Url("wss", "c.example", "8443")));
   ASSERT_TRUE(SystemProxyForCurl(platform, Url("ws", "d.example")));
   ASSERT_TRUE(SystemProxyForCurl(platform, Url("https", "2001:db8::7", "444")));
-  EXPECT_EQ(platform.proxy_questions,
-            (std::vector<std::string>{
-                "https://a.example", "http://b.example:8081",
-                "https://c.example:8443", "http://d.example",
-                "https://[2001:db8::7]:444"}));
+  EXPECT_EQ(
+      platform.proxy_questions,
+      (std::vector<std::string>{"https://a.example", "http://b.example:8081",
+                                "https://c.example:8443", "http://d.example",
+                                "https://[2001:db8::7]:444"}));
 }
 
 TEST(SystemProxyForCurlTest, DirectIsTheEmptyProxy) {
@@ -252,8 +252,7 @@ TEST(IsTlsPeerTrustedTest, AsksAndroidAboutTheNamedPeer) {
   EXPECT_EQ(platform.trust_questions[0].der_chain,
             (std::vector<std::string>{"leaf-der", "intermediate-der"}));
   EXPECT_EQ(platform.trust_questions[0].auth_type, "ECDHE_RSA");
-  EXPECT_EQ(platform.trust_questions[0].host,
-            "firebasestorage.googleapis.com");
+  EXPECT_EQ(platform.trust_questions[0].host, "firebasestorage.googleapis.com");
 }
 
 TEST(IsTlsPeerTrustedTest, AndroidRejectionIsFinal) {
@@ -276,10 +275,10 @@ TEST(IsTlsPeerTrustedTest, TheServerNameIsThePeerEvenWhenItIsAProxy) {
 TEST(IsTlsPeerTrustedTest, WithoutAServerNameThePeerIsTheUrlAddress) {
   FakePlatform platform;
   platform.trust_answer = true;
-  EXPECT_TRUE(IsTlsPeerTrusted(platform, kChain, "ECDHE_ECDSA", "",
-                               "192.0.2.7"));
-  EXPECT_TRUE(IsTlsPeerTrusted(platform, kChain, "ECDHE_ECDSA", "",
-                               "2001:db8::7"));
+  EXPECT_TRUE(
+      IsTlsPeerTrusted(platform, kChain, "ECDHE_ECDSA", "", "192.0.2.7"));
+  EXPECT_TRUE(
+      IsTlsPeerTrusted(platform, kChain, "ECDHE_ECDSA", "", "2001:db8::7"));
   ASSERT_EQ(platform.trust_questions.size(), 2u);
   EXPECT_EQ(platform.trust_questions[0].host, "192.0.2.7");
   EXPECT_EQ(platform.trust_questions[1].host, "2001:db8::7");
@@ -303,7 +302,8 @@ TEST(IsTlsPeerTrustedTest, FailsClosedWithoutAskingOnAnUnusableChain) {
       IsTlsPeerTrusted(platform, {}, "GENERIC", "a.example", "a.example"));
   EXPECT_FALSE(IsTlsPeerTrusted(platform, {"leaf-der", ""}, "GENERIC",
                                 "a.example", "a.example"));
-  EXPECT_FALSE(IsTlsPeerTrusted(platform, kChain, "", "a.example", "a.example"));
+  EXPECT_FALSE(
+      IsTlsPeerTrusted(platform, kChain, "", "a.example", "a.example"));
   EXPECT_TRUE(platform.trust_questions.empty());
 }
 

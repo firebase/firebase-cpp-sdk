@@ -124,8 +124,7 @@ HttpErrorClass ClassifyNSError(NSError* error) {
       if (code <= -1201 && code >= -1206) {
         return kHttpErrorCertificate;
       }
-    } else if ([domain isEqualToString:NSOSStatusErrorDomain] &&
-               IsSecureTransportCertError(code)) {
+    } else if ([domain isEqualToString:NSOSStatusErrorDomain] && IsSecureTransportCertError(code)) {
       return kHttpErrorCertificate;
     }
 
@@ -805,8 +804,8 @@ NSDictionary* MakeProxyDictionary(std::string_view proxy_url) {
   }
   NSInteger port = proxy.port != nil ? proxy.port.integerValue : (is_https ? 443 : 80);
   // Proxy credentials in the URL cannot be passed to NSURLSession this way.
-  if ((!is_https && ![scheme isEqualToString:@"http"]) || host.length == 0 ||
-      proxy.user != nil || proxy.password != nil || port < 1 || port > 65535) {
+  if ((!is_https && ![scheme isEqualToString:@"http"]) || host.length == 0 || proxy.user != nil ||
+      proxy.password != nil || port < 1 || port > 65535) {
     return nil;
   }
   return @{
@@ -961,8 +960,7 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
     bool is_head = AsciiEqualsIgnoreCase(op->method, "HEAD");
     if ((is_get || is_head) &&
         (op->content_length > 0 || op->content_length == kChunkedRequestContent)) {
-      op->MarkFailed("GET and HEAD requests cannot send a request body.",
-                     kHttpErrorInvalidRequest);
+      op->MarkFailed("GET and HEAD requests cannot send a request body.", kHttpErrorInvalidRequest);
       return;
     }
 
@@ -1187,8 +1185,7 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
   }
 }
 
-bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length,
-                                     int64_t file_size) {
+bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length, int64_t file_size) {
   // `NSURLSession uploadTaskWithRequest:fromFile:` sends the entire file from
   // byte 0; partial resumes fall back to the streaming body pipe.
   return offset == 0 && length > 0 && file_size == length;

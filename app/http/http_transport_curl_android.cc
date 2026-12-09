@@ -236,13 +236,13 @@ jobject NewDefaultTrustManager(JniLookup& jni) {
       "(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;");
   jmethodID init =
       jni.Method(factory_class, "init", "(Ljava/security/KeyStore;)V");
-  jmethodID get_trust_managers = jni.Method(
-      factory_class, "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;");
+  jmethodID get_trust_managers = jni.Method(factory_class, "getTrustManagers",
+                                            "()[Ljavax/net/ssl/TrustManager;");
   jclass x509_trust_manager = jni.LocalClass("javax/net/ssl/X509TrustManager");
   jclass extensions =
       jni.LocalClass("android/net/http/X509TrustManagerExtensions");
-  jmethodID extensions_new = jni.Method(extensions, "<init>",
-                                        "(Ljavax/net/ssl/X509TrustManager;)V");
+  jmethodID extensions_new =
+      jni.Method(extensions, "<init>", "(Ljavax/net/ssl/X509TrustManager;)V");
   if (!jni.ok()) {
     return nullptr;
   }
@@ -296,18 +296,19 @@ std::unique_ptr<JniCache> LoadJniCache(JNIEnv* env) {
   cache->certificate_factory_get_instance = jni.StaticMethod(
       cache->certificate_factory, "getInstance",
       "(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;");
-  cache->certificate_factory_generate_certificate = jni.Method(
-      cache->certificate_factory, "generateCertificate",
-      "(Ljava/io/InputStream;)Ljava/security/cert/Certificate;");
+  cache->certificate_factory_generate_certificate =
+      jni.Method(cache->certificate_factory, "generateCertificate",
+                 "(Ljava/io/InputStream;)Ljava/security/cert/Certificate;");
   cache->x509_certificate = jni.Class("java/security/cert/X509Certificate");
   cache->trust_manager = jni.Global(NewDefaultTrustManager(jni));
-  cache->trust_manager_check_server_trusted = jni.Method(
-      jni.LocalClass("android/net/http/X509TrustManagerExtensions"),
-      "checkServerTrusted",
-      "([Ljava/security/cert/X509Certificate;Ljava/lang/String;"
-      "Ljava/lang/String;)Ljava/util/List;");
+  cache->trust_manager_check_server_trusted =
+      jni.Method(jni.LocalClass("android/net/http/X509TrustManagerExtensions"),
+                 "checkServerTrusted",
+                 "([Ljava/security/cert/X509Certificate;Ljava/lang/String;"
+                 "Ljava/lang/String;)Ljava/util/List;");
 
-  jclass policy_class = jni.LocalClass("android/security/NetworkSecurityPolicy");
+  jclass policy_class =
+      jni.LocalClass("android/security/NetworkSecurityPolicy");
   jmethodID policy_get_instance =
       jni.StaticMethod(policy_class, "getInstance",
                        "()Landroid/security/NetworkSecurityPolicy;");
@@ -324,8 +325,8 @@ std::unique_ptr<JniCache> LoadJniCache(JNIEnv* env) {
   cache->proxy_selector = jni.Class("java/net/ProxySelector");
   cache->proxy_selector_get_default = jni.StaticMethod(
       cache->proxy_selector, "getDefault", "()Ljava/net/ProxySelector;");
-  cache->proxy_selector_select = jni.Method(
-      cache->proxy_selector, "select", "(Ljava/net/URI;)Ljava/util/List;");
+  cache->proxy_selector_select = jni.Method(cache->proxy_selector, "select",
+                                            "(Ljava/net/URI;)Ljava/util/List;");
   jclass list = jni.LocalClass("java/util/List");
   cache->list_size = jni.Method(list, "size", "()I");
   cache->list_get = jni.Method(list, "get", "(I)Ljava/lang/Object;");
@@ -524,9 +525,8 @@ class JniPlatform : public internal::AndroidPlatform {
     if (util::CheckAndClearJniExceptions(env) || factory == nullptr) {
       return false;
     }
-    jobjectArray chain =
-        env->NewObjectArray(static_cast<jsize>(der_chain.size()),
-                            cache.x509_certificate, nullptr);
+    jobjectArray chain = env->NewObjectArray(
+        static_cast<jsize>(der_chain.size()), cache.x509_certificate, nullptr);
     if (util::CheckAndClearJniExceptions(env) || chain == nullptr) {
       return false;
     }
@@ -580,8 +580,7 @@ struct CurlUrlCleanup {
 std::optional<std::string> GetUrlPart(CURLU* url, CURLUPart part,
                                       unsigned int flags) {
   char* value = nullptr;
-  if (curl_url_get(url, part, &value, flags) != CURLUE_OK ||
-      value == nullptr) {
+  if (curl_url_get(url, part, &value, flags) != CURLUE_OK || value == nullptr) {
     return std::nullopt;
   }
   std::string result(value);
@@ -596,9 +595,8 @@ std::optional<internal::UrlParts> ParseUrl(const std::string& text,
                                            unsigned int url_flags,
                                            unsigned int host_flags) {
   std::unique_ptr<CURLU, CurlUrlCleanup> url(curl_url());
-  if (url == nullptr ||
-      curl_url_set(url.get(), CURLUPART_URL, text.c_str(), url_flags) !=
-          CURLUE_OK) {
+  if (url == nullptr || curl_url_set(url.get(), CURLUPART_URL, text.c_str(),
+                                     url_flags) != CURLUE_OK) {
     return std::nullopt;
   }
   std::optional<std::string> host =
@@ -607,12 +605,10 @@ std::optional<internal::UrlParts> ParseUrl(const std::string& text,
     return std::nullopt;
   }
   internal::UrlParts parts;
-  parts.scheme =
-      GetUrlPart(url.get(), CURLUPART_SCHEME, CURLU_NO_GUESS_SCHEME)
-          .value_or(std::string());
+  parts.scheme = GetUrlPart(url.get(), CURLUPART_SCHEME, CURLU_NO_GUESS_SCHEME)
+                     .value_or(std::string());
   parts.host = internal::NormalizeHost(*host);
-  parts.port =
-      GetUrlPart(url.get(), CURLUPART_PORT, 0).value_or(std::string());
+  parts.port = GetUrlPart(url.get(), CURLUPART_PORT, 0).value_or(std::string());
   return parts;
 }
 
@@ -661,11 +657,11 @@ enum ssl_verify_result_t VerifyWithAndroid(SSL* ssl, uint8_t* out_alert) {
       index < 0 ? nullptr
                 : static_cast<const std::string*>(
                       SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), index));
-  if (internal::IsTlsPeerTrusted(
-          Platform(), der_chain, key_exchange,
-          server_name != nullptr ? server_name : "",
-          url_host != nullptr ? std::string_view(*url_host)
-                              : std::string_view())) {
+  if (internal::IsTlsPeerTrusted(Platform(), der_chain, key_exchange,
+                                 server_name != nullptr ? server_name : "",
+                                 url_host != nullptr
+                                     ? std::string_view(*url_host)
+                                     : std::string_view())) {
     return ssl_verify_ok;
   }
   *out_alert = SSL_AD_CERTIFICATE_UNKNOWN;
@@ -714,7 +710,8 @@ std::optional<CurlSetupError> ApplyAndroidConnectionSettings(
                           "The request URL could not be parsed."};
   }
   internal::AndroidPlatform& platform = Platform();
-  if (auto cleartext_error = internal::CheckCleartextPolicy(platform, *target)) {
+  if (auto cleartext_error =
+          internal::CheckCleartextPolicy(platform, *target)) {
     return cleartext_error;
   }
 
