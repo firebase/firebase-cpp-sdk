@@ -18,9 +18,15 @@ if(TARGET leveldb)
   return()
 endif()
 
-if (DESKTOP AND MSVC)
-set(patch_file 
-  ${CMAKE_CURRENT_LIST_DIR}/../../scripts/git/patches/leveldb/0001-leveldb-1.23-windows-paths.patch)
+# Only apply the Windows UTF-16 path patch on Windows builds.
+# leveldb.cmake is only included for DESKTOP builds (see CMakeLists.txt);
+# DESKTOP is not defined in this sub-project, so check WIN32 directly.
+if(WIN32)
+  set(leveldb_patch_args
+    PATCH_COMMAND git apply
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/git/patches/leveldb/0001-leveldb-1.23-windows-paths.patch")
+else()
+  set(leveldb_patch_args)
 endif()
 
 # This version must be kept in sync with the version in firestore.patch.txt.
@@ -42,5 +48,5 @@ ExternalProject_Add(
   INSTALL_COMMAND   ""
   TEST_COMMAND      ""
   HTTP_HEADER "${EXTERNAL_PROJECT_HTTP_HEADER}"
-  PATCH_COMMAND git apply ${patch_file} && git gc --aggressive
+  ${leveldb_patch_args}
 )
