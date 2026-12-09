@@ -41,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -51,7 +52,12 @@
 #include "app/http/http_transport_curl_internal.h"
 #include "app/http/websocket.h"
 #include "app/rest/curl/curl_handles.h"
+#include "app/src/base64.h"
 #include "curl/curl.h"
+
+static_assert(LIBCURL_VERSION_NUM >= 0x081000,
+              "firebase_http_transport requires libcurl 8.16.0 or newer for "
+              "curl_ws_start_frame.");
 
 namespace firebase {
 namespace http {
@@ -63,6 +69,103 @@ using Clock = std::chrono::steady_clock;
 // Once both Close frames were exchanged the server is expected to close the
 // connection (RFC 6455 section 7.1.1). The client closes it after this long.
 constexpr std::chrono::seconds kCloseGrace{1};
+
+constexpr std::string_view kWebSocketAcceptGuid =
+    "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// SHA-1 (RFC 3174) for RFC 6455 section 4.1 Sec-WebSocket-Accept verification.
+std::string ComputeSha1(std::string_view input) {
+  uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u,
+                   0xC3D2E1F0u};
+  std::string message(input);
+  const uint64_t bit_length = static_cast<uint64_t>(message.size()) * 8;
+  message.push_back(static_cast<char>(0x80));
+  while (message.size() % 64 != 56) {
+    message.push_back('\0');
+  }
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    message.push_back(static_cast<char>((bit_length >> shift) & 0xFF));
+  }
+  auto rotl = [](uint32_t value, int bits) {
+    return (value << bits) | (value >> (32 - bits));
+  };
+  for (size_t block = 0; block < message.size(); block += 64) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+      const auto* p =
+          reinterpret_cast<const uint8_t*>(message.data()) + block + i * 4;
+      w[i] = (static_cast<uint32_t>(p[0]) << 24) |
+             (static_cast<uint32_t>(p[1]) << 16) |
+             (static_cast<uint32_t>(p[2]) << 8) | p[3];
+    }
+    for (int i = 16; i < 80; ++i) {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f = 0;
+      uint32_t k = 0;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5A827999u;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCu;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      uint32_t next = rotl(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = next;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+  }
+  std::string digest;
+  digest.reserve(20);
+  for (uint32_t word : h) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      digest.push_back(static_cast<char>((word >> shift) & 0xFF));
+    }
+  }
+  return digest;
+}
+
+std::string ComputeWebSocketAccept(std::string_view key) {
+  std::string combined;
+  combined.reserve(key.size() + kWebSocketAcceptGuid.size());
+  combined.append(key);
+  combined.append(kWebSocketAcceptGuid);
+  std::string accept;
+  firebase::internal::Base64EncodeWithPadding(ComputeSha1(combined), &accept);
+  return accept;
+}
+
+std::string GenerateWebSocketKey() {
+  std::random_device rd;
+  char nonce[16];
+  for (size_t i = 0; i < sizeof(nonce); i += 4) {
+    uint32_t v = rd();
+    nonce[i + 0] = static_cast<char>((v >> 24) & 0xFF);
+    nonce[i + 1] = static_cast<char>((v >> 16) & 0xFF);
+    nonce[i + 2] = static_cast<char>((v >> 8) & 0xFF);
+    nonce[i + 3] = static_cast<char>(v & 0xFF);
+  }
+  std::string encoded;
+  firebase::internal::Base64EncodeWithPadding(
+      std::string(nonce, sizeof(nonce)), &encoded);
+  return encoded;
+}
 
 // A frame on its way out. `flags` is one of CURLWS_TEXT, CURLWS_BINARY,
 // CURLWS_PING, CURLWS_PONG, or CURLWS_CLOSE.
@@ -94,6 +197,9 @@ struct CurlWebSocket {
 
   // Opening handshake.
   int32_t status = 0;
+  std::string expected_accept;
+  std::string accept_header;
+  int accept_header_count = 0;
   std::string subprotocol;
   std::string handshake_error;
   bool open = false;
@@ -125,16 +231,25 @@ struct CurlWebSocket {
   // Set after a protocol failure was reported: the socket only lingers to
   // deliver its Close frame.
   bool failing = false;
+  // Set when the handle was destroyed while outgoing messages or a Close were
+  // still queued; the backend flushes them and waits briefly for peer Close.
+  bool lingering = false;
 
   Clock::time_point last_activity;
+  bool awaiting_pong = false;
+  Clock::time_point ping_sent_at;
   std::optional<Clock::time_point> close_deadline;
+  std::optional<Clock::time_point> linger_deadline;
 };
 
-void StartCloseGrace(CurlWebSocket* t) {
-  if (!t->close_deadline) {
-    t->close_deadline = Clock::now() + kCloseGrace;
+void TightenCloseDeadline(CurlWebSocket* t, Clock::duration wait) {
+  Clock::time_point candidate = Clock::now() + wait;
+  if (!t->close_deadline || candidate < *t->close_deadline) {
+    t->close_deadline = candidate;
   }
 }
+
+void StartCloseGrace(CurlWebSocket* t) { TightenCloseDeadline(t, kCloseGrace); }
 
 size_t OnWebSocketHeader(char* buffer, size_t size, size_t nitems,
                          void* userdata) {
@@ -148,6 +263,13 @@ size_t OnWebSocketHeader(char* buffer, size_t size, size_t nitems,
 
   if (line.empty()) {
     if (t->status == 101 && !t->open) {
+      if (t->accept_header_count != 1 ||
+          t->accept_header != t->expected_accept) {
+        t->handshake_error =
+            "The server returned a missing or invalid Sec-WebSocket-Accept "
+            "header.";
+        return 0;
+      }
       const auto& requested = t->ws->subprotocols;
       if (!t->subprotocol.empty() &&
           std::find(requested.begin(), requested.end(), t->subprotocol) ==
@@ -166,6 +288,8 @@ size_t OnWebSocketHeader(char* buffer, size_t size, size_t nitems,
 
   if (line.size() >= 5 && line.substr(0, 5) == "HTTP/") {
     t->status = 0;
+    t->accept_header.clear();
+    t->accept_header_count = 0;
     t->subprotocol.clear();
     size_t space = line.find(' ');
     if (space != std::string_view::npos) {
@@ -182,11 +306,15 @@ size_t OnWebSocketHeader(char* buffer, size_t size, size_t nitems,
   }
 
   size_t colon = line.find(':');
-  if (colon != std::string_view::npos &&
-      AsciiEqualsIgnoreCase(TrimAsciiWhitespace(line.substr(0, colon)),
-                            "Sec-WebSocket-Protocol")) {
+  if (colon != std::string_view::npos) {
+    std::string_view name = TrimAsciiWhitespace(line.substr(0, colon));
     std::string_view value = TrimAsciiWhitespace(line.substr(colon + 1));
-    t->subprotocol.assign(value.data(), value.size());
+    if (AsciiEqualsIgnoreCase(name, "Sec-WebSocket-Protocol")) {
+      t->subprotocol.assign(value.data(), value.size());
+    } else if (AsciiEqualsIgnoreCase(name, "Sec-WebSocket-Accept")) {
+      ++t->accept_header_count;
+      t->accept_header.assign(value.data(), value.size());
+    }
   }
   return total;
 }
@@ -239,6 +367,7 @@ size_t OnWebSocketWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return CURL_WRITEFUNC_PAUSE;
   }
   t->last_activity = Clock::now();
+  t->awaiting_pong = false;
 
   // libcurl may split one frame over several calls, and one piece it
   // describes over several more, so progress is counted here.
@@ -354,9 +483,13 @@ size_t OnWebSocketRead(char* buffer, size_t size, size_t nitems,
     t->out.payload = std::vector<uint8_t>();
     if (t->out.flags == CURLWS_CLOSE) {
       t->close_sent = true;
+      t->awaiting_pong = false;
       t->control_out.clear();
       if (t->peer_closed || t->failing) {
         StartCloseGrace(t);
+      } else {
+        TightenCloseDeadline(t, t->lingering ? WebSocketDestroyLingerTimeout()
+                                             : WebSocketCloseReplyTimeout());
       }
     }
   }
@@ -385,6 +518,7 @@ class CurlWebSocketEngine {
         Enqueue(&pending_receive_resumes_, id);
       };
       ws->on_cancel = [this, id]() { Enqueue(&pending_cancels_, id); };
+      ws->on_destroy_linger = [this, id]() { Enqueue(&pending_lingers_, id); };
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -441,8 +575,8 @@ class CurlWebSocketEngine {
                      kHttpErrorOther);
       return nullptr;
     }
-    if (auto setup_error =
-            ApplyCurlConnectionOptions(easy.get(), "ws,wss", ws->proxy_url)) {
+    if (auto setup_error = ApplyCurlConnectionOptions(
+            easy.get(), "ws,wss", ws->url, ws->proxy_url)) {
       ws->MarkFailed(setup_error->message, setup_error->error_class);
       return nullptr;
     }
@@ -458,10 +592,19 @@ class CurlWebSocketEngine {
       }
       return next != nullptr;
     };
+    std::string ws_key = GenerateWebSocketKey();
+    t->expected_accept = ComputeWebSocketAccept(ws_key);
+
     bool headers_ok = true;
     for (const auto& kv : ws->request_headers) {
-      headers_ok = headers_ok && append_header(kv.first + ": " + kv.second);
+      if (AsciiEqualsIgnoreCase(kv.first, "Sec-WebSocket-Key")) {
+        continue;
+      }
+      headers_ok =
+          headers_ok && append_header(CurlHeaderLine(kv.first, kv.second));
     }
+    headers_ok =
+        headers_ok && append_header(CurlHeaderLine("Sec-WebSocket-Key", ws_key));
     if (!ws->subprotocols.empty()) {
       std::string line = "Sec-WebSocket-Protocol: ";
       for (size_t i = 0; i < ws->subprotocols.size(); ++i) {
@@ -570,27 +713,50 @@ class CurlWebSocketEngine {
     }
   }
 
-  // Sends keepalive pings that are due and closes connections whose grace
-  // period after the closing handshake ran out.
+  // Sends keepalive pings that are due, fails sockets whose keepalive ping was
+  // not answered in time, and closes connections whose close or linger window
+  // ran out.
   void RunTimers() {
     const Clock::time_point now = Clock::now();
     const auto keepalive = WebSocketKeepaliveInterval();
+    const auto pong_timeout = WebSocketPongTimeout();
     std::vector<int64_t> expired;
+    std::vector<int64_t> pong_timed_out;
     for (auto& kv : active_) {
       CurlWebSocket& t = *kv.second;
-      if (t.close_deadline) {
-        if (now >= *t.close_deadline) {
-          expired.push_back(kv.first);
+      if (t.close_deadline && now >= *t.close_deadline) {
+        expired.push_back(kv.first);
+        continue;
+      }
+      if (t.linger_deadline && now >= *t.linger_deadline) {
+        expired.push_back(kv.first);
+        continue;
+      }
+      if (t.awaiting_pong && !t.peer_closed && !t.close_sent && !t.lingering) {
+        if (!t.receive_blocked && now - t.ping_sent_at >= pong_timeout) {
+          pong_timed_out.push_back(kv.first);
         }
       } else if (IsKeepaliveCandidate(t) &&
                  now - t.last_activity >= keepalive) {
         t.control_out.push_back({CURLWS_PING, {}});
         t.wants_send = true;
-        t.last_activity = now;
+        t.awaiting_pong = true;
+        t.ping_sent_at = now;
       }
+    }
+    for (int64_t id : pong_timed_out) {
+      auto it = active_.find(id);
+      std::unique_ptr<CurlWebSocket> t = std::move(it->second);
+      curl_multi_remove_handle(multi_.get(), t->easy.get());
+      active_.erase(it);
+      t->ws->MarkFailed("WebSocket keepalive ping was not answered in time.",
+                        kHttpErrorTimeout);
     }
     for (int64_t id : expired) {
       auto it = active_.find(id);
+      if (it == active_.end()) {
+        continue;
+      }
       std::unique_ptr<CurlWebSocket> t = std::move(it->second);
       curl_multi_remove_handle(multi_.get(), t->easy.get());
       active_.erase(it);
@@ -599,20 +765,29 @@ class CurlWebSocketEngine {
   }
 
   static bool IsKeepaliveCandidate(const CurlWebSocket& t) {
-    bool closing = t.peer_closed || t.close_sent ||
+    bool closing = t.peer_closed || t.close_sent || t.lingering ||
                    (t.out_active && t.out.flags == CURLWS_CLOSE);
-    return t.open && !closing && t.control_out.empty();
+    return t.open && !closing && !t.awaiting_pong && !t.receive_blocked &&
+           t.control_out.empty();
   }
 
   // How long the loop may wait in poll before a timer needs it.
   int NextTimeoutMs() const {
     const Clock::time_point now = Clock::now();
     const auto keepalive = WebSocketKeepaliveInterval();
+    const auto pong_timeout = WebSocketPongTimeout();
     Clock::duration wait = std::chrono::seconds(1);
     for (const auto& kv : active_) {
       const CurlWebSocket& t = *kv.second;
       if (t.close_deadline) {
         wait = (std::min)(wait, *t.close_deadline - now);
+      }
+      if (t.linger_deadline) {
+        wait = (std::min)(wait, *t.linger_deadline - now);
+      }
+      if (t.awaiting_pong && !t.receive_blocked && !t.peer_closed &&
+          !t.close_sent && !t.lingering) {
+        wait = (std::min)(wait, t.ping_sent_at + pong_timeout - now);
       } else if (IsKeepaliveCandidate(t)) {
         wait = (std::min)(wait, t.last_activity + keepalive - now);
       }
@@ -685,16 +860,19 @@ class CurlWebSocketEngine {
       std::vector<int64_t> send_resumes;
       std::vector<int64_t> receive_resumes;
       std::vector<int64_t> cancels;
+      std::vector<int64_t> lingers;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         if (active_.empty() && pending_starts_.empty()) {
-          // Resumes and cancels only matter for sockets the worker drives.
+          // Resumes, cancels, and lingers only matter for sockets the worker
+          // drives.
           cv_.wait(lock, [this]() { return !pending_starts_.empty(); });
         }
         starts.swap(pending_starts_);
         send_resumes.swap(pending_send_resumes_);
         receive_resumes.swap(pending_receive_resumes_);
         cancels.swap(pending_cancels_);
+        lingers.swap(pending_lingers_);
       }
 
       for (int64_t id : cancels) {
@@ -702,6 +880,26 @@ class CurlWebSocketEngine {
       }
       for (const auto& ws : starts) {
         StartSocket(ws);
+      }
+      for (int64_t id : lingers) {
+        if (CurlWebSocket* t = Find(id)) {
+          if (!t->open) {
+            Remove(id);
+            continue;
+          }
+          t->lingering = true;
+          t->receive_blocked = false;
+          t->wants_receive = true;
+          t->wants_send = true;
+          // Bound total linger time even if outgoing data stalls on a dead
+          // socket; once Close goes out, `close_deadline` applies the shorter
+          // peer-Close wait.
+          t->linger_deadline = Clock::now() + WebSocketDestroyLingerTimeout() +
+                               WebSocketCloseReplyTimeout();
+          if (t->close_sent) {
+            TightenCloseDeadline(t, WebSocketDestroyLingerTimeout());
+          }
+        }
       }
       for (int64_t id : send_resumes) {
         if (CurlWebSocket* t = Find(id)) {
@@ -712,6 +910,8 @@ class CurlWebSocketEngine {
         if (CurlWebSocket* t = Find(id)) {
           t->receive_blocked = false;
           t->wants_receive = true;
+          t->last_activity = Clock::now();
+          t->ping_sent_at = t->last_activity;
         }
       }
       RunTimers();
@@ -748,6 +948,7 @@ class CurlWebSocketEngine {
   std::vector<int64_t> pending_send_resumes_;
   std::vector<int64_t> pending_receive_resumes_;
   std::vector<int64_t> pending_cancels_;
+  std::vector<int64_t> pending_lingers_;
   std::unordered_map<int64_t, std::unique_ptr<CurlWebSocket>> active_;
   std::thread worker_;
 };

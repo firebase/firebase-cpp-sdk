@@ -1397,6 +1397,235 @@ TEST(WebSocketCurlTest, SlowHandshakeDoesNotStallOtherSockets) {
   WebSocketDestroyInternal(stuck);
 }
 
+TEST(WebSocketCurlTest, DestroyAfterCloseStillDeliversMessageAndClose) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  Mailbox<Frame> received_frames;
+  WebSocketTestServer server([&](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    while (auto frame = connection.ReadFrame()) {
+      received_frames.Put(*frame);
+      if (frame->opcode == kOpClose) {
+        connection.SendClose(1000, "ack");
+        return;
+      }
+    }
+  });
+
+  // Case 1: Close then immediate Destroy.
+  int64_t h1 = Connect(server.Url("/close-destroy"));
+  ASSERT_TRUE(WaitOpen(&demux, h1));
+  WebSocketCloseInternal(h1, 1000, "bye-now");
+  WebSocketDestroyInternal(h1);
+  auto f1 = received_frames.Take();
+  ASSERT_TRUE(f1.has_value());
+  EXPECT_EQ(f1->opcode, kOpClose);
+  EXPECT_EQ(f1->CloseCode(), 1000);
+  EXPECT_EQ(f1->CloseReason(), "bye-now");
+
+  // Case 2: Send(last) then Close then immediate Destroy.
+  int64_t h2 = Connect(server.Url("/send-close-destroy"));
+  ASSERT_TRUE(WaitOpen(&demux, h2));
+  ASSERT_TRUE(SendMessage(&demux, h2, kWebSocketText, "final payload"));
+  WebSocketCloseInternal(h2, 1001, "leaving");
+  WebSocketDestroyInternal(h2);
+  auto msg = received_frames.Take();
+  ASSERT_TRUE(msg.has_value());
+  EXPECT_EQ(msg->opcode, kOpText);
+  EXPECT_EQ(msg->payload, "final payload");
+  auto cls = received_frames.Take();
+  ASSERT_TRUE(cls.has_value());
+  EXPECT_EQ(cls->opcode, kOpClose);
+  EXPECT_EQ(cls->CloseCode(), 1001);
+  EXPECT_EQ(cls->CloseReason(), "leaving");
+}
+
+TEST(WebSocketCurlTest, FailurePreservesAlreadyReceivedMessages) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  WebSocketTestServer server([](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    // Send two messages then drop TCP without a Close frame.
+    connection.SendFrame(kOpText, "first-before-drop");
+    connection.SendFrame(kOpText, "second-before-drop");
+  });
+
+  int64_t handle = Connect(server.Url("/drop-after-send"));
+  ASSERT_TRUE(WaitOpen(&demux, handle));
+
+  // Wait until the transport notices the drop (state becomes Aborted) before
+  // reading, so both messages are sitting in the queue when MarkFailed runs.
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (WebSocketGetStateInternal(handle) != kWebSocketAborted &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
+
+  Received first = ReceiveMessage(&demux, handle);
+  EXPECT_EQ(first.status, 0);
+  EXPECT_EQ(first.data, "first-before-drop");
+  Received second = ReceiveMessage(&demux, handle);
+  EXPECT_EQ(second.status, 0);
+  EXPECT_EQ(second.data, "second-before-drop");
+  Received err = ReceiveMessage(&demux, handle);
+  EXPECT_EQ(err.status, kWebSocketReceiveError);
+  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorConnect);
+  WebSocketDestroyInternal(handle);
+}
+
+TEST(WebSocketCurlTest, TwentyMebibyteSendArrivesIntact) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  constexpr size_t kSize = 20 * 1024 * 1024;
+  Mailbox<bool> verified;
+  WebSocketTestServer server([&](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    auto frame = connection.ReadFrame(15000);
+    bool ok = frame.has_value() && frame->opcode == kOpBinary &&
+              frame->payload.size() == kSize &&
+              frame->payload.front() == static_cast<char>(PatternByte(0)) &&
+              frame->payload[kSize / 2] ==
+                  static_cast<char>(PatternByte(kSize / 2)) &&
+              frame->payload.back() ==
+                  static_cast<char>(PatternByte(kSize - 1));
+    verified.Put(ok);
+    connection.SendClose(1000, "got-20m");
+  });
+
+  const std::string payload = PatternBytes(0, kSize);
+  int64_t handle = Connect(server.Url("/send-20m"));
+  ASSERT_TRUE(WaitOpen(&demux, handle));
+  ASSERT_TRUE(SendMessage(&demux, handle, kWebSocketBinary, payload, 512 * 1024));
+  EXPECT_EQ(verified.Take(15000), std::optional<bool>(true));
+  Received closed = ReceiveMessage(&demux, handle, 15000);
+  EXPECT_EQ(closed.status, kWebSocketReceiveClosed);
+  WebSocketDestroyInternal(handle);
+}
+
+TEST(WebSocketCurlTest, UnansweredKeepalivePingTimesOut) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  struct RestoreTimeouts {
+    ~RestoreTimeouts() {
+      SetWebSocketKeepaliveIntervalForTesting(
+          std::chrono::seconds(kWebSocketKeepaliveSeconds));
+      SetWebSocketPongTimeoutForTesting(
+          std::chrono::seconds(kWebSocketPongTimeoutSeconds));
+    }
+  } restore;
+  SetWebSocketKeepaliveIntervalForTesting(std::chrono::milliseconds(50));
+  SetWebSocketPongTimeoutForTesting(std::chrono::milliseconds(100));
+
+  Mailbox<Frame> client_frames;
+  WebSocketTestServer server([&](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    // Read the client's ping and intentionally never answer it.
+    if (auto frame = connection.ReadFrame()) {
+      client_frames.Put(*frame);
+    }
+    connection.WaitForPeerClose(5000);
+  });
+
+  int64_t handle = Connect(server.Url("/silent-pong"));
+  ASSERT_TRUE(WaitOpen(&demux, handle));
+  auto ping = client_frames.Take();
+  ASSERT_TRUE(ping.has_value());
+  EXPECT_EQ(ping->opcode, kOpPing);
+
+  Received err = ReceiveMessage(&demux, handle, 3000);
+  EXPECT_EQ(err.status, kWebSocketReceiveError);
+  EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
+  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorTimeout);
+  WebSocketDestroyInternal(handle);
+}
+
+TEST(WebSocketCurlTest, UnansweredLocalCloseEndsAfterCloseReplyTimeout) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  struct RestoreCloseTimeout {
+    ~RestoreCloseTimeout() {
+      SetWebSocketCloseReplyTimeoutForTesting(
+          std::chrono::seconds(kWebSocketCloseReplyTimeoutSeconds));
+    }
+  } restore;
+  SetWebSocketCloseReplyTimeoutForTesting(std::chrono::milliseconds(120));
+
+  Mailbox<bool> client_dropped;
+  WebSocketTestServer server([&](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    // Read the client's Close and never reply or close TCP.
+    auto frame = connection.ReadFrame();
+    if (!frame || frame->opcode != kOpClose) {
+      return;
+    }
+    client_dropped.Put(connection.WaitForPeerClose(5000));
+  });
+
+  int64_t handle = Connect(server.Url("/silent-close"));
+  ASSERT_TRUE(WaitOpen(&demux, handle));
+  WebSocketCloseInternal(handle, 1000, "waiting");
+
+  Received err = ReceiveMessage(&demux, handle, 3000);
+  EXPECT_EQ(err.status, kWebSocketReceiveError);
+  EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
+  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorConnect);
+  EXPECT_EQ(client_dropped.Take(), std::optional<bool>(true));
+  WebSocketDestroyInternal(handle);
+}
+
+TEST(WebSocketCurlTest, InvalidOrMissingSecWebSocketAcceptFailsHandshake) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  WebSocketTestServer server([](ServerConnection& connection) {
+    if (!connection.ReadRequest()) {
+      return;
+    }
+    if (connection.request_line() == "GET /bad-accept HTTP/1.1") {
+      SendAll(connection.fd(),
+              "HTTP/1.1 101 Switching Protocols\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n"
+              "\r\n");
+    } else {
+      SendAll(connection.fd(),
+              "HTTP/1.1 101 Switching Protocols\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n");
+    }
+    connection.WaitForPeerClose(5000);
+  });
+
+  for (const char* path : {"/bad-accept", "/missing-accept"}) {
+    SCOPED_TRACE(path);
+    int64_t handle = Connect(server.Url(path));
+    EXPECT_FALSE(WaitOpen(&demux, handle));
+    EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
+    EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorOther);
+    EXPECT_NE(WebSocketGetErrorInternal(handle).find("Sec-WebSocket-Accept"),
+              std::string::npos);
+    WebSocketDestroyInternal(handle);
+  }
+}
+
 }  // namespace
 }  // namespace http
 }  // namespace firebase

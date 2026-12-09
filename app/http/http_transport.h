@@ -32,13 +32,14 @@
 //   - When a backend stops sending the request body because the server
 //     responded early, the response is still delivered and
 //     `HttpTryWriteRequestBodyInternal` returns `kHttpWriteClosed`.
+//   - An operation fails with `kHttpErrorTimeout` after
+//     `kHttpIdleTimeoutSeconds` without a byte moving in either direction.
 //
 // Differences between the backends:
 //   - Connect timeout: libcurl enforces a 60-second connect timeout.
-//     `NSURLSession` does not expose a connect-only timeout separate from the
-//     idle read timeout, so the Apple backend relies on the OS TCP connect
-//     timeout while keeping `timeoutIntervalForRequest` high so idle SSE
-//     streams are not terminated.
+//     `NSURLSession` does not expose a connect-only timeout, so on Apple
+//     connecting is bounded by the idle timeout
+//     (`timeoutIntervalForRequest`).
 //   - Response headers and reason phrases: libcurl returns the server-sent
 //     reason phrase and preserves duplicate response headers as separate
 //     entries. Apple's `NSHTTPURLResponse` does not expose raw HTTP/1.1 reason
@@ -50,6 +51,7 @@
 #define FIREBASE_APP_HTTP_HTTP_TRANSPORT_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +108,18 @@ inline constexpr size_t kLowWaterRequestBytes = 896 * 1024;
 inline constexpr size_t kMaxResponseBufferBytes = 2 * 1024 * 1024;
 inline constexpr size_t kLowWaterResponseBytes = 1 * 1024 * 1024;
 
+// Request body bytes already handed to the backend are kept, on top of the
+// upload pipe, while no more than this many were handed over, so that the
+// request can be sent again on a new connection. See
+// `HttpOperation::TryRewindRequestBody`.
+inline constexpr size_t kMaxRequestReplayBytes = 1 * 1024 * 1024;
+
+// An operation fails with `kHttpErrorTimeout` after this long without a byte
+// moving in either direction. Time during which the transport itself holds
+// the transfer back does not count: the download is paused because the
+// response buffer is full, or the upload waits for the caller to write.
+inline constexpr int kHttpIdleTimeoutSeconds = 300;
+
 // Special content_length sentinel indicating no request body is attached.
 inline constexpr int64_t kNoRequestContent = -2;
 // Special content_length sentinel indicating unknown-length chunked content.
@@ -157,6 +171,12 @@ struct HttpOperation {
   bool req_eof = false;
   bool req_write_closed = false;
   bool req_space_armed = false;
+  // Request body chunks that were popped whole, kept for
+  // `TryRewindRequestBody` until `req_replay_lost` is set.
+  // `req_popped_bytes` counts the bytes popped since the last rewind.
+  std::deque<ByteChunk> req_replay_chunks;
+  size_t req_popped_bytes = 0;
+  bool req_replay_lost = false;
 
   // Optional direct file-backed request body (set before `StartOperation`).
   std::string request_body_file_path;
@@ -233,6 +253,14 @@ struct HttpOperation {
   // Sets `out_eof` to true when the queue is empty and the caller finished
   // writing.
   size_t PopRequestBytes(uint8_t* dest, size_t max_bytes, bool* out_eof);
+
+  // Makes `PopRequestBytes` start again at byte 0 of the request body, for a
+  // backend that has to send the request again on a new connection. Returns
+  // false and changes nothing when the bytes popped so far are no longer
+  // kept: more than `kMaxRequestReplayBytes` were popped, response headers
+  // were committed, the backend stopped consuming the body, or the operation
+  // failed or was canceled.
+  bool TryRewindRequestBody();
 };
 
 // Registry entry points behind the flat bridge in `http_bridge.h`.
@@ -245,6 +273,11 @@ void StartOperation(int64_t handle);
 void CancelOperation(int64_t handle);
 void DestroyOperation(int64_t handle);
 void CancelAllOperations();
+
+// The idle timeout a backend applies: `kHttpIdleTimeoutSeconds` unless a test
+// changed it. Backends read it whenever they check a transfer.
+std::chrono::milliseconds HttpIdleTimeout();
+void SetHttpIdleTimeoutForTesting(std::chrono::milliseconds timeout);
 
 // Enqueues an event onto the global completion queue consumed by
 // `HttpWaitNextEventInternal`.
@@ -260,6 +293,12 @@ bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b);
 
 // Trims leading and trailing ASCII whitespace.
 std::string_view TrimAsciiWhitespace(std::string_view s);
+
+// Returns `bytes` unchanged when they are valid UTF-8. Otherwise every byte is
+// read as a Latin-1 character and encoded as UTF-8. The bridge functions that
+// return text supplied by the peer apply this, so a string that crosses the
+// bridge is always valid UTF-8.
+std::string ToValidUtf8(std::string_view bytes);
 
 // Validates an RFC 9110 HTTP method (non-empty `tchar` token).
 bool IsValidHttpMethod(std::string_view method);

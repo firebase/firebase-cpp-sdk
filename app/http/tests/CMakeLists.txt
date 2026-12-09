@@ -40,6 +40,18 @@ firebase_cpp_cc_test(firebase_app_websocket_curl_test
     firebase_http_transport
 )
 
+firebase_cpp_cc_test(firebase_app_http_android_policy_test
+  SOURCES
+    http_transport_curl_android_policy_test.cc
+    ${FIREBASE_CPP_SDK_ROOT_DIR}/app/http/http_transport_curl_android_policy.cc
+  DEPENDS
+    firebase_http_transport
+)
+target_include_directories(firebase_app_http_android_policy_test
+  PRIVATE
+    ${CURL_SOURCE_DIR}/include
+)
+
 if(WIN32)
   target_link_libraries(firebase_app_http_curl_test PRIVATE ws2_32)
   target_link_libraries(firebase_app_websocket_curl_test PRIVATE ws2_32)

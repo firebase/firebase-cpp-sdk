@@ -22,12 +22,14 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -421,6 +423,9 @@ class LoopbackHttpServer {
     }
   }
 
+ public:
+  // Reads one whole request. Raw handlers use it to serve more than one
+  // request on a connection.
   static bool ReadHttpRequest(SocketFd fd, ParsedRequest* out) {
     std::string buf;
     char tmp[4096];
@@ -524,6 +529,7 @@ class LoopbackHttpServer {
     return true;
   }
 
+ private:
   void HandleClient(SocketFd fd) {
     if (raw_handler_) {
       raw_handler_(fd);
@@ -1293,7 +1299,7 @@ TEST(HttpTransportCurlTest,
   BlockingEventDemux demux;
   demux.DrainStale();
 
-  constexpr size_t kUploadSize = 1024 * 1024;  // 1 MiB (> 256 KiB pipe)
+  constexpr size_t kUploadSize = 1024 * 1024;  // As large as the upload pipe.
   // Far more than the 2 MiB response buffer plus what the socket buffers of
   // both ends can hold, so the server cannot send it all to a stalled reader.
   constexpr size_t kDownloadSize = 64 * 1024 * 1024;
@@ -1410,7 +1416,9 @@ TEST(HttpTransportCurlTest,
     EXPECT_FALSE(dl_finished)
         << "The server sent the whole body although nothing was read";
     EXPECT_TRUE(dl_stalled);
-    EXPECT_LT(dl_sent_at_stall, kDownloadSize);
+    // What the response buffer and the socket buffers of both ends took
+    // before the transport stopped reading is a small part of the body.
+    EXPECT_LT(dl_sent_at_stall, kDownloadSize / 2);
   }
 
   auto dl_op = FindOperation(h_dl);
@@ -1912,6 +1920,1002 @@ TEST(HttpTransportCurlTest, FileBodyUploadFullAndSubrangeAndEarlyError) {
   EXPECT_EQ(WaitHeaders(&demux, h_cancel), -1);
   EXPECT_EQ(HttpGetErrorClassInternal(h_cancel), kHttpErrorCanceled);
   HttpDestroyRequestInternal(h_cancel);
+}
+
+// Serves the connections of the request replay tests. The first connection
+// answers one request and stays open, as a kept-alive connection does. It
+// then reads the request sent on it next and closes without answering, like a
+// server whose idle timeout ran out just as the client reused the connection.
+// Every later connection answers its request.
+class DyingKeepAliveServer {
+ public:
+  struct Seen {
+    int connection = 0;
+    std::string target;
+    std::string body;
+  };
+
+  DyingKeepAliveServer()
+      : server_(nullptr, [this](SocketFd fd) { Serve(fd); }) {}
+
+  std::string Url(std::string_view path) const { return server_.Url(path); }
+
+  std::vector<Seen> seen() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return seen_;
+  }
+
+ private:
+  void Serve(SocketFd fd) {
+    const int connection = connections_.fetch_add(1);
+    const int requests = connection == 0 ? 2 : 1;
+    for (int i = 0; i < requests; ++i) {
+      ParsedRequest request;
+      if (!LoopbackHttpServer::ReadHttpRequest(fd, &request)) {
+        return;
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        seen_.push_back({connection, request.target, request.body});
+      }
+      if (connection == 0 && i == 1) {
+        return;
+      }
+      SendAll(fd,
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Length: 2\r\n\r\nok");
+    }
+  }
+
+  std::mutex mutex_;
+  std::vector<Seen> seen_;
+  std::atomic<int> connections_{0};
+  // Last, so that its threads only run while the other members exist.
+  LoopbackHttpServer server_;
+};
+
+// Leaves one idle kept-alive connection to `server` in the transport's pool.
+void WarmUpConnection(BlockingEventDemux* demux,
+                      const DyingKeepAliveServer& server) {
+  int64_t h = HttpCreateRequestInternal(
+      "GET", server.Url("/warm-up").c_str(), "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(demux, h), 200);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(demux, h, &body));
+  EXPECT_EQ(body, "ok");
+  HttpDestroyRequestInternal(h);
+}
+
+std::string PatternString(size_t size) {
+  std::string bytes(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    bytes[i] = static_cast<char>(PatternByte(i));
+  }
+  return bytes;
+}
+
+TEST(HttpTransportCurlTest, PipedBodyIsSentAgainWhenKeptAliveConnectionDies) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+  DyingKeepAliveServer server;
+  WarmUpConnection(&demux, server);
+  ASSERT_FALSE(testing::Test::HasFatalFailure());
+
+  const std::string payload = PatternString(96 * 1024 + 7);
+  int64_t h = HttpCreateRequestInternal("POST", server.Url("/piped").c_str(),
+                                        "", "",
+                                        static_cast<int64_t>(payload.size()));
+  HttpStartRequestInternal(h);
+  ASSERT_TRUE(WriteAllBody(&demux, h,
+                           reinterpret_cast<const uint8_t*>(payload.data()),
+                           payload.size()));
+  ASSERT_EQ(WaitHeaders(&demux, h), 200) << HttpGetErrorInternal(h);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "ok");
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+  HttpDestroyRequestInternal(h);
+
+  // The request reached the dying connection whole, then the new one.
+  std::vector<DyingKeepAliveServer::Seen> seen = server.seen();
+  ASSERT_EQ(seen.size(), 3u);
+  EXPECT_EQ(seen[0].connection, 0);
+  EXPECT_EQ(seen[0].target, "/warm-up");
+  EXPECT_EQ(seen[1].connection, 0);
+  EXPECT_EQ(seen[1].target, "/piped");
+  EXPECT_TRUE(seen[1].body == payload);
+  EXPECT_EQ(seen[2].connection, 1);
+  EXPECT_EQ(seen[2].target, "/piped");
+  EXPECT_TRUE(seen[2].body == payload);
+}
+
+TEST(HttpTransportCurlTest, FileBodyIsSentAgainWhenKeptAliveConnectionDies) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  constexpr size_t kOffset = 4321;
+  constexpr size_t kLength = 150000;
+  const std::string file_bytes = PatternString(200 * 1024);
+  std::string temp_path =
+      testing::TempDir() + "firebase_http_curl_replay_file_test.bin";
+  {
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    out.write(file_bytes.data(),
+              static_cast<std::streamsize>(file_bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() { std::remove(path.c_str()); }
+  } cleanup{temp_path};
+  const std::string expected = file_bytes.substr(kOffset, kLength);
+
+  DyingKeepAliveServer server;
+  WarmUpConnection(&demux, server);
+  ASSERT_FALSE(testing::Test::HasFatalFailure());
+
+  int64_t h = HttpCreateRequestInternal("PUT", server.Url("/file").c_str(), "",
+                                        "", static_cast<int64_t>(kLength));
+  ASSERT_EQ(HttpSetRequestBodyFileInternal(h, temp_path.c_str(),
+                                           static_cast<int64_t>(kOffset),
+                                           static_cast<int64_t>(kLength)),
+            1);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200) << HttpGetErrorInternal(h);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "ok");
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+  HttpDestroyRequestInternal(h);
+
+  std::vector<DyingKeepAliveServer::Seen> seen = server.seen();
+  ASSERT_EQ(seen.size(), 3u);
+  EXPECT_EQ(seen[1].connection, 0);
+  EXPECT_EQ(seen[1].target, "/file");
+  EXPECT_TRUE(seen[1].body == expected);
+  EXPECT_EQ(seen[2].connection, 1);
+  EXPECT_EQ(seen[2].target, "/file");
+  EXPECT_TRUE(seen[2].body == expected);
+}
+
+TEST(HttpTransportCurlTest, BodyOverTheReplayLimitFailsAsConnectError) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+  DyingKeepAliveServer server;
+  WarmUpConnection(&demux, server);
+  ASSERT_FALSE(testing::Test::HasFatalFailure());
+
+  // The dying connection takes the whole body, which is more than the
+  // transport keeps for a second attempt.
+  const std::string payload = PatternString(kMaxRequestReplayBytes + 4096);
+  int64_t h = HttpCreateRequestInternal("POST", server.Url("/too-big").c_str(),
+                                        "", "",
+                                        static_cast<int64_t>(payload.size()));
+  HttpStartRequestInternal(h);
+  ASSERT_TRUE(WriteAllBody(&demux, h,
+                           reinterpret_cast<const uint8_t*>(payload.data()),
+                           payload.size()));
+  EXPECT_EQ(WaitHeaders(&demux, h), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorConnect);
+  EXPECT_FALSE(HttpGetErrorInternal(h).empty());
+  HttpDestroyRequestInternal(h);
+
+  std::vector<DyingKeepAliveServer::Seen> seen = server.seen();
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[1].connection, 0);
+  EXPECT_EQ(seen[1].target, "/too-big");
+  EXPECT_TRUE(seen[1].body == payload);
+}
+
+TEST(HttpTransportCurlTest, Latin1ResponseHeaderAndReasonCrossAsUtf8) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  LoopbackHttpServer server([](const ParsedRequest&, SocketFd fd) {
+    SendAll(fd,
+            "HTTP/1.1 200 Tr\xE8s bien\r\n"
+            "X-Latin1: caf\xE9\r\n"
+            "X-Utf8: caf\xC3\xA9\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n");
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/latin1").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  const std::string headers = HttpGetResponseHeadersInternal(h);
+  EXPECT_EQ(headers.substr(0, headers.find('\n')), "Tr\xC3\xA8s bien");
+  EXPECT_NE(headers.find("X-Latin1\tcaf\xC3\xA9\n"), std::string::npos);
+  EXPECT_NE(headers.find("X-Utf8\tcaf\xC3\xA9\n"), std::string::npos);
+  // The raw byte is gone.
+  EXPECT_EQ(headers.find("caf\xE9"), std::string::npos);
+  HttpDestroyRequestInternal(h);
+}
+
+// Sets the HTTP idle timeout for one test and restores the default.
+class ScopedHttpIdleTimeout {
+ public:
+  explicit ScopedHttpIdleTimeout(std::chrono::milliseconds timeout) {
+    SetHttpIdleTimeoutForTesting(timeout);
+  }
+  ~ScopedHttpIdleTimeout() {
+    SetHttpIdleTimeoutForTesting(std::chrono::seconds(kHttpIdleTimeoutSeconds));
+  }
+};
+
+TEST(HttpTransportCurlTest, SilentServerFailsWithTimeoutClass) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+  ScopedHttpIdleTimeout idle_timeout(std::chrono::milliseconds(400));
+
+  // "/silent-body" gets the headers and a part of the body, "/silent" gets
+  // nothing. Either way the server then says nothing more and waits for the
+  // client to drop the connection.
+  std::mutex mu;
+  std::condition_variable cv;
+  int dropped_connections = 0;
+  LoopbackHttpServer server([&](const ParsedRequest& req, SocketFd fd) {
+    if (req.target == "/silent-body") {
+      SendAll(fd,
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Length: 100\r\n"
+              "\r\n"
+              "0123456789");
+    }
+    if (WaitForPeerClose(fd, 10000)) {
+      std::lock_guard<std::mutex> lock(mu);
+      ++dropped_connections;
+    }
+    cv.notify_all();
+  });
+  auto wait_for_dropped = [&](int count) {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(5),
+                       [&]() { return dropped_connections >= count; });
+  };
+
+  int64_t h_body = HttpCreateRequestInternal(
+      "GET", server.Url("/silent-body").c_str(), "", "", kNoRequestContent);
+  HttpStartRequestInternal(h_body);
+  ASSERT_EQ(WaitHeaders(&demux, h_body), 200);
+  std::string got;
+  EXPECT_FALSE(ReadAllBody(&demux, h_body, &got, 5000));
+  EXPECT_EQ(got, "0123456789");
+  EXPECT_EQ(HttpGetErrorClassInternal(h_body), kHttpErrorTimeout);
+  EXPECT_FALSE(HttpGetErrorInternal(h_body).empty());
+  // The timeout itself dropped the connection, before the handle is destroyed.
+  EXPECT_TRUE(wait_for_dropped(1));
+  HttpDestroyRequestInternal(h_body);
+
+  int64_t h_none = HttpCreateRequestInternal(
+      "GET", server.Url("/silent").c_str(), "", "", kNoRequestContent);
+  HttpStartRequestInternal(h_none);
+  EXPECT_EQ(WaitHeaders(&demux, h_none), -1);
+  EXPECT_EQ(HttpGetErrorClassInternal(h_none), kHttpErrorTimeout);
+  EXPECT_TRUE(wait_for_dropped(2));
+  HttpDestroyRequestInternal(h_none);
+}
+
+// Answers every request with a body of `size` pattern bytes, sent without
+// blocking so that the server can tell when the client stopped taking bytes.
+class PatternDownloadServer {
+ public:
+  // A stall is reported once the socket took nothing for `stall_ms`.
+  PatternDownloadServer(size_t size, int stall_ms)
+      : size_(size),
+        stall_ms_(stall_ms),
+        server_([this](const ParsedRequest&, SocketFd fd) { Serve(fd); }) {}
+
+  std::string Url(std::string_view path) const { return server_.Url(path); }
+
+  // Waits until the server could not send or sent everything. Returns true if
+  // it stalled with a part of the body unsent.
+  bool WaitForStall(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                 [this]() { return stalled_ || finished_; });
+    return stalled_ && !finished_;
+  }
+
+  // Returns true once the whole body was sent.
+  bool WaitForFinish(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                        [this]() { return finished_; });
+  }
+
+ private:
+  void Serve(SocketFd fd) {
+    SendAll(fd, "HTTP/1.1 200 OK\r\n"
+                "Content-Length: " +
+                    std::to_string(size_) + "\r\nConnection: close\r\n\r\n");
+    SetNonBlocking(fd);
+    std::vector<char> block(64 * 1024);
+    size_t sent = 0;
+    int stalls = 0;
+    while (sent < size_) {
+      size_t block_len = (std::min)(block.size(), size_ - sent);
+      for (size_t i = 0; i < block_len; ++i) {
+        block[i] = static_cast<char>(PatternByte(sent + i));
+      }
+      size_t block_sent = 0;
+      while (block_sent < block_len) {
+        if (!WaitForSocketWritable(fd, stall_ms_)) {
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stalled_ = true;
+          }
+          cv_.notify_all();
+          // Give up after 30 s without progress so a broken client cannot
+          // hang the test.
+          if (++stalls >= 30000 / stall_ms_) {
+            return;
+          }
+          continue;
+        }
+        stalls = 0;
+        int n = SendSome(fd, block.data() + block_sent, block_len - block_sent);
+        if (n < 0) {
+          return;
+        }
+        block_sent += static_cast<size_t>(n);
+      }
+      sent += block_len;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      finished_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  const size_t size_;
+  const int stall_ms_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool stalled_ = false;
+  bool finished_ = false;
+  // Last, so that its threads only run while the other members exist.
+  LoopbackHttpServer server_;
+};
+
+// Counts the bytes of `data` that differ from the pattern at `offset`.
+size_t PatternMismatches(const char* data, size_t size, size_t offset) {
+  size_t mismatches = 0;
+  for (size_t i = 0; i < size; ++i) {
+    if (static_cast<uint8_t>(data[i]) != PatternByte(offset + i)) {
+      ++mismatches;
+    }
+  }
+  return mismatches;
+}
+
+TEST(HttpTransportCurlTest, DownloadPausedBySlowReaderDoesNotTimeOut) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+  ScopedHttpIdleTimeout idle_timeout(std::chrono::milliseconds(200));
+
+  // Far more than the response buffer and the socket buffers hold.
+  constexpr size_t kDownloadSize = 32 * 1024 * 1024;
+  // The stall time is longer than the idle timeout: when the server reports
+  // that it cannot send, the client took no byte for at least that long.
+  PatternDownloadServer server(kDownloadSize, /*stall_ms=*/600);
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/paused").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  ASSERT_TRUE(server.WaitForStall(30000));
+  // Paused for several idle timeouts, and still alive.
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+
+  std::vector<char> buf(64 * 1024);
+  size_t received = 0;
+  size_t mismatches = 0;
+  while (true) {
+    int32_t n = HttpTryReadResponseBodyInternal(
+        h, buf.data(), static_cast<int32_t>(buf.size()));
+    if (n > 0) {
+      mismatches +=
+          PatternMismatches(buf.data(), static_cast<size_t>(n), received);
+      received += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    ASSERT_EQ(n, kHttpReadWouldBlock) << HttpGetErrorInternal(h);
+    ASSERT_TRUE(demux.WaitFor(h, kHttpEventResponseBodyAvailable, 15000));
+  }
+  EXPECT_EQ(received, kDownloadSize);
+  EXPECT_EQ(mismatches, 0u);
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, UploadWaitingForTheCallerDoesNotTimeOut) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+  ScopedHttpIdleTimeout idle_timeout(std::chrono::milliseconds(200));
+
+  constexpr size_t kHalf = 64 * 1024;
+  // Longer than the idle timeout.
+  constexpr int kQuietMs = 600;
+
+  // The server takes the first half of the body, sees that nothing follows
+  // for kQuietMs, reports that, then takes the rest and answers.
+  std::mutex mu;
+  std::condition_variable cv;
+  bool quiet_reported = false;
+  bool was_quiet = false;
+  LoopbackHttpServer server(nullptr, [&](SocketFd fd) {
+    if (!ReadRequestHeadAndBody(fd, kHalf)) {
+      ADD_FAILURE() << "Connection closed before the first half arrived";
+      return;
+    }
+    bool quiet = !WaitForSocketReadable(fd, kQuietMs);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      quiet_reported = true;
+      was_quiet = quiet;
+    }
+    cv.notify_all();
+    char tmp[16384];
+    size_t remaining = kHalf;
+    while (remaining > 0) {
+      auto n = recv(fd, tmp,
+                    static_cast<int>((std::min)(sizeof(tmp), remaining)), 0);
+      if (n <= 0) {
+        return;
+      }
+      remaining -= static_cast<size_t>(n);
+    }
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\nok");
+  });
+
+  std::vector<uint8_t> payload(2 * kHalf, 0x6B);
+  int64_t h = HttpCreateRequestInternal("POST", server.Url("/slow-caller").c_str(),
+                                        "", "",
+                                        static_cast<int64_t>(payload.size()));
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WriteBody(&demux, h, payload.data(), kHalf), 0);
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10),
+                            [&]() { return quiet_reported; }));
+    EXPECT_TRUE(was_quiet);
+  }
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+  ASSERT_TRUE(WriteAllBody(&demux, h, payload.data() + kHalf, kHalf));
+  ASSERT_EQ(WaitHeaders(&demux, h), 200) << HttpGetErrorInternal(h);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "ok");
+  HttpDestroyRequestInternal(h);
+}
+
+#if !defined(_WIN32)
+// Returns SO_KEEPALIVE of this process's socket bound to `local_port`, or
+// nullopt when there is none. For a loopback connection made by the transport
+// that socket is the client end, which libcurl owns.
+std::optional<bool> KeepAliveOfSocketOnPort(int local_port) {
+  for (int fd = 0; fd < 4096; ++fd) {
+    sockaddr_in local{};
+    socklen_t local_len = sizeof(local);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
+        local.sin_family != AF_INET || ntohs(local.sin_port) != local_port) {
+      continue;
+    }
+    int enabled = 0;
+    socklen_t enabled_len = sizeof(enabled);
+    if (getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, &enabled_len) != 0) {
+      continue;
+    }
+    return enabled != 0;
+  }
+  return std::nullopt;
+}
+
+TEST(HttpTransportCurlTest, ConnectionsHaveTcpKeepAlive) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int client_port = 0;
+  LoopbackHttpServer server(nullptr, [&](SocketFd fd) {
+    sockaddr_in peer{};
+    socklen_t peer_len = sizeof(peer);
+    getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      client_port = ntohs(peer.sin_port);
+    }
+    cv.notify_all();
+    (void)WaitForPeerClose(fd, 10000);
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/keepalive").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                            [&]() { return client_port != 0; }));
+  }
+  EXPECT_EQ(KeepAliveOfSocketOnPort(client_port), std::optional<bool>(true));
+  HttpDestroyRequestInternal(h);
+}
+#endif  // !defined(_WIN32)
+
+TEST(HttpTransportCurlTest, ReadResponseBodyWaitResumesAPausedDownload) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  constexpr size_t kDownloadSize = 24 * 1024 * 1024;
+  PatternDownloadServer server(kDownloadSize, /*stall_ms=*/500);
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/wait").c_str(), "",
+                                        "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  // Read nothing until the response buffer is full, libcurl is paused, and
+  // the server cannot send.
+  ASSERT_TRUE(server.WaitForStall(30000));
+
+  // The blocking read empties the buffer, which has to resume libcurl every
+  // time, or a later read finds nothing and times out.
+  std::vector<char> buf(512 * 1024);
+  size_t received = 0;
+  size_t mismatches = 0;
+  while (true) {
+    int32_t n = HttpReadResponseBodyWaitInternal(
+        h, buf.data(), static_cast<int32_t>(buf.size()), 10000);
+    if (n == 0) {
+      break;
+    }
+    ASSERT_GT(n, 0) << "after " << received
+                    << " bytes: " << HttpGetErrorInternal(h);
+    mismatches +=
+        PatternMismatches(buf.data(), static_cast<size_t>(n), received);
+    received += static_cast<size_t>(n);
+  }
+  EXPECT_EQ(received, kDownloadSize);
+  EXPECT_EQ(mismatches, 0u);
+  EXPECT_TRUE(server.WaitForFinish(5000));
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, LargeUploadToSlowReaderFillsPipeAndCountsWireBytes) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  // Far more than the upload pipe and the socket buffers hold.
+  constexpr size_t kUploadSize = 24 * 1024 * 1024;
+  // How long the pipe must stay full before the writer calls it a stall.
+  constexpr int kStallMs = 500;
+
+  // The server reads the request head, then nothing until the test lets it.
+  std::mutex mu;
+  std::condition_variable cv;
+  bool may_read = false;
+  bool server_done = false;
+  size_t server_received = 0;
+  size_t server_mismatches = 0;
+  LoopbackHttpServer server(nullptr, [&](SocketFd fd) {
+    std::string head;
+    std::vector<char> tmp(64 * 1024);
+    size_t head_end = std::string::npos;
+    while ((head_end = head.find("\r\n\r\n")) == std::string::npos) {
+      auto n = recv(fd, tmp.data(), 4096, 0);
+      if (n <= 0) {
+        return;
+      }
+      head.append(tmp.data(), static_cast<size_t>(n));
+    }
+    size_t received = head.size() - (head_end + 4);
+    size_t mismatches =
+        PatternMismatches(head.data() + head_end + 4, received, 0);
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait_for(lock, std::chrono::seconds(30), [&]() { return may_read; });
+    }
+    while (received < kUploadSize) {
+      auto n = recv(fd, tmp.data(), static_cast<int>(tmp.size()), 0);
+      if (n <= 0) {
+        break;
+      }
+      mismatches +=
+          PatternMismatches(tmp.data(), static_cast<size_t>(n), received);
+      received += static_cast<size_t>(n);
+    }
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\nok");
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      server_received = received;
+      server_mismatches = mismatches;
+      server_done = true;
+    }
+    cv.notify_all();
+  });
+
+  std::vector<uint8_t> payload(kUploadSize);
+  for (size_t i = 0; i < kUploadSize; ++i) {
+    payload[i] = PatternByte(i);
+  }
+  int64_t h = HttpCreateRequestInternal("PUT", server.Url("/slow").c_str(), "",
+                                        "", static_cast<int64_t>(kUploadSize));
+  HttpStartRequestInternal(h);
+
+  // Write until the pipe stays full: with the server not reading, nothing
+  // leaves it once the socket buffers are full.
+  size_t accepted = 0;
+  while (accepted < kUploadSize) {
+    int32_t n = HttpTryWriteRequestBodyInternal(
+        h, payload.data() + accepted,
+        static_cast<int32_t>(
+            (std::min)(kUploadSize - accepted, static_cast<size_t>(65536))));
+    ASSERT_GE(n, 0);
+    if (n > 0) {
+      accepted += static_cast<size_t>(n);
+      continue;
+    }
+    if (!demux.WaitFor(h, kHttpEventRequestSpaceAvailable, kStallMs)) {
+      break;
+    }
+  }
+  ASSERT_LT(accepted, kUploadSize)
+      << "The whole body was accepted although the server reads nothing";
+
+  auto op = FindOperation(h);
+  ASSERT_NE(op, nullptr);
+  // Read before the pipe level, which can only fall from here on.
+  const int64_t on_wire = HttpGetUploadBytesSentInternal(h);
+  size_t in_pipe = 0;
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    in_pipe = op->req_buffered_bytes;
+  }
+  // The refused write found the pipe full, and it has not drained to the
+  // low-water mark since.
+  EXPECT_GT(in_pipe, kLowWaterRequestBytes);
+  EXPECT_LE(in_pipe, kMaxRequestBufferBytes);
+  // The count is of bytes handed to the network: it excludes what is still
+  // in the pipe.
+  EXPECT_GT(on_wire, 0);
+  EXPECT_LE(on_wire, static_cast<int64_t>(accepted - in_pipe));
+
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    may_read = true;
+  }
+  cv.notify_all();
+  ASSERT_TRUE(WriteAllBody(&demux, h, payload.data() + accepted,
+                           kUploadSize - accepted, 30000));
+  ASSERT_EQ(WaitHeaders(&demux, h, 30000), 200) << HttpGetErrorInternal(h);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "ok");
+  EXPECT_EQ(HttpGetUploadBytesSentInternal(h),
+            static_cast<int64_t>(kUploadSize));
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                            [&]() { return server_done; }));
+    EXPECT_EQ(server_received, kUploadSize);
+    EXPECT_EQ(server_mismatches, 0u);
+  }
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, UploadBytesSentCountsPipedBodyBytesExactly) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  LoopbackHttpServer server([](const ParsedRequest&, SocketFd fd) {
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\nok");
+  });
+
+  const std::string payload = PatternString(300 * 1024 + 11);
+  for (bool chunked : {false, true}) {
+    SCOPED_TRACE(chunked ? "chunked" : "fixed length");
+    int64_t h = HttpCreateRequestInternal(
+        "POST", server.Url("/count").c_str(), "", "",
+        chunked ? kChunkedRequestContent
+                : static_cast<int64_t>(payload.size()));
+    HttpStartRequestInternal(h);
+    ASSERT_TRUE(WriteAllBody(&demux, h,
+                             reinterpret_cast<const uint8_t*>(payload.data()),
+                             payload.size()));
+    ASSERT_EQ(WaitHeaders(&demux, h), 200);
+    std::string body;
+    ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+    // Chunk framing is not counted.
+    EXPECT_EQ(HttpGetUploadBytesSentInternal(h),
+              static_cast<int64_t>(payload.size()));
+    HttpDestroyRequestInternal(h);
+  }
+}
+
+TEST(HttpTransportCurlTest, EmptyHeaderValueIsSentAsAnEmptyHeader) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  std::mutex mu;
+  ParsedRequest seen;
+  LoopbackHttpServer server([&](const ParsedRequest& req, SocketFd fd) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      seen = req;
+    }
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n");
+  });
+
+  // `Accept` is a header libcurl sends on its own; the empty value must
+  // replace its default instead of removing the header.
+  int64_t h = HttpCreateRequestInternal(
+      "GET", server.Url("/empty-header").c_str(),
+      "X-Empty\t\nAccept\t\nX-After\tfollows\n", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  HttpDestroyRequestInternal(h);
+
+  std::lock_guard<std::mutex> lock(mu);
+  EXPECT_TRUE(seen.HasHeader("X-Empty"));
+  EXPECT_EQ(seen.GetHeader("X-Empty"), "");
+  EXPECT_TRUE(seen.HasHeader("Accept"));
+  EXPECT_EQ(seen.GetHeader("Accept"), "");
+  EXPECT_EQ(seen.GetHeader("X-After"), "follows");
+}
+
+// Sets an environment variable for one test and restores it.
+class ScopedEnvironmentVariable {
+ public:
+  ScopedEnvironmentVariable(const char* name, const std::string& value)
+      : name_(name) {
+    if (const char* old_value = std::getenv(name)) {
+      old_value_ = old_value;
+    }
+    Set(value);
+  }
+  ~ScopedEnvironmentVariable() {
+    if (old_value_) {
+      Set(*old_value_);
+    } else {
+#if defined(_WIN32)
+      _putenv_s(name_, "");
+#else
+      unsetenv(name_);
+#endif
+    }
+  }
+
+ private:
+  void Set(const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s(name_, value.c_str());
+#else
+    setenv(name_, value.c_str(), 1);
+#endif
+  }
+
+  const char* name_;
+  std::optional<std::string> old_value_;
+};
+
+TEST(HttpTransportCurlTest, EmptyProxyUrlConnectsDirectlyDespiteEnvironment) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  // The environment names a proxy that nothing listens on, and excludes no
+  // host from it.
+  const std::string dead_proxy =
+      "http://127.0.0.1:" + std::to_string(ClosedLoopbackPort());
+  ScopedEnvironmentVariable http_proxy("http_proxy", dead_proxy);
+  ScopedEnvironmentVariable all_proxy("all_proxy", dead_proxy);
+  ScopedEnvironmentVariable no_proxy("no_proxy", "");
+  ScopedEnvironmentVariable no_proxy_upper("NO_PROXY", "");
+
+  LoopbackHttpServer server([](const ParsedRequest& req, SocketFd fd) {
+    // A request through an HTTP proxy would carry the absolute URL.
+    EXPECT_EQ(req.target, "/direct");
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 6\r\n"
+            "Connection: close\r\n\r\ndirect");
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/direct").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200) << HttpGetErrorInternal(h);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "direct");
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, SecondStartSendsNothing) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  std::mutex mu;
+  std::vector<std::string> targets;
+  LoopbackHttpServer server([&](const ParsedRequest& req, SocketFd fd) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      targets.push_back(req.target);
+    }
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\nok");
+  });
+  auto finish = [&](int64_t h) {
+    EXPECT_EQ(WaitHeaders(&demux, h), 200);
+    std::string body;
+    EXPECT_TRUE(ReadAllBody(&demux, h, &body));
+    EXPECT_EQ(body, "ok");
+  };
+
+  int64_t once = HttpCreateRequestInternal("GET", server.Url("/once").c_str(),
+                                           "", "", kNoRequestContent);
+  HttpStartRequestInternal(once);
+  // Started again while in flight, and again when the transfer is over and
+  // the backend no longer knows the operation.
+  HttpStartRequestInternal(once);
+  finish(once);
+  HttpStartRequestInternal(once);
+
+  // A request started afterwards: the worker would have begun anything the
+  // extra starts caused before it.
+  int64_t after = HttpCreateRequestInternal(
+      "GET", server.Url("/after").c_str(), "", "", kNoRequestContent);
+  HttpStartRequestInternal(after);
+  finish(after);
+  HttpDestroyRequestInternal(once);
+  HttpDestroyRequestInternal(after);
+
+  std::lock_guard<std::mutex> lock(mu);
+  EXPECT_EQ(targets, (std::vector<std::string>{"/once", "/after"}));
+}
+
+TEST(HttpTransportCurlTest, TruncatedBodyFailsAsConnectError) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  // The server promises 100 bytes, sends 40, and closes the connection.
+  const std::string sent_body(40, 't');
+  LoopbackHttpServer server([&](const ParsedRequest&, SocketFd fd) {
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 100\r\n"
+            "\r\n" +
+                sent_body);
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/truncated").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  std::string got;
+  // The bytes that arrived are delivered, then the read fails. It never
+  // reports a clean end of the body.
+  EXPECT_FALSE(ReadAllBody(&demux, h, &got));
+  EXPECT_EQ(got, sent_body);
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorConnect);
+  EXPECT_FALSE(HttpGetErrorInternal(h).empty());
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, ConnectionResetMidBodyFailsAsConnectError) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  // The server sends the headers and a part of the body, waits for the test,
+  // then resets the connection.
+  const std::string sent_body = "0123456789";
+  std::mutex mu;
+  std::condition_variable cv;
+  bool reset_now = false;
+  LoopbackHttpServer server([&](const ParsedRequest&, SocketFd fd) {
+    SendAll(fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 1000\r\n"
+            "\r\n" +
+                sent_body);
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait_for(lock, std::chrono::seconds(10), [&]() { return reset_now; });
+    }
+    // Closing with a zero linger time sends a reset instead of a FIN.
+    linger reset_on_close{};
+    reset_on_close.l_onoff = 1;
+    reset_on_close.l_linger = 0;
+    setsockopt(fd, SOL_SOCKET, SO_LINGER,
+               reinterpret_cast<const char*>(&reset_on_close),
+               sizeof(reset_on_close));
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/reset").c_str(), "",
+                                        "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  std::string got;
+  char buf[64];
+  while (got.size() < sent_body.size()) {
+    int32_t n = HttpTryReadResponseBodyInternal(h, buf, sizeof(buf));
+    if (n > 0) {
+      got.append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    ASSERT_EQ(n, kHttpReadWouldBlock);
+    ASSERT_TRUE(demux.WaitFor(h, kHttpEventResponseBodyAvailable, 5000));
+  }
+  EXPECT_EQ(got, sent_body);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    reset_now = true;
+  }
+  cv.notify_all();
+
+  std::string rest;
+  EXPECT_FALSE(ReadAllBody(&demux, h, &rest));
+  EXPECT_TRUE(rest.empty());
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorConnect);
+  HttpDestroyRequestInternal(h);
+}
+
+TEST(HttpTransportCurlTest, InterimResponsesAreSkippedBeforeTheFinalOne) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  LoopbackHttpServer server([](const ParsedRequest&, SocketFd fd) {
+    SendAll(fd,
+            "HTTP/1.1 100 Continue\r\n"
+            "\r\n"
+            "HTTP/1.1 103 Early Hints\r\n"
+            "Link: </style.css>; rel=preload\r\n"
+            "X-Interim: 103\r\n"
+            "\r\n"
+            "HTTP/1.1 200 OK\r\n"
+            "X-Final: 200\r\n"
+            "Content-Length: 5\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "final");
+  });
+
+  int64_t h = HttpCreateRequestInternal("GET", server.Url("/interim").c_str(),
+                                        "", "", kNoRequestContent);
+  HttpStartRequestInternal(h);
+  ASSERT_EQ(WaitHeaders(&demux, h), 200);
+  // Only the headers of the final response are reported.
+  const std::string headers = HttpGetResponseHeadersInternal(h);
+  EXPECT_EQ(headers.substr(0, headers.find('\n')), "OK");
+  EXPECT_NE(headers.find("X-Final\t200\n"), std::string::npos);
+  EXPECT_EQ(headers.find("X-Interim"), std::string::npos);
+  EXPECT_EQ(headers.find("Link"), std::string::npos);
+  std::string body;
+  ASSERT_TRUE(ReadAllBody(&demux, h, &body));
+  EXPECT_EQ(body, "final");
+  EXPECT_EQ(HttpGetErrorClassInternal(h), kHttpErrorNone);
+  HttpDestroyRequestInternal(h);
 }
 
 }  // namespace

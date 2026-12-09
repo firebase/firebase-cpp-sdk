@@ -62,6 +62,12 @@ OperationRegistry& GetRegistry() {
   return *registry;
 }
 
+std::atomic<int64_t>& IdleTimeoutMs() {
+  static std::atomic<int64_t> timeout_ms{
+      static_cast<int64_t>(kHttpIdleTimeoutSeconds) * 1000};
+  return timeout_ms;
+}
+
 bool HasControlOrWhitespace(std::string_view s) {
   for (unsigned char ch : s) {
     if (ch <= 0x20 || ch == 0x7F) {
@@ -110,6 +116,59 @@ bool IsHttpTchar(unsigned char ch) {
   }
 }
 
+// Strict UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF.
+bool IsValidUtf8(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const auto lead = static_cast<unsigned char>(s[i]);
+    if (lead < 0x80) {
+      ++i;
+      continue;
+    }
+    size_t length = 0;
+    uint32_t code_point = 0;
+    uint32_t smallest = 0;
+    if ((lead & 0xE0) == 0xC0) {
+      length = 2;
+      code_point = lead & 0x1F;
+      smallest = 0x80;
+    } else if ((lead & 0xF0) == 0xE0) {
+      length = 3;
+      code_point = lead & 0x0F;
+      smallest = 0x800;
+    } else if ((lead & 0xF8) == 0xF0) {
+      length = 4;
+      code_point = lead & 0x07;
+      smallest = 0x10000;
+    } else {
+      return false;
+    }
+    if (s.size() - i < length) {
+      return false;
+    }
+    for (size_t k = 1; k < length; ++k) {
+      const auto next = static_cast<unsigned char>(s[i + k]);
+      if ((next & 0xC0) != 0x80) {
+        return false;
+      }
+      code_point = (code_point << 6) | (next & 0x3F);
+    }
+    if (code_point < smallest || code_point > 0x10FFFF ||
+        (code_point >= 0xD800 && code_point <= 0xDFFF)) {
+      return false;
+    }
+    i += length;
+  }
+  return true;
+}
+
+// Frees the request body bytes kept for `TryRewindRequestBody` and stops
+// keeping more. Requires `op->mutex`.
+void DropRequestReplayLocked(HttpOperation* op) {
+  op->req_replay_chunks.clear();
+  op->req_replay_lost = true;
+}
+
 void CancelOperationObject(const std::shared_ptr<HttpOperation>& op) {
   if (!op) {
     return;
@@ -134,6 +193,7 @@ void CancelOperationObject(const std::shared_ptr<HttpOperation>& op) {
     op->on_cancel = nullptr;
     op->on_request_data_changed = nullptr;
     op->on_response_space_available = nullptr;
+    DropRequestReplayLocked(op.get());
     if (op->req_space_armed) {
       op->req_space_armed = false;
       notify_req = true;
@@ -262,6 +322,23 @@ std::string_view TrimAsciiWhitespace(std::string_view s) {
   return s;
 }
 
+std::string ToValidUtf8(std::string_view bytes) {
+  if (IsValidUtf8(bytes)) {
+    return std::string(bytes);
+  }
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (unsigned char ch : bytes) {
+    if (ch < 0x80) {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+      out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+    }
+  }
+  return out;
+}
+
 bool IsHttpOrHttpsUrl(std::string_view url) {
   for (std::string_view scheme :
        {std::string_view("http://"), std::string_view("https://")}) {
@@ -271,6 +348,15 @@ bool IsHttpOrHttpsUrl(std::string_view url) {
     }
   }
   return false;
+}
+
+std::chrono::milliseconds HttpIdleTimeout() {
+  return std::chrono::milliseconds(
+      IdleTimeoutMs().load(std::memory_order_relaxed));
+}
+
+void SetHttpIdleTimeoutForTesting(std::chrono::milliseconds timeout) {
+  IdleTimeoutMs().store(timeout.count(), std::memory_order_relaxed);
 }
 
 void PostCompletionEvent(int64_t handle, HttpEventKind kind) {
@@ -397,6 +483,7 @@ void HttpOperation::CommitResponseHeaders(
     reason_phrase.assign(reason.data(), reason.size());
     response_headers = std::move(headers);
     headers_ready = true;
+    DropRequestReplayLocked(this);
     if (resp_headers_armed) {
       resp_headers_armed = false;
       notify = true;
@@ -414,6 +501,7 @@ void HttpOperation::MarkRequestWriteClosed() {
     req_write_closed = true;
     req_chunks.clear();
     req_buffered_bytes = 0;
+    DropRequestReplayLocked(this);
     on_request_data_changed = nullptr;
     if (req_space_armed) {
       req_space_armed = false;
@@ -473,6 +561,7 @@ void HttpOperation::MarkResponseComplete() {
     req_write_closed = true;
     req_chunks.clear();
     req_buffered_bytes = 0;
+    DropRequestReplayLocked(this);
     on_request_data_changed = nullptr;
     on_response_space_available = nullptr;
     on_cancel = nullptr;
@@ -515,6 +604,7 @@ void HttpOperation::MarkFailed(std::string_view message,
       error_message.assign(message.data(), message.size());
     }
     req_write_closed = true;
+    DropRequestReplayLocked(this);
     on_request_data_changed = nullptr;
     on_response_space_available = nullptr;
     on_cancel = nullptr;
@@ -558,8 +648,15 @@ size_t HttpOperation::PopRequestBytes(uint8_t* dest, size_t max_bytes,
       copied += take;
       req_buffered_bytes -= take;
       if (front.remaining() == 0) {
+        if (!req_replay_lost) {
+          req_replay_chunks.push_back(std::move(front));
+        }
         req_chunks.pop_front();
       }
+    }
+    req_popped_bytes += copied;
+    if (!req_replay_lost && req_popped_bytes > kMaxRequestReplayBytes) {
+      DropRequestReplayLocked(this);
     }
     if (out_eof != nullptr) {
       *out_eof = req_chunks.empty() && req_eof;
@@ -573,6 +670,27 @@ size_t HttpOperation::PopRequestBytes(uint8_t* dest, size_t max_bytes,
     PostCompletionEvent(id, kHttpEventRequestSpaceAvailable);
   }
   return copied;
+}
+
+bool HttpOperation::TryRewindRequestBody() {
+  std::lock_guard<std::mutex> lock(mutex);
+  if (req_replay_lost || IsCanceled()) {
+    return false;
+  }
+  // Only the front chunk can be partly popped. The chunks popped whole go
+  // back in front of it in their original order.
+  if (!req_chunks.empty()) {
+    req_chunks.front().offset = 0;
+  }
+  for (auto it = req_replay_chunks.rbegin(); it != req_replay_chunks.rend();
+       ++it) {
+    it->offset = 0;
+    req_chunks.push_front(std::move(*it));
+  }
+  req_replay_chunks.clear();
+  req_buffered_bytes += req_popped_bytes;
+  req_popped_bytes = 0;
+  return true;
 }
 
 std::optional<int64_t> TryStatReadableRegularFile(const char* path) {
@@ -803,12 +921,12 @@ std::string HttpGetResponseHeadersInternal(int64_t handle) {
   }
   std::lock_guard<std::mutex> lock(op->mutex);
   std::string out;
-  out.append(op->reason_phrase);
+  out.append(http::ToValidUtf8(op->reason_phrase));
   out.push_back('\n');
   for (const auto& kv : op->response_headers) {
-    out.append(kv.first);
+    out.append(http::ToValidUtf8(kv.first));
     out.push_back('\t');
-    out.append(kv.second);
+    out.append(http::ToValidUtf8(kv.second));
     out.push_back('\n');
   }
   return out;
@@ -973,7 +1091,7 @@ std::string HttpGetErrorInternal(int64_t handle) {
     return std::string();
   }
   std::lock_guard<std::mutex> lock(op->mutex);
-  return op->error_message;
+  return http::ToValidUtf8(op->error_message);
 }
 
 int32_t HttpGetErrorClassInternal(int64_t handle) {

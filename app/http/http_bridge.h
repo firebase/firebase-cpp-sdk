@@ -169,10 +169,8 @@ std::string WebSocketGetSubprotocolInternal(int64_t handle);
 // and is taken from the first fragment. Returns:
 //   `1`   accepted.
 //   `0`   the send queue is full (arming a WebSocketSendSpace event).
-//   `-1`  the socket is not open, a close was already requested, the arguments
-//         are invalid, or the message would exceed 16 MiB. In the last case
-//         the fragments collected so far are dropped and the socket stays
-//         usable.
+//   `-1`  the socket is not open, a close was already requested, or the
+//         arguments are invalid. Outgoing messages have no size cap.
 int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
                                  void* data, int32_t length,
                                  bool end_of_message);
@@ -187,16 +185,18 @@ int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
 //           Before `WebSocketCloseInternal` was called this is returned as
 //           soon as the peer's Close frame arrived; afterwards it is returned
 //           once the state is `4`.
-//   `-1`    the socket failed or was canceled (received messages are
-//           dropped), or the arguments are invalid.
+//   `-1`    the socket failed (after already-received messages have been
+//           returned) or was canceled (which drops buffered messages at once),
+//           or the arguments are invalid.
 int64_t WebSocketTryReceiveInternal(int64_t handle, void* dest,
                                     int32_t max_length);
 
 // Starts the closing handshake: the Close frame is sent after the messages
 // already queued, and no further message is accepted. When the peer closed
 // first this sends the reply; the transport does not reply on its own. `code`
-// `0` sends a Close frame without a status code. `reason` is cut to 123
-// bytes. Calling it again does nothing. On a socket that is still connecting
+// `0` sends a Close frame without a status code. `reason` is cut to at most
+// 123 bytes on a UTF-8 character boundary. Calling it again does nothing. On a
+// socket that is still connecting
 // it cancels the socket.
 void WebSocketCloseInternal(int64_t handle, int32_t code, const char* reason);
 
@@ -219,10 +219,11 @@ int32_t WebSocketGetErrorClassInternal(int64_t handle);
 // armed waiter.
 void WebSocketCancelInternal(int64_t handle);
 
-// Forgets `handle`. A socket that is not closed yet is canceled first, so its
-// connection is dropped without a closing handshake; a Close frame requested
-// with `WebSocketCloseInternal` but not yet sent may never be sent. Safe on a
-// handle that is already closed, failed, or canceled.
+// Forgets `handle`. If a Close was requested or whole messages are still
+// queued on an open socket, the backend finishes sending them and a Close
+// (code 1001 if the caller requested none), waits up to 2 s for the peer's
+// Close, and then drops the connection; otherwise the connection is dropped
+// at once. Safe on a handle that is already closed, failed, or canceled.
 void WebSocketDestroyInternal(int64_t handle);
 
 }  // namespace firebase

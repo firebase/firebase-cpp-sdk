@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -225,7 +226,8 @@ struct AppleTransferState {
   bool body_closed = false;
   bool slot_released = false;
   bool response_started = false;
-  std::atomic<bool> any_body_bytes_popped{false};
+  // Response body bytes were handed to the operation.
+  bool response_body_received = false;
   std::vector<uint8_t> pending_write_chunk;
   size_t pending_write_offset = 0;
   std::mutex state_mutex;
@@ -246,10 +248,12 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 @end
 
 @implementation FIRFirebaseHttpStreamBridge {
+  // `_state`, `_ownedStream`, and `_selfRetain` are used only on the stream
+  // thread once `initWithState:` has returned.
   std::shared_ptr<firebase::http::AppleTransferState> _state;
   NSOutputStream* _ownedStream;
   // NSStream.delegate is an unsafe_unretained (assign) property. Retain `self`
-  // explicitly from `scheduleOutputStream:` until `closeOnStreamThread` clears
+  // explicitly from `openOnStreamThread:` until `closeOnStreamThread` clears
   // `stream.delegate = nil` and removes `stream` from the run loop.
   FIRFirebaseHttpStreamBridge* _selfRetain;
   // Coalesces redundant `performSelector:onThread:` wakes from rapid writes.
@@ -279,7 +283,8 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     NSRunLoop* runLoop = [NSRunLoop currentRunLoop];
     [runLoop addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
     if (readySemaphore != nil) {
-      dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(readySemaphore));
+      dispatch_semaphore_t sem = readySemaphore;
+      dispatch_semaphore_signal(sem);
     }
     while (true) {
       @autoreleasepool {
@@ -299,8 +304,8 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 }
 
 - (void)scheduleOutputStream:(NSOutputStream*)outputStream {
-  _ownedStream = outputStream;
-  _selfRetain = self;
+  // `performSelector:onThread:` retains this object and `outputStream` until
+  // `openOnStreamThread:` has run.
   [self performSelector:@selector(openOnStreamThread:)
                onThread:[FIRFirebaseHttpStreamBridge streamThread]
              withObject:outputStream
@@ -308,6 +313,8 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
 }
 
 - (void)openOnStreamThread:(NSOutputStream*)outputStream {
+  _ownedStream = outputStream;
+  _selfRetain = self;
   auto state = _state;
   if (!state || state->op->IsCanceled()) {
     [self closeOnStreamThread];
@@ -326,6 +333,11 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     _selfRetain = nil;
     return;
   }
+  // Bytes taken for an earlier stream but not written to it are dropped: after
+  // `needNewBodyStream` this stream sends the body again from byte 0. Only
+  // this thread uses the pending chunk.
+  state->pending_write_chunk.clear();
+  state->pending_write_offset = 0;
   outputStream.delegate = self;
   [outputStream scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
   [outputStream open];
@@ -363,8 +375,10 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
       state->body_closed = true;
       state->body_output_stream = nil;
       // After the response has started NSURLSession no longer asks for a new
-      // body stream, so the upload is over. Before that, `didReceiveResponse`
-      // closes the write side when it finds the stream already closed.
+      // body stream, so the upload is over. Before that the upload pipe stays
+      // open, because `needNewBodyStream` may send the body again from the
+      // start; `didReceiveResponse` closes the write side when it finds the
+      // stream already closed.
       close_write = state->response_started;
     }
   }
@@ -416,9 +430,6 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
         state->pending_write_offset = 0;
         popped = state->op->PopRequestBytes(state->pending_write_chunk.data(), kSliceSize, &eof);
         state->pending_write_chunk.resize(popped);
-        if (popped > 0) {
-          state->any_body_bytes_popped.store(true, std::memory_order_release);
-        }
       }
       if (popped == 0) {
         if (eof) {
@@ -436,11 +447,12 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
       state->pending_write_offset += static_cast<size_t>(written);
     } else if (written < 0) {
       // NSURLSession closes the bound input stream early when the server sends
-      // an early final response (such as a 413 or a 3xx). Do NOT call
-      // MarkFailed or cancel the task here; close the upload pipe and
-      // wake any blocked caller so NSURLSession can deliver the valid HTTP
-      // response or report the real transport NSError via didCompleteWithError.
-      state->op->MarkRequestWriteClosed();
+      // an early final response (such as a 413 or a 3xx), and when it gives up
+      // on a connection before asking for a new body stream. Do NOT call
+      // MarkFailed or cancel the task here: NSURLSession delivers the valid
+      // HTTP response, asks for a new body stream, or reports the real
+      // transport NSError via didCompleteWithError. `closeOnStreamThread`
+      // closes the upload pipe only once the response has started.
       [self closeOnStreamThread];
       return;
     } else {
@@ -455,18 +467,13 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
       [self pumpOnStreamThread];
       break;
     case NSStreamEventErrorOccurred:
-    case NSStreamEventEndEncountered: {
-      auto state = _state;
-      // With no body bytes consumed yet, NSURLSession may be about to ask for
-      // a fresh body stream (`needNewBodyStream`). Leave the upload pipe open
-      // so that stream can send the body from the start; if a response comes
-      // instead, `closeOnStreamThread` or `didReceiveResponse` closes it.
-      if (state && state->any_body_bytes_popped.load(std::memory_order_acquire)) {
-        state->op->MarkRequestWriteClosed();
-      }
+    case NSStreamEventEndEncountered:
+      // `closeOnStreamThread` changes the transfer only while this stream is
+      // still its body stream, so a late event for a stream that
+      // `needNewBodyStream` already replaced cannot close the upload pipe of
+      // the new stream. Before the response starts it leaves the pipe open.
       [self closeOnStreamThread];
       break;
-    }
     default:
       break;
   }
@@ -536,10 +543,10 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   }
 
   // NSURLSession asks for a new body stream when it resends the request (for
-  // example after a stale keep-alive connection was reset). The upload pipe
-  // cannot be rewound: bytes already popped from it are gone. So the request
-  // can only start over while nothing has been popped; the old stream's
-  // teardown leaves the pipe open in that case (see `stream:handleEvent:`).
+  // example after a stale keep-alive connection was reset). The body can start
+  // over only while the operation still keeps every byte taken from the upload
+  // pipe so far (`TryRewindRequestBody`); the old stream's teardown leaves the
+  // pipe open until the response starts (see `closeOnStreamThread`).
   NSInputStream* in_stream = nil;
   NSOutputStream* out_stream = nil;
   [NSStream getBoundStreamsWithBufferSize:firebase::http::kMaxRequestBufferBytes
@@ -550,8 +557,11 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
       [[FIRFirebaseHttpStreamBridge alloc] initWithState:state];
   bool can_restart = false;
   {
+    // `pumpOnStreamThread` takes bytes under `state_mutex`, so the rewind and
+    // the stream swap happen together: a pop for the old stream is either
+    // undone by the rewind or never happens.
     std::lock_guard<std::mutex> lock(state->state_mutex);
-    can_restart = !state->any_body_bytes_popped.load(std::memory_order_acquire);
+    can_restart = state->op->TryRewindRequestBody();
     if (can_restart) {
       old_bridge = state->stream_bridge;
       state->body_closed = false;
@@ -616,6 +626,22 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
     return;
   }
 
+  bool body_already_received = false;
+  {
+    std::lock_guard<std::mutex> lock(state->state_mutex);
+    body_already_received = state->response_body_received;
+  }
+  if (body_already_received) {
+    // NSURLSession may start a data task's request over when the task is
+    // resumed after `suspend` (see `didReceiveData`). The operation keeps the
+    // headers of the first response, and the body of this one would be
+    // appended to the bytes already delivered.
+    state->op->MarkFailed("The response started over after part of its body was received.",
+                          firebase::http::kHttpErrorConnect);
+    completionHandler(NSURLSessionResponseCancel);
+    return;
+  }
+
   auto* httpResp = static_cast<NSHTTPURLResponse*>(response);
   int32_t status = static_cast<int32_t>(httpResp.statusCode);
   std::vector<std::pair<std::string, std::string>> headers;
@@ -639,7 +665,7 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   state->op->CommitResponseHeaders(status, "", std::move(headers));
   if (upload_stream_closed) {
     // The upload stream ended before the response and left the pipe open in
-    // case of a restart (see `stream:handleEvent:`). No restart can follow now.
+    // case of a restart (see `closeOnStreamThread`). No restart can follow now.
     state->op->MarkRequestWriteClosed();
   }
   completionHandler(NSURLSessionResponseAllow);
@@ -651,6 +677,10 @@ void ReleaseSessionSlot(const std::shared_ptr<AppleSessionSlot>& slot, bool canc
   auto state = [self findState:dataTask];
   if (!state || state->op->IsCanceled() || data == nil || data.length == 0) {
     return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state->state_mutex);
+    state->response_body_received = true;
   }
 
   // Push incoming bytes in bounded slices and enforce true socket backpressure:
@@ -753,11 +783,13 @@ NSURLSessionConfiguration* MakeBaseSessionConfig() {
   config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
   config.HTTPShouldSetCookies = NO;
   config.HTTPMaximumConnectionsPerHost = 16;
-  // NSURLSession does not expose a connect-only timeout separate from the idle
-  // read timeout (`timeoutIntervalForRequest`). Keep these high so idle SSE
-  // streams are never killed; TCP connect relies on the OS SYN timeout, and
-  // caller CancellationTokens / watchdogs govern request lifetimes.
-  config.timeoutIntervalForRequest = 86400.0;
+  // `timeoutIntervalForRequest` is the idle timeout: a task fails with a
+  // timeout after this long without new data. A suspended task (download
+  // backpressure in `didReceiveData`) is not subject to it. NSURLSession does
+  // not expose a separate connect timeout. The resource timeout, which limits
+  // the whole transfer, stays long: a transfer that keeps moving is never cut
+  // off, and caller CancellationTokens / watchdogs govern request lifetimes.
+  config.timeoutIntervalForRequest = std::chrono::duration<double>(HttpIdleTimeout()).count();
   config.timeoutIntervalForResource = 86400.0;
   return config;
 }
@@ -1011,9 +1043,10 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
         ReleaseSessionSlot(slot, /*cancel_now=*/false);
         return;
       }
-      // `NSURLSessionUploadTask` subclasses `NSURLSessionDataTask`; handing the
-      // file URL directly lets `nsurlsessiond` stream from disk out-of-process
-      // instead of copying through bound `NSStream` buffers over XPC.
+      // `NSURLSessionUploadTask` subclasses `NSURLSessionDataTask`. Given the
+      // file URL, NSURLSession reads the body from disk itself, in this
+      // process (the session is not a background session), so the bytes skip
+      // the upload pipe, the stream thread, and the bound `NSStream` pair.
       task = [slot->session uploadTaskWithRequest:req fromFile:file_url];
     } else if (op->content_length == 0 && !is_get && !is_head) {
       req.HTTPBody = [NSData data];
@@ -1156,9 +1189,8 @@ void StartPlatformHttpOperation(const std::shared_ptr<HttpOperation>& op) {
 
 bool PlatformSupportsRequestBodyFile(int64_t offset, int64_t length,
                                      int64_t file_size) {
-  // `NSURLSession uploadTaskWithRequest:fromFile:` streams the entire file from
-  // byte 0 out-of-process in `nsurlsessiond`; partial resumes fall back to the
-  // streaming body pipe.
+  // `NSURLSession uploadTaskWithRequest:fromFile:` sends the entire file from
+  // byte 0; partial resumes fall back to the streaming body pipe.
   return offset == 0 && length > 0 && file_size == length;
 }
 

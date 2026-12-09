@@ -72,10 +72,19 @@ inline constexpr size_t kMaxWebSocketSendQueueBytes = 1024 * 1024;
 // second.
 inline constexpr size_t kMaxWebSocketReceiveQueueBytes = 4 * 1024 * 1024;
 inline constexpr size_t kLowWaterWebSocketReceiveBytes = 2 * 1024 * 1024;
-// Largest message in either direction.
+// Largest message that may be received. Outgoing messages are not capped.
 inline constexpr size_t kMaxWebSocketMessageBytes = 16 * 1024 * 1024;
 // A backend sends a ping after this long without traffic in either direction.
 inline constexpr int kWebSocketKeepaliveSeconds = 45;
+// How long a backend waits for a pong (or any other frame) after sending a
+// keepalive ping before failing the socket with Timeout.
+inline constexpr int kWebSocketPongTimeoutSeconds = 20;
+// How long a backend waits for the peer's Close frame after sending our Close
+// before ending the connection.
+inline constexpr int kWebSocketCloseReplyTimeoutSeconds = 5;
+// How long a backend lingers for the peer's Close after the handle was
+// destroyed while a Close or whole messages were still queued.
+inline constexpr int kWebSocketDestroyLingerSeconds = 2;
 
 // RFC 6455 section 7.4.1 status codes the transport produces itself.
 inline constexpr int32_t kWebSocketCloseNoStatus = 1005;
@@ -144,9 +153,9 @@ struct WebSocketOperation {
   // transport ends without a Close frame from the peer.
   void MarkClosed();
 
-  // The connection failed. Moves to `kWebSocketAborted`, drops every queued
-  // message in both directions, and wakes every waiter. Ignored once the
-  // socket is closed, failed, or canceled.
+  // The connection failed. Moves to `kWebSocketAborted`, drops queued outgoing
+  // messages, keeps already-received messages readable, and wakes every waiter.
+  // Ignored once the socket is closed, failed, or canceled.
   void MarkFailed(std::string_view message, HttpErrorClass error_class);
 
   // Takes the next thing to send: queued messages in order, then the Close
@@ -162,9 +171,13 @@ struct WebSocketOperation {
   //       mark after `PushReceivedMessage` returned true.
   //   `on_cancel`: the socket was canceled; drop the transport at once without
   //       a closing handshake.
+  //   `on_destroy_linger`: the handle was destroyed while whole messages or a
+  //       Close were still queued; flush them, wait up to
+  //       `kWebSocketDestroyLingerSeconds` for the peer's Close, then drop.
   std::function<void()> on_outgoing_available;
   std::function<void()> on_receive_space_available;
   std::function<void()> on_cancel;
+  std::function<void()> on_destroy_linger;
 
   // ---- State, guarded by `mutex` -------------------------------------------
 
@@ -191,6 +204,7 @@ struct WebSocketOperation {
   size_t receive_queue_bytes = 0;
   bool receive_backend_paused = false;
   bool peer_closed = false;
+  bool destroyed = false;
   int32_t close_code = 0;
   std::string close_reason;
 
@@ -224,6 +238,17 @@ void StartPlatformWebSocket(const std::shared_ptr<WebSocketOperation>& ws);
 std::chrono::milliseconds WebSocketKeepaliveInterval();
 void SetWebSocketKeepaliveIntervalForTesting(
     std::chrono::milliseconds interval);
+
+std::chrono::milliseconds WebSocketPongTimeout();
+void SetWebSocketPongTimeoutForTesting(std::chrono::milliseconds timeout);
+
+std::chrono::milliseconds WebSocketCloseReplyTimeout();
+void SetWebSocketCloseReplyTimeoutForTesting(
+    std::chrono::milliseconds timeout);
+
+std::chrono::milliseconds WebSocketDestroyLingerTimeout();
+void SetWebSocketDestroyLingerTimeoutForTesting(
+    std::chrono::milliseconds timeout);
 
 }  // namespace http
 }  // namespace firebase

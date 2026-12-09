@@ -286,32 +286,32 @@ TEST(WebSocketCommonTest, SendQueueBoundArmsTheSendSpaceEvent) {
   WebSocketDestroyInternal(handle);
 }
 
-TEST(WebSocketCommonTest, OversizeSendIsRejectedAndTheSocketStaysOpen) {
-  int64_t handle = CreateOpenSocket("ws://127.0.0.1:9/oversize");
+TEST(WebSocketCommonTest, LargeSendAbove16MiBIsAccepted) {
+  int64_t handle = CreateOpenSocket("ws://127.0.0.1:9/large-send");
   auto ws = FindWebSocket(handle);
   ASSERT_NE(ws, nullptr);
 
-  // Exactly the limit is accepted; one more byte is not.
-  std::vector<uint8_t> half(kMaxWebSocketMessageBytes / 2, 0x22);
-  for (int i = 0; i < 2; ++i) {
-    ASSERT_EQ(
-        WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
-                                 static_cast<int32_t>(half.size()), false),
-        1);
-  }
-  uint8_t extra = 0x33;
-  EXPECT_EQ(WebSocketTrySendInternal(handle, kWebSocketBinary, &extra, 1, true),
-            -1);
+  // Outgoing messages have no per-message size cap (K7): send 20 MiB in two
+  // 10 MiB fragments.
+  constexpr size_t kHalf = 10 * 1024 * 1024;
+  std::vector<uint8_t> half(kHalf, 0x22);
+  ASSERT_EQ(
+      WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
+                               static_cast<int32_t>(half.size()), false),
+      1);
+  half.assign(kHalf, 0x33);
+  ASSERT_EQ(
+      WebSocketTrySendInternal(handle, kWebSocketBinary, half.data(),
+                               static_cast<int32_t>(half.size()), true),
+      1);
 
+  WebSocketOperation::Outgoing out = ws->PopOutgoing();
+  ASSERT_EQ(out.kind, WebSocketOperation::Outgoing::kMessage);
+  EXPECT_EQ(out.message.type, kWebSocketBinary);
+  ASSERT_EQ(out.message.data.size(), 2 * kHalf);
+  EXPECT_EQ(out.message.data.front(), 0x22);
+  EXPECT_EQ(out.message.data.back(), 0x33);
   EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketOpen);
-  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorNone);
-
-  // The rejected message is gone and the next one is unaffected.
-  EXPECT_EQ(SendText(handle, "next", true), 1);
-  WebSocketOperation::Outgoing next = ws->PopOutgoing();
-  ASSERT_EQ(next.kind, WebSocketOperation::Outgoing::kMessage);
-  EXPECT_EQ(Text(next.message.data), "next");
-  EXPECT_EQ(ws->PopOutgoing().kind, WebSocketOperation::Outgoing::kNone);
   WebSocketDestroyInternal(handle);
 }
 
@@ -573,6 +573,28 @@ TEST(WebSocketCommonTest, LocalCloseFollowsQueuedMessages) {
   EXPECT_EQ(bare_close.close_code, 0);
   EXPECT_TRUE(bare_close.close_reason.empty());
   WebSocketDestroyInternal(bare);
+
+  // Truncation at 123 bytes never splits a multi-byte UTF-8 sequence.
+  int64_t utf8 = CreateOpenSocket("ws://127.0.0.1:9/utf8-close");
+  std::string utf8_reason(121, 'a');
+  utf8_reason.append("\xE2\x82\xAC");  // 3-byte Euro sign at bytes 121..123.
+  WebSocketCloseInternal(utf8, 1000, utf8_reason.c_str());
+  WebSocketOperation::Outgoing utf8_close = FindWebSocket(utf8)->PopOutgoing();
+  ASSERT_EQ(utf8_close.kind, WebSocketOperation::Outgoing::kClose);
+  EXPECT_EQ(utf8_close.close_reason, std::string(121, 'a'));
+  WebSocketDestroyInternal(utf8);
+
+  // A 3-byte character that fits exactly in 123 bytes is kept whole.
+  int64_t utf8_fit = CreateOpenSocket("ws://127.0.0.1:9/utf8-close-fit");
+  std::string fit_reason(120, 'b');
+  fit_reason.append("\xE2\x82\xAC");  // Ends cleanly at byte 123.
+  fit_reason.push_back('z');
+  WebSocketCloseInternal(utf8_fit, 1000, fit_reason.c_str());
+  WebSocketOperation::Outgoing fit_close =
+      FindWebSocket(utf8_fit)->PopOutgoing();
+  ASSERT_EQ(fit_close.kind, WebSocketOperation::Outgoing::kClose);
+  EXPECT_EQ(fit_close.close_reason, std::string(120, 'b') + "\xE2\x82\xAC");
+  WebSocketDestroyInternal(utf8_fit);
 }
 
 TEST(WebSocketCommonTest, FailureAfterLocalCloseWakesTheReader) {
@@ -609,7 +631,7 @@ TEST(WebSocketCommonTest, FailureAfterLocalCloseWakesTheReader) {
   WebSocketDestroyInternal(answered);
 }
 
-TEST(WebSocketCommonTest, FailureDropsQueuedMessages) {
+TEST(WebSocketCommonTest, FailureKeepsQueuedReceivedMessages) {
   DrainEvents();
   int64_t handle = CreateOpenSocket("ws://127.0.0.1:9/failure");
   auto ws = FindWebSocket(handle);
@@ -619,11 +641,14 @@ TEST(WebSocketCommonTest, FailureDropsQueuedMessages) {
   EXPECT_EQ(SendText(handle, "unsent", true), 1);
   ws->MarkFailed("connection reset", kHttpErrorConnect);
 
-  // The state changes at once and the unread message is gone.
+  // Outgoing messages are dropped, while already-received messages stay
+  // readable before the error is returned (K6).
   EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
   std::string got;
+  EXPECT_EQ(Receive(handle, 32, &got),
+            (6 << 8) | kWebSocketReceiveEndOfMessage);
+  EXPECT_EQ(got, "unread");
   EXPECT_EQ(Receive(handle, 32, &got), kWebSocketReceiveError);
-  EXPECT_TRUE(got.empty());
   EXPECT_EQ(SendText(handle, "after failure", true), -1);
   EXPECT_EQ(ws->PopOutgoing().kind, WebSocketOperation::Outgoing::kNone);
   EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
@@ -655,27 +680,73 @@ TEST(WebSocketCommonTest, FailureDropsQueuedMessages) {
   WebSocketDestroyInternal(blocked);
 }
 
-TEST(WebSocketCommonTest, DestroyDropsTheTransportAndIsSafeWhenClosed) {
+TEST(WebSocketCommonTest, DestroyLingersForQueuedCloseAndMessages) {
   DrainEvents();
 
-  // Destroying an open socket cancels it: the backend is told to drop the
-  // connection, even with a Close frame still queued.
-  int64_t open = CreateOpenSocket("ws://127.0.0.1:9/destroy-open");
-  auto open_ws = FindWebSocket(open);
-  ASSERT_NE(open_ws, nullptr);
+  // Destroying a socket with a queued Close asks the backend to linger rather
+  // than canceling, so the Close frame stays poppable (K5).
+  int64_t closing = CreateOpenSocket("ws://127.0.0.1:9/destroy-closing");
+  auto closing_ws = FindWebSocket(closing);
+  ASSERT_NE(closing_ws, nullptr);
   int cancels = 0;
+  int lingers = 0;
   {
-    std::lock_guard<std::mutex> lock(open_ws->mutex);
-    open_ws->on_cancel = [&cancels]() { ++cancels; };
+    std::lock_guard<std::mutex> lock(closing_ws->mutex);
+    closing_ws->on_cancel = [&cancels]() { ++cancels; };
+    closing_ws->on_destroy_linger = [&lingers]() { ++lingers; };
   }
-  WebSocketCloseInternal(open, 1000, "queued, never sent");
-  WebSocketDestroyInternal(open);
-  EXPECT_EQ(cancels, 1);
-  EXPECT_EQ(FindWebSocket(open), nullptr);
-  EXPECT_EQ(open_ws->PopOutgoing().kind, WebSocketOperation::Outgoing::kNone);
+  WebSocketCloseInternal(closing, 1000, "goodbye");
+  WebSocketDestroyInternal(closing);
+  EXPECT_EQ(cancels, 0);
+  EXPECT_EQ(lingers, 1);
+  EXPECT_EQ(FindWebSocket(closing), nullptr);
+  // Incoming messages after destroy are dropped without pausing.
+  EXPECT_FALSE(closing_ws->PushReceivedMessage(kWebSocketText, Bytes("drop")));
+  WebSocketOperation::Outgoing close_out = closing_ws->PopOutgoing();
+  ASSERT_EQ(close_out.kind, WebSocketOperation::Outgoing::kClose);
+  EXPECT_EQ(close_out.close_code, 1000);
+  EXPECT_EQ(close_out.close_reason, "goodbye");
+
+  // Destroying a socket with a whole message queued (and no Close requested)
+  // queues a 1001 Close after it and lingers.
+  int64_t sending = CreateOpenSocket("ws://127.0.0.1:9/destroy-sending");
+  auto sending_ws = FindWebSocket(sending);
+  ASSERT_NE(sending_ws, nullptr);
+  int send_cancels = 0;
+  int send_lingers = 0;
   {
-    std::lock_guard<std::mutex> lock(open_ws->mutex);
-    EXPECT_EQ(open_ws->state, kWebSocketAborted);
+    std::lock_guard<std::mutex> lock(sending_ws->mutex);
+    sending_ws->on_cancel = [&send_cancels]() { ++send_cancels; };
+    sending_ws->on_destroy_linger = [&send_lingers]() { ++send_lingers; };
+  }
+  EXPECT_EQ(SendText(sending, "last message", true), 1);
+  WebSocketDestroyInternal(sending);
+  EXPECT_EQ(send_cancels, 0);
+  EXPECT_EQ(send_lingers, 1);
+  WebSocketOperation::Outgoing msg_out = sending_ws->PopOutgoing();
+  ASSERT_EQ(msg_out.kind, WebSocketOperation::Outgoing::kMessage);
+  EXPECT_EQ(Text(msg_out.message.data), "last message");
+  WebSocketOperation::Outgoing auto_close = sending_ws->PopOutgoing();
+  ASSERT_EQ(auto_close.kind, WebSocketOperation::Outgoing::kClose);
+  EXPECT_EQ(auto_close.close_code, 1001);
+
+  // Destroying an idle open socket with nothing queued cancels immediately.
+  int64_t idle = CreateOpenSocket("ws://127.0.0.1:9/destroy-idle");
+  auto idle_ws = FindWebSocket(idle);
+  ASSERT_NE(idle_ws, nullptr);
+  int idle_cancels = 0;
+  int idle_lingers = 0;
+  {
+    std::lock_guard<std::mutex> lock(idle_ws->mutex);
+    idle_ws->on_cancel = [&idle_cancels]() { ++idle_cancels; };
+    idle_ws->on_destroy_linger = [&idle_lingers]() { ++idle_lingers; };
+  }
+  WebSocketDestroyInternal(idle);
+  EXPECT_EQ(idle_cancels, 1);
+  EXPECT_EQ(idle_lingers, 0);
+  {
+    std::lock_guard<std::mutex> lock(idle_ws->mutex);
+    EXPECT_EQ(idle_ws->state, kWebSocketAborted);
   }
 
   // Cancel and destroy on a closed socket leave it closed.
@@ -781,12 +852,47 @@ TEST(WebSocketCommonTest, CancelAllRequestsAbortsWebSockets) {
   ExpectNoEvent();
 }
 
-TEST(WebSocketCommonTest, KeepaliveIntervalDefaultsTo45Seconds) {
+TEST(WebSocketCommonTest, KeepaliveAndCloseTimeoutsHaveExpectedDefaults) {
   EXPECT_EQ(WebSocketKeepaliveInterval(), std::chrono::seconds(45));
   SetWebSocketKeepaliveIntervalForTesting(std::chrono::milliseconds(70));
   EXPECT_EQ(WebSocketKeepaliveInterval(), std::chrono::milliseconds(70));
   SetWebSocketKeepaliveIntervalForTesting(
       std::chrono::seconds(kWebSocketKeepaliveSeconds));
+
+  EXPECT_EQ(WebSocketPongTimeout(), std::chrono::seconds(20));
+  SetWebSocketPongTimeoutForTesting(std::chrono::milliseconds(85));
+  EXPECT_EQ(WebSocketPongTimeout(), std::chrono::milliseconds(85));
+  SetWebSocketPongTimeoutForTesting(
+      std::chrono::seconds(kWebSocketPongTimeoutSeconds));
+
+  EXPECT_EQ(WebSocketCloseReplyTimeout(), std::chrono::seconds(5));
+  SetWebSocketCloseReplyTimeoutForTesting(std::chrono::milliseconds(95));
+  EXPECT_EQ(WebSocketCloseReplyTimeout(), std::chrono::milliseconds(95));
+  SetWebSocketCloseReplyTimeoutForTesting(
+      std::chrono::seconds(kWebSocketCloseReplyTimeoutSeconds));
+
+  EXPECT_EQ(WebSocketDestroyLingerTimeout(), std::chrono::seconds(2));
+  SetWebSocketDestroyLingerTimeoutForTesting(std::chrono::milliseconds(105));
+  EXPECT_EQ(WebSocketDestroyLingerTimeout(), std::chrono::milliseconds(105));
+  SetWebSocketDestroyLingerTimeoutForTesting(
+      std::chrono::seconds(kWebSocketDestroyLingerSeconds));
+}
+
+TEST(WebSocketCommonTest, BridgeReturnsPeerTextAsValidUtf8) {
+  int64_t closed = WebSocketCreateInternal("ws://127.0.0.1:9/latin1", "", "", "");
+  auto ws = FindWebSocket(closed);
+  ASSERT_NE(ws, nullptr);
+  ws->MarkOpen("chat\xE9");
+  EXPECT_EQ(WebSocketGetSubprotocolInternal(closed), "chat\xC3\xA9");
+  ws->MarkPeerClosed(1000, "au revoir \xE0 tous");
+  EXPECT_EQ(WebSocketGetCloseReasonInternal(closed),
+            "au revoir \xC3\xA0 tous");
+  WebSocketDestroyInternal(closed);
+
+  int64_t failed = CreateOpenSocket("ws://127.0.0.1:9/latin1-error");
+  FindWebSocket(failed)->MarkFailed("reset by \xFF", kHttpErrorConnect);
+  EXPECT_EQ(WebSocketGetErrorInternal(failed), "reset by \xC3\xBF");
+  WebSocketDestroyInternal(failed);
 }
 
 }  // namespace

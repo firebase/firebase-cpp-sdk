@@ -235,6 +235,8 @@ TEST(HttpTransportCommonTest, WakeEventPumpUnblocksInfiniteWait) {
 }
 
 TEST(HttpTransportCommonTest, RequestAndResponsePipeWatermarksAndCancel) {
+  while (HttpWaitNextEventInternal(0) != 0) {
+  }
   int64_t handle = HttpCreateRequestInternal(
       "POST", "http://127.0.0.1:80/upload", "X-Test\t1\n", "",
       static_cast<int64_t>(kMaxRequestBufferBytes + 1024));
@@ -249,13 +251,24 @@ TEST(HttpTransportCommonTest, RequestAndResponsePipeWatermarksAndCancel) {
   EXPECT_EQ(static_cast<size_t>(accepted), kMaxRequestBufferBytes);
   EXPECT_EQ(HttpTryWriteRequestBodyInternal(handle, upload_buf.data(), 16), 0);
 
-  // Drain below low-water mark so space-available event fires.
+  // The refused write armed the request-space event. Draining to one byte
+  // above the low-water mark does not post it; reaching the mark posts it
+  // once.
   std::vector<uint8_t> drain(kMaxRequestBufferBytes);
   bool eof = false;
-  size_t popped =
-      op->PopRequestBytes(drain.data(), kMaxRequestBufferBytes, &eof);
+  const size_t above_low_water =
+      kMaxRequestBufferBytes - kLowWaterRequestBytes - 1;
+  size_t popped = op->PopRequestBytes(drain.data(), above_low_water, &eof);
+  EXPECT_EQ(popped, above_low_water);
+  EXPECT_EQ(HttpWaitNextEventInternal(0), 0);
+  popped += op->PopRequestBytes(drain.data(), kMaxRequestBufferBytes, &eof);
   EXPECT_EQ(popped, kMaxRequestBufferBytes);
   EXPECT_FALSE(eof);
+  int64_t space_event = HttpWaitNextEventInternal(0);
+  EXPECT_EQ(space_event >> 8, handle);
+  EXPECT_EQ(static_cast<HttpEventKind>(space_event & 0xFF),
+            kHttpEventRequestSpaceAvailable);
+  EXPECT_EQ(HttpWaitNextEventInternal(0), 0);
 
   // Commit response headers and push response bytes over high-water mark.
   EXPECT_EQ(HttpPollResponseHeadersInternal(handle), 0);
@@ -400,8 +413,10 @@ TEST(HttpTransportCommonTest, StartOperationSingleStartFlag) {
   auto op = FindOperation(handle);
   ASSERT_NE(op, nullptr);
 
-  // Cancel before calling StartOperation twice; second StartOperation must be
-  // a no-op via the atomic `started` guard.
+  // A canceled operation is marked started but is not handed to the backend,
+  // however often it is started. That a second start of a live operation
+  // sends nothing is tested against a server
+  // (`HttpTransportCurlTest.SecondStartSendsNothing`).
   HttpCancelRequestInternal(handle);
   EXPECT_FALSE(op->started.load());
   StartOperation(handle);
@@ -700,7 +715,8 @@ TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) 
     res_a = HttpReadResponseBodyWaitInternal(
         h_non_lifo, buf.data(), static_cast<int32_t>(buf.size()), 150);
   });
-  ASSERT_TRUE(wait_for_waiter_count(op_non_lifo, 1));
+  // Nothing is asserted before both threads are joined.
+  const bool a_waiting = wait_for_waiter_count(op_non_lifo, 1);
 
   int32_t res_b = 0;
   int64_t waiter_b_ms = 0;
@@ -713,24 +729,194 @@ TEST(HttpTransportCommonTest, ReadResponseBodyWaitCoalescesAndWakesOnEofCancel) 
                       std::chrono::steady_clock::now() - tb0)
                       .count();
   });
-  ASSERT_TRUE(wait_for_waiter_count(op_non_lifo, 2));
+  const bool b_waiting = wait_for_waiter_count(op_non_lifo, 2);
 
   // Wait for waiter_a to time out and exit while waiter_b stays parked.
   waiter_a.join();
-  EXPECT_EQ(res_a, kHttpReadWouldBlock);
+  size_t targets_after_a = 0;
+  size_t min_target_after_a = 0;
   {
     std::lock_guard<std::mutex> lock(op_non_lifo->mutex);
-    ASSERT_EQ(op_non_lifo->resp_wait_targets.size(), 1u);
-    EXPECT_EQ(op_non_lifo->resp_wait_min_target, 16u * 1024u);
+    targets_after_a = op_non_lifo->resp_wait_targets.size();
+    min_target_after_a = op_non_lifo->resp_wait_min_target;
   }
 
   // Pushing exactly 16 KiB must wake waiter_b immediately (not wait for 5s).
   std::vector<uint8_t> payload_b(16 * 1024, 0x7E);
   op_non_lifo->PushResponseBytes(payload_b.data(), payload_b.size());
   waiter_b.join();
+  ASSERT_TRUE(a_waiting);
+  ASSERT_TRUE(b_waiting);
+  EXPECT_EQ(res_a, kHttpReadWouldBlock);
+  EXPECT_EQ(targets_after_a, 1u);
+  EXPECT_EQ(min_target_after_a, 16u * 1024u);
   EXPECT_EQ(res_b, 16 * 1024);
   EXPECT_LT(waiter_b_ms, 1000);
   HttpDestroyRequestInternal(h_non_lifo);
+}
+
+// Pops up to `max_bytes` request body bytes and returns them as text.
+std::string PopRequestText(HttpOperation* op, size_t max_bytes, bool* eof) {
+  std::string out(max_bytes, '\0');
+  size_t n = op->PopRequestBytes(reinterpret_cast<uint8_t*>(out.data()),
+                                 max_bytes, eof);
+  out.resize(n);
+  return out;
+}
+
+int32_t WriteRequestText(int64_t handle, std::string text) {
+  return HttpTryWriteRequestBodyInternal(handle, text.data(),
+                                         static_cast<int32_t>(text.size()));
+}
+
+TEST(HttpTransportCommonTest, TryRewindRequestBodyStartsAgainAtByteZero) {
+  int64_t handle =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/rewind", "", "",
+                                kChunkedRequestContent);
+  auto op = FindOperation(handle);
+  ASSERT_NE(op, nullptr);
+
+  // Nothing popped yet: there is nothing to rewind, which is fine.
+  EXPECT_TRUE(op->TryRewindRequestBody());
+
+  ASSERT_EQ(WriteRequestText(handle, "abcdefgh"), 8);
+  ASSERT_EQ(WriteRequestText(handle, "ijkl"), 4);
+  bool eof = true;
+  // One chunk popped partly, then one popped whole and the next one partly.
+  EXPECT_EQ(PopRequestText(op.get(), 5, &eof), "abcde");
+  EXPECT_EQ(PopRequestText(op.get(), 5, &eof), "fghij");
+  EXPECT_FALSE(eof);
+
+  ASSERT_TRUE(op->TryRewindRequestBody());
+  EXPECT_EQ(PopRequestText(op.get(), 32, &eof), "abcdefghijkl");
+  EXPECT_FALSE(eof);
+
+  // Bytes written after a rewind follow the replayed ones, and the end of
+  // the body is reported again.
+  ASSERT_TRUE(op->TryRewindRequestBody());
+  ASSERT_EQ(WriteRequestText(handle, "mn"), 2);
+  HttpFinishRequestBodyInternal(handle);
+  EXPECT_EQ(PopRequestText(op.get(), 3, &eof), "abc");
+  EXPECT_FALSE(eof);
+  EXPECT_EQ(PopRequestText(op.get(), 32, &eof), "defghijklmn");
+  EXPECT_TRUE(eof);
+  ASSERT_TRUE(op->TryRewindRequestBody());
+  EXPECT_EQ(PopRequestText(op.get(), 32, &eof), "abcdefghijklmn");
+  EXPECT_TRUE(eof);
+
+  // Once response headers are committed the request cannot be sent again.
+  op->CommitResponseHeaders(200, "OK", {});
+  EXPECT_FALSE(op->TryRewindRequestBody());
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    EXPECT_TRUE(op->req_replay_chunks.empty());
+  }
+  HttpDestroyRequestInternal(handle);
+
+  // Neither can the request of a failed or canceled operation.
+  int64_t failed = HttpCreateRequestInternal(
+      "POST", "http://127.0.0.1:80/rewind-failed", "", "",
+      kChunkedRequestContent);
+  auto failed_op = FindOperation(failed);
+  ASSERT_NE(failed_op, nullptr);
+  ASSERT_EQ(WriteRequestText(failed, "payload"), 7);
+  EXPECT_EQ(PopRequestText(failed_op.get(), 4, &eof), "payl");
+  failed_op->MarkFailed("connection reset", kHttpErrorConnect);
+  EXPECT_FALSE(failed_op->TryRewindRequestBody());
+  HttpDestroyRequestInternal(failed);
+
+  int64_t canceled = HttpCreateRequestInternal(
+      "POST", "http://127.0.0.1:80/rewind-canceled", "", "",
+      kChunkedRequestContent);
+  auto canceled_op = FindOperation(canceled);
+  ASSERT_NE(canceled_op, nullptr);
+  ASSERT_EQ(WriteRequestText(canceled, "payload"), 7);
+  EXPECT_EQ(PopRequestText(canceled_op.get(), 4, &eof), "payl");
+  HttpCancelRequestInternal(canceled);
+  EXPECT_FALSE(canceled_op->TryRewindRequestBody());
+  HttpDestroyRequestInternal(canceled);
+}
+
+TEST(HttpTransportCommonTest, TryRewindRequestBodyFailsPastTheReplayLimit) {
+  int64_t handle =
+      HttpCreateRequestInternal("POST", "http://127.0.0.1:80/rewind-limit", "",
+                                "", kChunkedRequestContent);
+  auto op = FindOperation(handle);
+  ASSERT_NE(op, nullptr);
+
+  // Exactly the limit is still kept.
+  std::vector<uint8_t> block(kMaxRequestReplayBytes);
+  for (size_t i = 0; i < block.size(); ++i) {
+    block[i] = static_cast<uint8_t>(i * 7 + 3);
+  }
+  ASSERT_EQ(static_cast<size_t>(HttpTryWriteRequestBodyInternal(
+                handle, block.data(), static_cast<int32_t>(block.size()))),
+            block.size());
+  std::vector<uint8_t> popped(block.size());
+  bool eof = true;
+  ASSERT_EQ(op->PopRequestBytes(popped.data(), popped.size(), &eof),
+            block.size());
+  ASSERT_TRUE(op->TryRewindRequestBody());
+  std::fill(popped.begin(), popped.end(), 0);
+  ASSERT_EQ(op->PopRequestBytes(popped.data(), popped.size(), &eof),
+            block.size());
+  EXPECT_TRUE(popped == block);
+
+  // One byte more and the kept bytes are freed.
+  ASSERT_EQ(WriteRequestText(handle, "x"), 1);
+  EXPECT_EQ(PopRequestText(op.get(), 8, &eof), "x");
+  EXPECT_FALSE(op->TryRewindRequestBody());
+  {
+    std::lock_guard<std::mutex> lock(op->mutex);
+    EXPECT_TRUE(op->req_replay_chunks.empty());
+    EXPECT_EQ(op->req_buffered_bytes, 0u);
+  }
+
+  // The refused rewind left the pipe where it was.
+  ASSERT_EQ(WriteRequestText(handle, "yz"), 2);
+  EXPECT_EQ(PopRequestText(op.get(), 8, &eof), "yz");
+  HttpDestroyRequestInternal(handle);
+}
+
+TEST(HttpTransportCommonTest, ToValidUtf8KeepsUtf8AndTranscodesLatin1) {
+  // Valid UTF-8 of every sequence length is returned as it is.
+  EXPECT_EQ(ToValidUtf8(""), "");
+  EXPECT_EQ(ToValidUtf8("plain ascii"), "plain ascii");
+  EXPECT_EQ(ToValidUtf8("caf\xC3\xA9"), "caf\xC3\xA9");
+  EXPECT_EQ(ToValidUtf8("\xE2\x82\xAC 5"), "\xE2\x82\xAC 5");
+  EXPECT_EQ(ToValidUtf8("\xF0\x9F\x98\x80"), "\xF0\x9F\x98\x80");
+  EXPECT_EQ(ToValidUtf8("\xF4\x8F\xBF\xBF"), "\xF4\x8F\xBF\xBF");
+
+  // Anything else is read as Latin-1, byte by byte.
+  EXPECT_EQ(ToValidUtf8("caf\xE9"), "caf\xC3\xA9");
+  // A sequence cut short.
+  EXPECT_EQ(ToValidUtf8("\xC3"), "\xC3\x83");
+  // An overlong form.
+  EXPECT_EQ(ToValidUtf8("\xC0\xAF"), "\xC3\x80\xC2\xAF");
+  // A surrogate.
+  EXPECT_EQ(ToValidUtf8("\xED\xA0\x80"), "\xC3\xAD\xC2\xA0\xC2\x80");
+  // Above U+10FFFF.
+  EXPECT_EQ(ToValidUtf8("\xF4\x90\x80\x80"),
+            "\xC3\xB4\xC2\x90\xC2\x80\xC2\x80");
+  // A lone continuation byte.
+  EXPECT_EQ(ToValidUtf8("\x80"), "\xC2\x80");
+  // One bad byte makes the whole string Latin-1, valid sequences included.
+  EXPECT_EQ(ToValidUtf8("ok\xC3\xA9\xFF"), "ok\xC3\x83\xC2\xA9\xC3\xBF");
+}
+
+TEST(HttpTransportCommonTest, BridgeReturnsPeerTextAsValidUtf8) {
+  int64_t handle = HttpCreateRequestInternal(
+      "GET", "http://127.0.0.1:80/latin1", "", "", kNoRequestContent);
+  auto op = FindOperation(handle);
+  ASSERT_NE(op, nullptr);
+  op->CommitResponseHeaders(
+      200, "Caf\xE9",
+      {{"X-Latin1", "na\xEFve"}, {"X-Utf8", "na\xC3\xAFve"}});
+  EXPECT_EQ(HttpGetResponseHeadersInternal(handle),
+            "Caf\xC3\xA9\nX-Latin1\tna\xC3\xAFve\nX-Utf8\tna\xC3\xAFve\n");
+  op->MarkFailed("reset by \xFF", kHttpErrorConnect);
+  EXPECT_EQ(HttpGetErrorInternal(handle), "reset by \xC3\xBF");
+  HttpDestroyRequestInternal(handle);
 }
 
 }  // namespace

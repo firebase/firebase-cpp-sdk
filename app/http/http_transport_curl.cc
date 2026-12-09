@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,7 @@ namespace http {
 namespace {
 
 using ::firebase::rest::curl::ApplyOpt;
+using Clock = std::chrono::steady_clock;
 
 bool HasHeaderIgnoreCase(
     const std::vector<std::pair<std::string, std::string>>& headers,
@@ -100,6 +102,9 @@ HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
     case CURLE_SEND_ERROR:
     case CURLE_RECV_ERROR:
     case CURLE_PARTIAL_FILE:
+    // A kept-alive connection was dead and the request body could not be sent
+    // again on a new one.
+    case CURLE_SEND_FAIL_REWIND:
     case CURLE_INTERFACE_FAILED:
     case CURLE_SSL_CONNECT_ERROR:
     case CURLE_SSL_CIPHER:
@@ -119,8 +124,20 @@ HttpErrorClass ClassifyCurlError(CURLcode code, bool canceled) {
   }
 }
 
+std::string CurlHeaderLine(std::string_view name, std::string_view value) {
+  std::string line(name);
+  if (TrimAsciiWhitespace(value).empty()) {
+    line.push_back(';');
+  } else {
+    line.append(": ");
+    line.append(value);
+  }
+  return line;
+}
+
 std::optional<CurlSetupError> ApplyCurlConnectionOptions(
-    CURL* easy, const char* protocols, const std::string& proxy_url) {
+    CURL* easy, const char* protocols, [[maybe_unused]] const std::string& url,
+    const std::string& proxy_url) {
   // A TLS policy that cannot be applied is a local setup failure, not a
   // rejected peer certificate.
   CURLcode tls_rc = ::firebase::rest::curl::ApplyTlsPolicy(easy);
@@ -128,15 +145,12 @@ std::optional<CurlSetupError> ApplyCurlConnectionOptions(
     return CurlSetupError{kHttpErrorOther, curl_easy_strerror(tls_rc)};
   }
 #if defined(__ANDROID__)
-  // Key-exchange groups and the system trust store for the bundled BoringSSL.
-  // Without trusted roots the connection fails here; it never connects
-  // unverified.
-  CURLcode android_tls_rc = ApplyAndroidTlsSettings(easy);
-  if (android_tls_rc == CURLE_SSL_CACERT_BADFILE) {
-    return CurlSetupError{kHttpErrorCertificate, kAndroidNoTrustedRootsError};
-  }
-  if (android_tls_rc != CURLE_OK) {
-    return CurlSetupError{kHttpErrorOther, curl_easy_strerror(android_tls_rc)};
+  // Android decides whether `url` may be sent in cleartext, which proxy to use
+  // when `proxy_url` names none, and whether a TLS peer is trusted. When it
+  // refuses, or cannot be asked, the connection is not attempted.
+  if (auto android_error =
+          ApplyAndroidConnectionSettings(easy, url, proxy_url)) {
+    return android_error;
   }
 #endif  // defined(__ANDROID__)
 
@@ -150,11 +164,24 @@ std::optional<CurlSetupError> ApplyCurlConnectionOptions(
   ApplyOpt(easy, CURLOPT_FOLLOWLOCATION, 0L, &opt_err);
   ApplyOpt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L, &opt_err);
   ApplyOpt(easy, CURLOPT_TCP_NODELAY, 1L, &opt_err);
+  // TCP keepalive notices a peer that went away without closing the
+  // connection: the first probe after 60 s of silence, one every 15 s after
+  // that, and a reset after 4 unanswered probes.
+  ApplyOpt(easy, CURLOPT_TCP_KEEPALIVE, 1L, &opt_err);
+  ApplyOpt(easy, CURLOPT_TCP_KEEPIDLE, 60L, &opt_err);
+  ApplyOpt(easy, CURLOPT_TCP_KEEPINTVL, 15L, &opt_err);
+  ApplyOpt(easy, CURLOPT_TCP_KEEPCNT, 4L, &opt_err);
   ApplyOpt(easy, CURLOPT_CONNECTTIMEOUT_MS, 60000L, &opt_err);
   ApplyOpt(easy, CURLOPT_TIMEOUT_MS, 0L, &opt_err);
+#if defined(__ANDROID__)
   if (!proxy_url.empty()) {
     ApplyOpt(easy, CURLOPT_PROXY, proxy_url.c_str(), &opt_err);
   }
+#else
+  // An empty proxy URL means a direct connection. Setting the empty string
+  // also keeps libcurl from taking a proxy from the environment.
+  ApplyOpt(easy, CURLOPT_PROXY, proxy_url.c_str(), &opt_err);
+#endif  // defined(__ANDROID__)
   if (opt_err != CURLE_OK) {
     return CurlSetupError{ClassifyCurlError(opt_err, /*canceled=*/false),
                           curl_easy_strerror(opt_err)};
@@ -224,8 +251,17 @@ struct CurlTransfer {
   bool headers_committed = false;
   // True while the request body pipe or file still feeds this transfer.
   bool request_body_open = false;
-  // Total request body bytes returned to libcurl from `OnCurlRead`.
+  // Request body bytes returned to libcurl from `OnCurlRead` since the body
+  // was last rewound.
   uint64_t bytes_fed_to_curl = 0;
+  // libcurl's upload counter (CURLINFO_SIZE_UPLOAD_T) when the body was last
+  // rewound. libcurl keeps counting when it sends a request again.
+  curl_off_t upload_counter_base = 0;
+  // Idle watchdog, see `kHttpIdleTimeoutSeconds`: when a byte last moved in
+  // either direction or the transport last held the transfer back itself, and
+  // libcurl's upload counter at that time.
+  Clock::time_point last_activity;
+  curl_off_t idle_upload_counter = 0;
 
   int32_t staged_status = 0;
   std::string staged_reason;
@@ -248,6 +284,7 @@ size_t OnCurlHeader(char* buffer, size_t size, size_t nitems, void* userdata) {
   if (transfer == nullptr || transfer->op->IsCanceled()) {
     return 0;
   }
+  transfer->last_activity = Clock::now();
 
   std::string_view line(buffer, total);
   while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
@@ -312,6 +349,7 @@ size_t OnCurlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
   if (transfer == nullptr || transfer->op->IsCanceled()) {
     return 0;
   }
+  transfer->last_activity = Clock::now();
   transfer->CommitStagedHeadersIfNeeded();
   if (total == 0) {
     return 0;
@@ -383,14 +421,50 @@ size_t OnCurlRead(char* buffer, size_t size, size_t nitems, void* userdata) {
   return CURL_READFUNC_PAUSE;
 }
 
+// libcurl calls this before it sends the request again on a new connection,
+// which it does when a kept-alive connection it reused turns out to be dead.
+int OnCurlSeek(void* userdata, curl_off_t offset, int origin) {
+  auto* transfer = static_cast<CurlTransfer*>(userdata);
+  if (transfer == nullptr || offset != 0 || origin != SEEK_SET ||
+      !transfer->request_body_open || transfer->op->IsCanceled()) {
+    return CURL_SEEKFUNC_FAIL;
+  }
+  const HttpOperation& op = *transfer->op;
+  if (!op.request_body_file_path.empty()) {
+    // The file is closed once its last byte was read, so open it again.
+    UniqueFile file = OpenReadOnlyBinaryFile(op.request_body_file_path);
+    if (file == nullptr ||
+        !SeekFile(file.get(), op.request_body_file_offset)) {
+      return CURL_SEEKFUNC_FAIL;
+    }
+    transfer->upload_file = std::move(file);
+    transfer->upload_file_remaining = op.request_body_file_length;
+  } else if (!transfer->op->TryRewindRequestBody()) {
+    return CURL_SEEKFUNC_FAIL;
+  }
+  curl_off_t sent = 0;
+  if (curl_easy_getinfo(transfer->easy.get(), CURLINFO_SIZE_UPLOAD_T, &sent) ==
+      CURLE_OK) {
+    transfer->upload_counter_base = sent;
+  }
+  transfer->bytes_fed_to_curl = 0;
+  return CURL_SEEKFUNC_OK;
+}
+
 int OnCurlXferInfo(void* clientp, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/,
                    curl_off_t /*ultotal*/, curl_off_t ulnow) {
   auto* transfer = static_cast<CurlTransfer*>(clientp);
   if (transfer == nullptr || transfer->op->IsCanceled()) {
     return 1;
   }
-  if (ulnow > 0) {
-    transfer->op->RecordUploadBytesSent(static_cast<int64_t>(ulnow));
+  // Body bytes libcurl wrote to the connection since the last rewind. For a
+  // chunked upload its counter includes the chunk framing, so the count is
+  // capped at the body bytes libcurl was given.
+  const curl_off_t sent = ulnow - transfer->upload_counter_base;
+  if (sent > 0) {
+    transfer->op->RecordUploadBytesSent(
+        (std::min)(static_cast<int64_t>(sent),
+                   static_cast<int64_t>(transfer->bytes_fed_to_curl)));
   }
   return 0;
 }
@@ -495,8 +569,8 @@ class CurlHttpEngine {
       return nullptr;
     }
 
-    if (auto setup_error = ApplyCurlConnectionOptions(easy.get(), "http,https",
-                                                      op->proxy_url)) {
+    if (auto setup_error = ApplyCurlConnectionOptions(
+            easy.get(), "http,https", op->url, op->proxy_url)) {
       op->MarkFailed(setup_error->message, setup_error->error_class);
       return nullptr;
     }
@@ -526,11 +600,7 @@ class CurlHttpEngine {
 
     ::firebase::rest::curl::UniqueSList header_list;
     for (const auto& kv : op->request_headers) {
-      std::string line;
-      line.reserve(kv.first.size() + kv.second.size() + 2);
-      line.append(kv.first);
-      line.append(": ");
-      line.append(kv.second);
+      const std::string line = CurlHeaderLine(kv.first, kv.second);
       if (!AppendSList(&header_list, line.c_str())) {
         op->MarkFailed("Out of memory building request headers.",
                        kHttpErrorOther);
@@ -584,6 +654,8 @@ class CurlHttpEngine {
       ApplyOpt(raw_easy, CURLOPT_CUSTOMREQUEST, op->method.c_str(), &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READFUNCTION, OnCurlRead, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_READDATA, transfer.get(), &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_SEEKFUNCTION, OnCurlSeek, &opt_err);
+      ApplyOpt(raw_easy, CURLOPT_SEEKDATA, transfer.get(), &opt_err);
       ApplyOpt(raw_easy, CURLOPT_NOPROGRESS, 0L, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_XFERINFOFUNCTION, OnCurlXferInfo, &opt_err);
       ApplyOpt(raw_easy, CURLOPT_XFERINFODATA, transfer.get(), &opt_err);
@@ -626,6 +698,52 @@ class CurlHttpEngine {
         }
       }
     }
+  }
+
+  // Idle watchdog, see `kHttpIdleTimeoutSeconds`. Fails every transfer on
+  // which no byte moved for `HttpIdleTimeout()` and returns how long the loop
+  // may wait before another transfer can be due.
+  std::chrono::milliseconds FailIdleTransfers() {
+    const Clock::time_point now = Clock::now();
+    const std::chrono::milliseconds idle_timeout = HttpIdleTimeout();
+    Clock::duration wait = idle_timeout;
+    std::vector<int64_t> timed_out;
+    for (auto& kv : active_) {
+      CurlTransfer& t = *kv.second;
+      curl_off_t sent = 0;
+      curl_easy_getinfo(t.easy.get(), CURLINFO_SIZE_UPLOAD_T, &sent);
+      // Every byte libcurl was given is on the connection, and it waits for
+      // the caller to write more.
+      const bool waits_for_caller =
+          t.upload_paused && t.request_body_open &&
+          sent - t.upload_counter_base >=
+              static_cast<curl_off_t>(t.bytes_fed_to_curl);
+      if (sent != t.idle_upload_counter || t.download_paused ||
+          waits_for_caller) {
+        t.idle_upload_counter = sent;
+        t.last_activity = now;
+      }
+      const Clock::duration idle = now - t.last_activity;
+      if (idle >= idle_timeout) {
+        timed_out.push_back(kv.first);
+      } else {
+        wait = (std::min<Clock::duration>)(wait, idle_timeout - idle);
+      }
+    }
+    for (int64_t id : timed_out) {
+      auto it = active_.find(id);
+      std::unique_ptr<CurlTransfer> t = std::move(it->second);
+      curl_multi_remove_handle(multi_.get(), t->easy.get());
+      active_.erase(it);
+      if (!t->op->IsCanceled()) {
+        t->op->MarkFailed(
+            "The transfer timed out: no data moved in either direction.",
+            kHttpErrorTimeout);
+      }
+    }
+    // Round up so the loop does not spin just before a deadline.
+    return std::chrono::duration_cast<std::chrono::milliseconds>(wait) +
+           std::chrono::milliseconds(1);
   }
 
   void RunLoop() {
@@ -676,6 +794,7 @@ class CurlHttpEngine {
           op->MarkFailed(curl_multi_strerror(mc), kHttpErrorOther);
           continue;
         }
+        transfer->last_activity = Clock::now();
         active_.emplace(op->id, std::move(transfer));
       }
 
@@ -764,6 +883,8 @@ class CurlHttpEngine {
         }
       }
 
+      const std::chrono::milliseconds idle_wait = FailIdleTransfers();
+
       if (!active_.empty()) {
         // libcurl pauses socket writes (`Curl_xfer_pause_send`) whenever
         // `OnCurlRead` returns `CURL_READFUNC_PAUSE`, even if bytes from an
@@ -778,13 +899,17 @@ class CurlHttpEngine {
             curl_off_t sent = 0;
             if (curl_easy_getinfo(t.easy.get(), CURLINFO_SIZE_UPLOAD_T,
                                   &sent) == CURLE_OK &&
-                sent >= 0 &&
-                static_cast<uint64_t>(sent) < t.bytes_fed_to_curl) {
+                sent >= t.upload_counter_base &&
+                static_cast<uint64_t>(sent - t.upload_counter_base) <
+                    t.bytes_fed_to_curl) {
               stranded_uploads.push_back(kv.first);
             }
           }
         }
         int poll_timeout_ms = stranded_uploads.empty() ? 1000 : 10;
+        if (idle_wait.count() < poll_timeout_ms) {
+          poll_timeout_ms = static_cast<int>(idle_wait.count());
+        }
         int numfds = 0;
         CURLMcode poll_rc = curl_multi_poll(multi_.get(), nullptr, 0,
                                             poll_timeout_ms, &numfds);

@@ -33,6 +33,7 @@ if(ANDROID)
       http_transport_curl.cc
       http_transport_curl_internal.h
       http_transport_curl_android.cc
+      http_transport_curl_android_policy.cc
       http_transport_curl_platform.h
       websocket_curl.cc
       ${FIREBASE_CPP_SDK_ROOT_DIR}/app/rest/curl/curl_handles.cc

@@ -41,6 +41,39 @@ std::atomic<int64_t>& KeepaliveIntervalMs() {
   return interval_ms;
 }
 
+std::atomic<int64_t>& PongTimeoutMs() {
+  static std::atomic<int64_t> timeout_ms{
+      static_cast<int64_t>(kWebSocketPongTimeoutSeconds) * 1000};
+  return timeout_ms;
+}
+
+std::atomic<int64_t>& CloseReplyTimeoutMs() {
+  static std::atomic<int64_t> timeout_ms{
+      static_cast<int64_t>(kWebSocketCloseReplyTimeoutSeconds) * 1000};
+  return timeout_ms;
+}
+
+std::atomic<int64_t>& DestroyLingerTimeoutMs() {
+  static std::atomic<int64_t> timeout_ms{
+      static_cast<int64_t>(kWebSocketDestroyLingerSeconds) * 1000};
+  return timeout_ms;
+}
+
+// Ensures `text` is valid UTF-8 and truncates it to at most `max_bytes` without
+// splitting a multi-byte UTF-8 sequence.
+std::string TruncateUtf8Reason(std::string_view text, size_t max_bytes) {
+  std::string valid = ToValidUtf8(text);
+  if (valid.size() <= max_bytes) {
+    return valid;
+  }
+  size_t cut = max_bytes;
+  while (cut > 0 && (static_cast<unsigned char>(valid[cut]) & 0xC0) == 0x80) {
+    --cut;
+  }
+  valid.resize(cut);
+  return valid;
+}
+
 bool IsWsOrWssUrl(std::string_view url) {
   for (unsigned char ch : url) {
     if (ch <= 0x20 || ch == 0x7F) {
@@ -123,6 +156,7 @@ void ReleaseQueuesAndHooks(WebSocketOperation* ws) {
   ws->on_outgoing_available = nullptr;
   ws->on_receive_space_available = nullptr;
   ws->on_cancel = nullptr;
+  ws->on_destroy_linger = nullptr;
 }
 
 void CancelWebSocket(const std::shared_ptr<WebSocketOperation>& ws) {
@@ -174,7 +208,7 @@ bool WebSocketOperation::PushReceivedMessage(WebSocketMessageType type,
   bool full = false;
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (IsFinished(*this) || peer_closed) {
+    if (IsFinished(*this) || peer_closed || destroyed) {
       return false;
     }
     receive_queue_bytes += data.size();
@@ -238,9 +272,6 @@ void WebSocketOperation::MarkFailed(std::string_view message,
     error_class =
         failure_class == kHttpErrorNone ? kHttpErrorOther : failure_class;
     error_message.assign(message.data(), message.size());
-    receive_queue.clear();
-    receive_queue_bytes = 0;
-    receive_offset = 0;
     ReleaseQueuesAndHooks(this);
     events = TakeAllArmedEvents(this);
   }
@@ -306,6 +337,35 @@ std::chrono::milliseconds WebSocketKeepaliveInterval() {
 void SetWebSocketKeepaliveIntervalForTesting(
     std::chrono::milliseconds interval) {
   KeepaliveIntervalMs().store(interval.count(), std::memory_order_relaxed);
+}
+
+std::chrono::milliseconds WebSocketPongTimeout() {
+  return std::chrono::milliseconds(
+      PongTimeoutMs().load(std::memory_order_relaxed));
+}
+
+void SetWebSocketPongTimeoutForTesting(std::chrono::milliseconds timeout) {
+  PongTimeoutMs().store(timeout.count(), std::memory_order_relaxed);
+}
+
+std::chrono::milliseconds WebSocketCloseReplyTimeout() {
+  return std::chrono::milliseconds(
+      CloseReplyTimeoutMs().load(std::memory_order_relaxed));
+}
+
+void SetWebSocketCloseReplyTimeoutForTesting(
+    std::chrono::milliseconds timeout) {
+  CloseReplyTimeoutMs().store(timeout.count(), std::memory_order_relaxed);
+}
+
+std::chrono::milliseconds WebSocketDestroyLingerTimeout() {
+  return std::chrono::milliseconds(
+      DestroyLingerTimeoutMs().load(std::memory_order_relaxed));
+}
+
+void SetWebSocketDestroyLingerTimeoutForTesting(
+    std::chrono::milliseconds timeout) {
+  DestroyLingerTimeoutMs().store(timeout.count(), std::memory_order_relaxed);
 }
 
 }  // namespace http
@@ -391,7 +451,7 @@ std::string WebSocketGetSubprotocolInternal(int64_t handle) {
     return std::string();
   }
   std::lock_guard<std::mutex> lock(ws->mutex);
-  return ws->negotiated_subprotocol;
+  return http::ToValidUtf8(ws->negotiated_subprotocol);
 }
 
 int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
@@ -425,12 +485,6 @@ int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
       partial.data.clear();
       ws->send_partial_active = true;
     }
-    if (partial.data.size() + static_cast<size_t>(length) >
-        http::kMaxWebSocketMessageBytes) {
-      partial = http::WebSocketMessage();
-      ws->send_partial_active = false;
-      return -1;
-    }
     const auto* bytes = static_cast<const uint8_t*>(data);
     partial.data.insert(partial.data.end(), bytes, bytes + length);
     if (end_of_message) {
@@ -461,10 +515,10 @@ int64_t WebSocketTryReceiveInternal(int64_t handle, void* dest,
   std::function<void()> resume_backend;
   {
     std::lock_guard<std::mutex> lock(ws->mutex);
-    if (ws->state == http::kWebSocketAborted) {
-      return http::kWebSocketReceiveError;
-    }
     if (ws->receive_queue.empty()) {
+      if (ws->state == http::kWebSocketAborted) {
+        return http::kWebSocketReceiveError;
+      }
       // After the caller asked to close, "closed" is reported only once the
       // transport is gone, so the caller can rely on the final state.
       if (ws->state == http::kWebSocketClosed ||
@@ -520,10 +574,9 @@ void WebSocketCloseInternal(int64_t handle, int32_t code, const char* reason) {
                !ws->close_requested) {
       ws->close_requested = true;
       ws->local_close_code = code > 0 ? code : 0;
-      ws->local_close_reason = reason != nullptr ? reason : "";
-      if (ws->local_close_reason.size() > http::kMaxWebSocketCloseReasonBytes) {
-        ws->local_close_reason.resize(http::kMaxWebSocketCloseReasonBytes);
-      }
+      ws->local_close_reason = http::TruncateUtf8Reason(
+          reason != nullptr ? std::string_view(reason) : std::string_view(),
+          http::kMaxWebSocketCloseReasonBytes);
       // A message the caller never finished cannot be sent.
       ws->send_partial = http::WebSocketMessage();
       ws->send_partial_active = false;
@@ -564,7 +617,7 @@ std::string WebSocketGetCloseReasonInternal(int64_t handle) {
     return std::string();
   }
   std::lock_guard<std::mutex> lock(ws->mutex);
-  return ws->close_reason;
+  return http::ToValidUtf8(ws->close_reason);
 }
 
 std::string WebSocketGetErrorInternal(int64_t handle) {
@@ -573,7 +626,7 @@ std::string WebSocketGetErrorInternal(int64_t handle) {
     return std::string();
   }
   std::lock_guard<std::mutex> lock(ws->mutex);
-  return ws->error_message;
+  return http::ToValidUtf8(ws->error_message);
 }
 
 int32_t WebSocketGetErrorClassInternal(int64_t handle) {
@@ -590,10 +643,57 @@ void WebSocketCancelInternal(int64_t handle) {
 }
 
 void WebSocketDestroyInternal(int64_t handle) {
-  http::CancelWebSocket(http::FindWebSocket(handle));
-  auto& reg = http::GetWebSocketRegistry();
-  std::lock_guard<std::mutex> lock(reg.mutex);
-  reg.sockets.erase(handle);
+  std::shared_ptr<http::WebSocketOperation> ws;
+  {
+    auto& reg = http::GetWebSocketRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto it = reg.sockets.find(handle);
+    if (it != reg.sockets.end()) {
+      ws = std::move(it->second);
+      reg.sockets.erase(it);
+    }
+  }
+  if (!ws) {
+    return;
+  }
+
+  bool should_linger = false;
+  std::function<void()> linger_hook;
+  {
+    std::lock_guard<std::mutex> lock(ws->mutex);
+    if (http::IsFinished(*ws)) {
+      return;
+    }
+    ws->destroyed = true;
+    ws->receive_queue.clear();
+    ws->receive_queue_bytes = 0;
+    ws->receive_offset = 0;
+    ws->receive_backend_paused = false;
+    ws->send_partial = http::WebSocketMessage();
+    ws->send_partial_active = false;
+    http::TakeAllArmedEvents(ws.get());
+
+    should_linger = ws->state != http::kWebSocketConnecting &&
+                    (ws->close_requested || !ws->send_queue.empty());
+    if (should_linger) {
+      if (!ws->close_requested) {
+        ws->close_requested = true;
+        ws->local_close_code = 1001;
+        ws->local_close_reason.clear();
+        if (ws->state == http::kWebSocketOpen) {
+          ws->state = http::kWebSocketCloseSent;
+        }
+      }
+      linger_hook = std::move(ws->on_destroy_linger);
+    }
+  }
+  if (!should_linger) {
+    http::CancelWebSocket(ws);
+    return;
+  }
+  if (linger_hook) {
+    linger_hook();
+  }
 }
 
 }  // namespace firebase
