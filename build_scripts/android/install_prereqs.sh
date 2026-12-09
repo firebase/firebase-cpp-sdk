@@ -2,6 +2,19 @@
 
 # Copyright 2020 Google LLC
 
+extract_zip() {
+    local zip_file="$1"
+    local dest_dir="${2:-.}"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -oq "${zip_file}" -d "${dest_dir}"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "${zip_file}" "${dest_dir}"
+    else
+        echo "Error, neither unzip nor python3 is installed or in the PATH."
+        exit 1
+    fi
+}
+
 if [[ $(uname) == "Darwin" ]]; then
     platform=darwin
     if [[ ! -z "${GHA_INSTALL_CCACHE}" ]]; then
@@ -29,7 +42,7 @@ else
         sleep 30
     done
     set -e
-    unzip -q Strings.zip && rm -f Strings.zip
+    extract_zip Strings.zip . && rm -f Strings.zip
 fi
 
 if [[ -z $(which cmake) ]]; then
@@ -78,7 +91,7 @@ if [[ -z "${NDK_ROOT}" || -z $(grep "Pkg\.Revision = 23\." "${NDK_ROOT}/source.p
                 sleep 30
             done
             set -e
-            (cd /tmp && unzip -oq android-ndk-r23b.zip && rm -f android-ndk-r23b.zip)
+            (cd /tmp && extract_zip android-ndk-r23b.zip . && rm -f android-ndk-r23b.zip)
             echo "NDK r23b has been downloaded into /tmp/android-ndk-r23b"
     fi
 fi
