@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - App Check (iOS): Fixed `AppCheck` always binding to the default `FIRApp`
+      (which crashed when creating a named `App` without a default app
+      configured) and scoped token-change notifications to each `App`'s
+      `FIRAppCheck` instance.
     - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
       uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
       default member initializers to `ConfigInfo`, captured throttle end times
