@@ -18,23 +18,24 @@ if(TARGET boringssl OR NOT DOWNLOAD_BORINGSSL)
   return()
 endif()
 
-set(patch_file ${CMAKE_CURRENT_LIST_DIR}/../../scripts/git/patches/boringssl/0001-disable-warnings.patch)
-
-set(boringssl_commit_tag fips-20220613)
+# Keep in sync with Firestore's cmake/external/boringssl.cmake
+# (from firebase-ios-sdk, matching gRPC v1.69.0).
+set(commit b8b3e6e11166719a8ebfa43c0cde9ad7d57a84f6)
 
 ExternalProject_Add(
   boringssl
-  
-  DOWNLOAD_COMMAND 
-    COMMAND git init boringssl
-    COMMAND cd boringssl && git fetch --depth=1 https://github.com/google/boringssl.git ${boringssl_commit_tag} && git reset --hard FETCH_HEAD
 
-  PATCH_COMMAND git apply ${patch_file} && git gc --aggressive
+  DOWNLOAD_DIR ${FIREBASE_DOWNLOAD_DIR}
+  DOWNLOAD_NAME boringssl-${commit}.tar.gz
+  URL https://github.com/google/boringssl/archive/${commit}.tar.gz
+  URL_HASH SHA256=c70d519e4ee709b7a74410a5e3a937428b8198d793a3d771be3dd2086ae167c8
+
   PREFIX ${PROJECT_BINARY_DIR}
+
   CONFIGURE_COMMAND ""
   BUILD_COMMAND     ""
   INSTALL_COMMAND   ""
   TEST_COMMAND      ""
-  HTTP_HEADER	    "${EXTERNAL_PROJECT_HTTP_HEADER}"
+  HTTP_HEADER       "${EXTERNAL_PROJECT_HTTP_HEADER}"
 )
 

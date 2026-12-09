@@ -95,30 +95,42 @@
 }
 
 - (nullable id<FIRAppCheckProvider>)createProviderWithApp:(FIRApp*)app {
+  if (app == nil || _cppProviderFactory == nullptr) {
+    return nil;
+  }
   std::string app_name = firebase::util::NSStringToString(app.name);
   firebase::App* cpp_app = firebase::app_common::FindAppByName(app_name.c_str());
   if (cpp_app == nullptr) {
     cpp_app = firebase::internal::FindPartialAppByName(app_name.c_str());
   }
+  if (cpp_app == nullptr) {
+    return nil;
+  }
   firebase::app_check::AppCheckProvider* cppProvider = _cppProviderFactory->CreateProvider(cpp_app);
+  if (cppProvider == nullptr) {
+    return nil;
+  }
   return [[CppAppCheckProvider alloc] initWithProvider:cppProvider];
 }
 
 @end
 
-@implementation AppCheckNotificationCenterWrapper
+@implementation AppCheckNotificationCenterWrapper {
+  // A collection of NSValues containing AppCheckListener*
+  NSMutableArray* listeners_;
+}
 
-// A collection of NSValues containing AppCheckListener*
-NSMutableArray* listeners_;
-
-- (id)init {
+- (id)initWithAppCheck:(FIRAppCheck* _Nullable)appCheck {
   self = [super init];
   if (self) {
     listeners_ = [[NSMutableArray alloc] init];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(appCheckTokenDidChangeNotification:)
-                                                 name:FIRAppCheckAppCheckTokenDidChangeNotification
-                                               object:nil];
+    if (appCheck != nil) {
+      [[NSNotificationCenter defaultCenter]
+          addObserver:self
+             selector:@selector(appCheckTokenDidChangeNotification:)
+                 name:FIRAppCheckAppCheckTokenDidChangeNotification
+               object:appCheck];
+    }
   }
   return self;
 }
@@ -139,7 +151,6 @@ NSMutableArray* listeners_;
 
 - (void)appCheckTokenDidChangeNotification:(NSNotification*)notification {
   NSDictionary* userInfo = notification.userInfo;
-  NSString* app_name = (NSString*)userInfo[kFIRAppCheckAppNameNotificationKey];
   NSString* token = (NSString*)userInfo[kFIRAppCheckTokenNotificationKey];
   firebase::app_check::AppCheckToken cpp_token =
       firebase::app_check::internal::AppCheckTokenFromJwt(firebase::util::NSStringToString(token));
@@ -159,9 +170,12 @@ namespace internal {
 
 AppCheckInternal::AppCheckInternal(App* app) : app_(app) {
   future_manager().AllocFutureApi(this, kAppCheckFnCount);
-  impl_ = std::make_unique<FIRAppCheckPointer>([FIRAppCheck appCheck]);
+  FIRApp* platform_app = app ? app->GetPlatformApp() : nil;
+  FIRAppCheck* fir_app_check =
+      platform_app != nil ? [FIRAppCheck appCheckWithApp:platform_app] : nil;
+  impl_ = std::make_unique<FIRAppCheckPointer>(fir_app_check);
   notification_center_wrapper_ = std::make_unique<AppCheckNotificationCenterWrapperPointer>(
-      [[AppCheckNotificationCenterWrapper alloc] init]);
+      [[AppCheckNotificationCenterWrapper alloc] initWithAppCheck:fir_app_check]);
 }
 
 AppCheckInternal::~AppCheckInternal() {
@@ -177,6 +191,10 @@ ReferenceCountedFutureImpl* AppCheckInternal::future() {
 }
 
 void AppCheckInternal::SetAppCheckProviderFactory(AppCheckProviderFactory* factory) {
+  if (factory == nullptr) {
+    [FIRAppCheck setAppCheckProviderFactory:nil];
+    return;
+  }
   CppAppCheckProviderFactory* ios_factory =
       [[CppAppCheckProviderFactory alloc] initWithProviderFactory:factory];
   [FIRAppCheck setAppCheckProviderFactory:ios_factory];
@@ -189,6 +207,11 @@ void AppCheckInternal::SetTokenAutoRefreshEnabled(bool is_token_auto_refresh_ena
 Future<AppCheckToken> AppCheckInternal::GetAppCheckToken(bool force_refresh) {
   __block SafeFutureHandle<AppCheckToken> handle =
       future()->SafeAlloc<AppCheckToken>(kAppCheckFnGetAppCheckToken);
+  if (impl() == nil) {
+    future()->CompleteWithResult(handle, kAppCheckErrorInvalidConfiguration,
+                                 "AppCheck is not initialized for this App.", AppCheckToken{});
+    return MakeFuture(future(), handle);
+  }
 
   [impl()
       tokenForcingRefresh:force_refresh
@@ -223,6 +246,11 @@ Future<AppCheckToken> AppCheckInternal::GetAppCheckTokenLastResult() {
 Future<AppCheckToken> AppCheckInternal::GetLimitedUseAppCheckToken() {
   __block SafeFutureHandle<AppCheckToken> handle =
       future()->SafeAlloc<AppCheckToken>(kAppCheckFnGetLimitedUseAppCheckToken);
+  if (impl() == nil) {
+    future()->CompleteWithResult(handle, kAppCheckErrorInvalidConfiguration,
+                                 "AppCheck is not initialized for this App.", AppCheckToken{});
+    return MakeFuture(future(), handle);
+  }
 
   [impl()
       limitedUseTokenWithCompletion:^(FIRAppCheckToken* _Nullable token, NSError* _Nullable error) {

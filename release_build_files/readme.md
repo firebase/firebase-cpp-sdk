@@ -622,6 +622,10 @@ code.
       destroyed after the SDK's own globals. An `AppCheck` instance must still
       not be deleted after its `App`.
       ([#110](https://github.com/firebase/firebase-cpp-sdk/issues/110))
+    - App Check (iOS): Fixed `AppCheck` always binding to the default `FIRApp`
+      (which crashed when creating a named `App` without a default app
+      configured) and scoped token-change notifications to each `App`'s
+      `FIRAppCheck` instance.
     - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
       uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
       default member initializers to `ConfigInfo`, captured throttle end times
