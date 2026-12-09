@@ -70,8 +70,6 @@ option(FIREBASE_CPP_BUILD_PACKAGE
        "Bundle the Firebase C++ libraries into a zip file." OFF)
 option(FIREBASE_CPP_USE_PRIOR_GRADLE_BUILD
        "When building with Gradle, use the previously built libraries." OFF)
-option(FIREBASE_USE_BORINGSSL
-       "Build against BoringSSL instead of using your system's OpenSSL." OFF)
 option(FIREBASE_USE_LINUX_CXX11_ABI
        "Build Linux SDK using the C++11 ABI instead of the legacy ABI." OFF)
 
@@ -297,38 +295,24 @@ else()
 endif()
 
 if(DESKTOP)
-  # Use the static versions of the OpenSSL libraries.
-  set(OPENSSL_USE_STATIC_LIBS TRUE)
+  # Use BoringSSL on desktop.
+  set(BORINGSSL_ROOT_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl CACHE STRING "" FORCE)
+  set(BORINGSSL_BINARY_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl-build CACHE STRING "" FORCE)
+  set(OPENSSL_ROOT_DIR ${BORINGSSL_ROOT_DIR}/src CACHE STRING "" FORCE)
+
+  # The call below to build_external_dependencies will make sure that these
+  # libraries exist before the libraries are imported via add_library.
   if (MSVC)
-    # Get the correct version of the OpenSSL libraries based on building for MT.
-    if ("${CMAKE_CXX_FLAGS_DEBUG}" MATCHES "/MTd" OR
-        "${CMAKE_CXX_FLAGS_RELEASE}" MATCHES "/MT")
-      set(OPENSSL_MSVC_STATIC_RT TRUE)
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+      set(BORINGSSL_LIB_SUBDIR "Debug")
     else()
-      set(OPENSSL_MSVC_STATIC_RT FALSE)
+      set(BORINGSSL_LIB_SUBDIR "Release")
     endif()
-  endif()
-
-  if(FIREBASE_USE_BORINGSSL)
-    # Use BoringSSL instead of OpenSSL.
-    set(BORINGSSL_ROOT_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl CACHE STRING "" FORCE)
-    set(BORINGSSL_BINARY_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl-build CACHE STRING "" FORCE)
-    set(OPENSSL_ROOT_DIR ${BORINGSSL_ROOT_DIR}/src CACHE STRING "" FORCE)
-
-    # The call below to build_external_dependencies will make sure that these
-    # libraries exist before the libraries are imported via add_library.
-    if (MSVC)
-      if (CMAKE_BUILD_TYPE)
-        set(BORINGSSL_LIB_SUBDIR "${CMAKE_BUILD_TYPE}")
-      else()
-        set(BORINGSSL_LIB_SUBDIR "Debug")
-      endif()
-      set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/ssl.lib CACHE FILEPATH "" FORCE)
-      set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/crypto.lib CACHE FILEPATH "" FORCE)
-    else()
-      set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/libssl.a CACHE FILEPATH "" FORCE)
-      set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/libcrypto.a CACHE FILEPATH "" FORCE)
-    endif()
+    set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/ssl.lib CACHE FILEPATH "" FORCE)
+    set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/crypto.lib CACHE FILEPATH "" FORCE)
+  else()
+    set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/libssl.a CACHE FILEPATH "" FORCE)
+    set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/libcrypto.a CACHE FILEPATH "" FORCE)
   endif()
 endif()
 
@@ -337,43 +321,34 @@ if(DESKTOP)
   message(STATUS "Building external project dependencies...")
   build_external_dependencies()
   message(STATUS "Build of external project dependencies complete.")
-  
-  if(FIREBASE_USE_BORINGSSL)
-    set(OPENSSL_FOUND TRUE CACHE BOOL "" FORCE)
-    set(OPENSSL_NO_ASM TRUE)  # Force cross-platform BoringSSL, no ASM.
-    set(OPENSSL_INCLUDE_DIR ${BORINGSSL_ROOT_DIR}/src/include CACHE PATH "" FORCE)
-    set(OPENSSL_CRYPTO_LIBRARIES ${OPENSSL_CRYPTO_LIBRARY})
-    set(OPENSSL_SSL_LIBRARIES ${OPENSSL_SSL_LIBRARY})
-    set(OPENSSL_LIBRARIES ${OPENSSL_SSL_LIBRARIES} ${OPENSSL_CRYPTO_LIBRARIES})
-    set(OPENSSL_VERSION '1.1.0' CACHE STRING "" FORCE)
-  
-    add_library(OpenSSL::SSL STATIC IMPORTED)
-    add_library(OpenSSL::Crypto STATIC IMPORTED)
-    set_target_properties(OpenSSL::SSL PROPERTIES
-      IMPORTED_LOCATION "${OPENSSL_SSL_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-      INTERFACE_LINK_LIBRARIES OpenSSL::Crypto
-    )
-  
-    set_target_properties(OpenSSL::Crypto PROPERTIES
-      IMPORTED_LOCATION "${OPENSSL_CRYPTO_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-    )
-    # Now if we do find_package(OpenSSL) it should give us BoringSSL.
-    find_package(OpenSSL)
-  
-    if(NOT "${OPENSSL_INCLUDE_DIR}" MATCHES boringssl OR
-       NOT "${OPENSSL_SSL_LIBRARY}" MATCHES boringssl OR
-       NOT "${OPENSSL_CRYPTO_LIBRARY}" MATCHES boringssl)
-      message(FATAL_ERROR "BoringSSL was not configured correctly.\nINCLUDE_DIR=${OPENSSL_INCLUDE_DIR}\nSSL_LIBRARY=${OPENSSL_SSL_LIBRARY}\nCRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}")
-    endif()
-  else()
-    # Don't use BoringSSL, use OpenSSL. If you are linking against the libraries directly
-    # from source, you probably want this instead.
-    #
-    # If the find_package fails to find OpenSSL, set OPENSSL_ROOT_DIR to OpenSSL'S install
-    # location on your system.
-    find_package(OpenSSL REQUIRED)
+
+  set(OPENSSL_FOUND TRUE CACHE BOOL "" FORCE)
+  set(OPENSSL_NO_ASM TRUE)  # Force cross-platform BoringSSL, no ASM.
+  set(OPENSSL_INCLUDE_DIR ${BORINGSSL_ROOT_DIR}/src/include CACHE PATH "" FORCE)
+  set(OPENSSL_CRYPTO_LIBRARIES ${OPENSSL_CRYPTO_LIBRARY})
+  set(OPENSSL_SSL_LIBRARIES ${OPENSSL_SSL_LIBRARY})
+  set(OPENSSL_LIBRARIES ${OPENSSL_SSL_LIBRARIES} ${OPENSSL_CRYPTO_LIBRARIES})
+  set(OPENSSL_VERSION '1.1.0' CACHE STRING "" FORCE)
+
+  add_library(OpenSSL::SSL STATIC IMPORTED)
+  add_library(OpenSSL::Crypto STATIC IMPORTED)
+  set_target_properties(OpenSSL::SSL PROPERTIES
+    IMPORTED_LOCATION "${OPENSSL_SSL_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+    INTERFACE_LINK_LIBRARIES OpenSSL::Crypto
+  )
+
+  set_target_properties(OpenSSL::Crypto PROPERTIES
+    IMPORTED_LOCATION "${OPENSSL_CRYPTO_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+  )
+  # Now if we do find_package(OpenSSL) it should give us BoringSSL.
+  find_package(OpenSSL)
+
+  if(NOT "${OPENSSL_INCLUDE_DIR}" MATCHES boringssl OR
+     NOT "${OPENSSL_SSL_LIBRARY}" MATCHES boringssl OR
+     NOT "${OPENSSL_CRYPTO_LIBRARY}" MATCHES boringssl)
+    message(FATAL_ERROR "BoringSSL was not configured correctly.\nINCLUDE_DIR=${OPENSSL_INCLUDE_DIR}\nSSL_LIBRARY=${OPENSSL_SSL_LIBRARY}\nCRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}")
   endif()
 endif()
 

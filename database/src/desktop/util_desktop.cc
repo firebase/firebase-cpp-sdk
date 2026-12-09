@@ -31,17 +31,8 @@
 #include "database/src/desktop/view/limited_filter.h"
 #include "database/src/desktop/view/ranged_filter.h"
 #include "database/src/desktop/view/variant_filter.h"
-#include "openssl/sha.h"
-
-// If building against OpenSSL, use the evp header for base64 encoding logic,
-// otherwise assume to be building against BoringSSL, which uses a different
-// header file. Note that this is purposefully after including a header shared
-// across both implementations, which will make this be defined.
-#ifdef OPENSSL_IS_BORINGSSL
 #include "openssl/base64.h"
-#else
-#include "openssl/evp.h"
-#endif
+#include "openssl/sha.h"
 
 namespace firebase {
 namespace database {
