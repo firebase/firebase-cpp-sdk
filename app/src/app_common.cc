@@ -306,9 +306,9 @@ App* AddApp(App* app, std::map<std::string, InitResult>* results) {
   {
     const AppOptions& app_options = app->options();
     LogDebug(
-        "Added app name=%s: options, api_key=%s, app_id=%s, database_url=%s, "
+        "Added app name=%s: options, app_id=%s, database_url=%s, "
         "messaging_sender_id=%s, storage_bucket=%s, project_id=%s (0x%08x)",
-        app->name(), app_options.api_key(), app_options.app_id(),
+        app->name(), app_options.app_id(),
         app_options.database_url(), app_options.messaging_sender_id(),
         app_options.storage_bucket(), app_options.project_id(),
         static_cast<int>(reinterpret_cast<intptr_t>(app)));
