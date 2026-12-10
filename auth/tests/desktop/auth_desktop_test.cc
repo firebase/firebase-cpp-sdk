@@ -14,9 +14,12 @@
 
 #include "auth/src/desktop/auth_desktop.h"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "app/rest/transport_builder.h"
@@ -25,6 +28,7 @@
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/semaphore.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "auth/src/desktop/sign_in_flow.h"
 #include "auth/src/desktop/user_desktop.h"
@@ -278,6 +282,8 @@ class AuthDesktopTest : public ::testing::Test {
     return future;
   }
 
+  AuthData* auth_data() { return firebase_auth_->auth_data_; }
+
   std::unique_ptr<App> firebase_app_;
   std::unique_ptr<Auth> firebase_auth_;
 
@@ -315,6 +321,134 @@ TEST_F(AuthDesktopTest, DestroyingAuthUnregistersRegistryFunctions) {
   for (::firebase::internal::FunctionId id : kAuthFunctions) {
     EXPECT_TRUE(registry->FunctionExists(id)) << id;
   }
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1972:
+// Auth::SignOut() notifies AuthStateListeners while holding listeners_mutex.
+// A listener (such as Firestore's credentials provider) may acquire its own
+// mutex in OnAuthStateChanged(), while another thread holding that same mutex
+// calls Auth::current_user(). Once persistent cache loading has completed,
+// Auth::current_user() must not acquire listeners_mutex or it will deadlock.
+TEST_F(AuthDesktopTest, SignOutDoesNotDeadlockWithConcurrentCurrentUser) {
+  ASSERT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+  SetupAuthDataForPersist(auth_data());
+  ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+
+  struct DeadlockProbeListener : public AuthStateListener {
+    std::mutex external_mutex;
+    Semaphore listener_entered{0};
+    std::atomic<bool> armed{false};
+    std::atomic<int> notifications{0};
+
+    void OnAuthStateChanged(Auth* /*auth*/) override {
+      if (!armed.load(std::memory_order_acquire)) {
+        return;
+      }
+      // Signal the worker thread that we are inside NotifyAuthStateListeners()
+      // (holding AuthData::listeners_mutex), then acquire external_mutex in the
+      // opposite lock order from the worker thread.
+      listener_entered.Post();
+      std::lock_guard<std::mutex> lock(external_mutex);
+      notifications.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  DeadlockProbeListener probe;
+  firebase_auth_->AddAuthStateListener(&probe);
+  probe.armed.store(true, std::memory_order_release);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+
+  Semaphore worker_holding_mutex{0};
+  bool worker_saw_valid_user = true;
+  std::thread worker([&]() {
+    std::lock_guard<std::mutex> lock(probe.external_mutex);
+    worker_holding_mutex.Post();
+    // Wait until SignOut() is inside NotifyAuthStateListeners() holding
+    // listeners_mutex, then call current_user() while holding external_mutex.
+    probe.listener_entered.Wait();
+    worker_saw_valid_user = firebase_auth_->current_user().is_valid();
+  });
+
+  worker_holding_mutex.Wait();
+  firebase_auth_->SignOut();
+  worker.join();
+
+  firebase_auth_->RemoveAuthStateListener(&probe);
+
+  EXPECT_EQ(probe.notifications.load(std::memory_order_relaxed), 1);
+  EXPECT_FALSE(worker_saw_valid_user);
+  EXPECT_FALSE(firebase_auth_->current_user().is_valid());
+}
+
+// Verifies FnAuthGetCurrentToken returns the persisted user's ID token even
+// when called from another thread during LoadFinishTriggerListeners() ->
+// NotifyAuthStateListeners(), after persistent_cache_load_pending is cleared
+// and before NotifyIdTokenListeners() runs.
+TEST_F(AuthDesktopTest,
+       GetAuthTokenForRegistryReturnsPersistedTokenBeforeIdTokenListenersRun) {
+  ASSERT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+
+  // Populate UserView directly without triggering IdTokenListeners, then reset
+  // persistent_cache_load_pending to simulate startup right before
+  // LoadFinishTriggerListeners() runs.
+  SetupAuthDataForPersist(auth_data());
+  {
+    MutexLock lock(auth_data()->listeners_mutex);
+    auth_data()->persistent_cache_load_pending.store(true,
+                                                     std::memory_order_release);
+  }
+
+  struct StartupTokenProbeListener : public AuthStateListener {
+    Semaphore auth_listener_entered{0};
+    Semaphore token_read_done{0};
+    std::atomic<bool> armed{false};
+
+    void OnAuthStateChanged(Auth* /*auth*/) override {
+      if (!armed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+      }
+      // Persistent cache load flag is now false, but NotifyIdTokenListeners()
+      // has not run yet. Hold here until the worker reads the token.
+      auth_listener_entered.Post();
+      token_read_done.Wait();
+    }
+  };
+
+  StartupTokenProbeListener probe;
+  firebase_auth_->AddAuthStateListener(&probe);
+  probe.armed.store(true, std::memory_order_release);
+
+  id_token_listener.ExpectChanges(3);
+  auth_state_listener.ExpectChanges(3);
+
+  bool call_ok = false;
+  std::string observed_token;
+  std::thread worker([&]() {
+    probe.auth_listener_entered.Wait();
+    call_ok = firebase_app_->function_registry()->CallFunction(
+        ::firebase::internal::FnAuthGetCurrentToken, firebase_app_.get(),
+        /*args=*/nullptr, &observed_token);
+    probe.token_read_done.Post();
+  });
+
+  LoadFinishTriggerListeners(auth_data());
+  worker.join();
+  firebase_auth_->RemoveAuthStateListener(&probe);
+
+  EXPECT_TRUE(call_ok);
+  EXPECT_EQ(observed_token, "persist_token");
+
+  // Also verify cleared token after SignOut().
+  firebase_auth_->SignOut();
+  std::string signed_out_token = "stale";
+  EXPECT_TRUE(firebase_app_->function_registry()->CallFunction(
+      ::firebase::internal::FnAuthGetCurrentToken, firebase_app_.get(),
+      /*args=*/nullptr, &signed_out_token));
+  EXPECT_TRUE(signed_out_token.empty());
 }
 
 TEST_F(AuthDesktopTest, TestSignInWithProviderReturnsUnsupportedError) {
