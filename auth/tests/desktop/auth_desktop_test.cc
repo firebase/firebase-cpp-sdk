@@ -386,7 +386,7 @@ TEST_F(AuthDesktopTest, SignOutDoesNotDeadlockWithConcurrentCurrentUser) {
 // Verifies FnAuthGetCurrentToken returns the persisted user's ID token even
 // when called from another thread during LoadFinishTriggerListeners() ->
 // NotifyAuthStateListeners(), after persistent_cache_load_pending is cleared
-// and before NotifyIdTokenListeners() updates IdTokenRefreshListener.
+// and before NotifyIdTokenListeners() runs.
 TEST_F(AuthDesktopTest,
        GetAuthTokenForRegistryReturnsPersistedTokenBeforeIdTokenListenersRun) {
   ASSERT_FALSE(auth_data()->persistent_cache_load_pending.load(

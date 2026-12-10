@@ -124,32 +124,13 @@ IdTokenRefreshListener::IdTokenRefreshListener() : token_timestamp_(0) {}
 IdTokenRefreshListener::~IdTokenRefreshListener() {}
 
 void IdTokenRefreshListener::OnIdTokenChanged(Auth* auth) {
-  // Note:  Make sure to always make future_impl.mutex the innermost lock,
-  // to prevent deadlocks!
-  MutexLock lock(mutex_);
-  MutexLock future_lock(auth->auth_data_->future_impl.mutex());
   if (auth->current_user().is_valid()) {
-    ResetTokenRefreshCounter(auth->auth_data_);
-
-    // Retrieve id_token from auth_data
     {
-      UserView::Reader reader = UserView::GetReader(auth->auth_data_);
-      assert(reader.IsValid());
-      current_token_ = reader->id_token;
+      MutexLock lock(mutex_);
+      token_timestamp_ = internal::GetTimestampEpoch();
     }
-    token_timestamp_ = internal::GetTimestampEpoch();
-  } else {
-    current_token_ = "";
+    ResetTokenRefreshCounter(auth->auth_data_);
   }
-}
-
-std::string IdTokenRefreshListener::GetCurrentToken() {
-  std::string current_token;
-  {
-    MutexLock lock(mutex_);
-    current_token = current_token_;
-  }
-  return current_token;
 }
 
 uint64_t IdTokenRefreshListener::GetTokenTimestamp() {
