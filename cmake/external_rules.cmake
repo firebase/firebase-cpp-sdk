@@ -293,6 +293,23 @@ function(build_android_boringssl)
       "${PROJECT_BINARY_DIR}/external/src/boringssl_android-build")
   file(MAKE_DIRECTORY "${BORINGSSL_ANDROID_BINARY_DIR}")
 
+  set(_boringssl_android_api_level "")
+  if(DEFINED ANDROID_PLATFORM_LEVEL AND
+     NOT "${ANDROID_PLATFORM_LEVEL}" STREQUAL "")
+    set(_boringssl_android_api_level "${ANDROID_PLATFORM_LEVEL}")
+  elseif(DEFINED CMAKE_SYSTEM_VERSION AND
+         NOT "${CMAKE_SYSTEM_VERSION}" STREQUAL "")
+    set(_boringssl_android_api_level "${CMAKE_SYSTEM_VERSION}")
+  endif()
+  if(NOT "${_boringssl_android_api_level}" STREQUAL "" AND
+     _boringssl_android_api_level LESS 18)
+    message(FATAL_ERROR "Android BoringSSL requires ANDROID_PLATFORM >= "
+        "android-18 (for getauxval on armeabi-v7a); got "
+        "ANDROID_PLATFORM='${ANDROID_PLATFORM}' (API "
+        "${_boringssl_android_api_level}). Pass -DANDROID_PLATFORM=android-24 "
+        "to match Firebase's minSdkVersion 24.")
+  endif()
+
   # As in build_external_dependencies, drop the environment of the current
   # build so it cannot leak into the sub-build.
   if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
@@ -327,9 +344,20 @@ function(build_android_boringssl)
     RESULT_VARIABLE boringssl_configure_status
   )
   if(NOT boringssl_configure_status EQUAL 0)
+    set(_boringssl_log "")
+    if(EXISTS "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt")
+      file(READ "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt"
+          _boringssl_log)
+      string(LENGTH "${_boringssl_log}" _boringssl_log_len)
+      if(_boringssl_log_len GREATER 4096)
+        math(EXPR _boringssl_log_start "${_boringssl_log_len} - 4096")
+        string(SUBSTRING "${_boringssl_log}" ${_boringssl_log_start} 4096
+            _boringssl_log)
+      endif()
+    endif()
     message(FATAL_ERROR "Android BoringSSL configure failed "
         "(${boringssl_configure_status}). See "
-        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt")
+        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_config.txt\n${_boringssl_log}")
   endif()
 
   # Run the build in parallel if we know how.
@@ -347,9 +375,20 @@ function(build_android_boringssl)
     RESULT_VARIABLE boringssl_build_status
   )
   if(NOT boringssl_build_status EQUAL 0)
+    set(_boringssl_log "")
+    if(EXISTS "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt")
+      file(READ "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt"
+          _boringssl_log)
+      string(LENGTH "${_boringssl_log}" _boringssl_log_len)
+      if(_boringssl_log_len GREATER 4096)
+        math(EXPR _boringssl_log_start "${_boringssl_log_len} - 4096")
+        string(SUBSTRING "${_boringssl_log}" ${_boringssl_log_start} 4096
+            _boringssl_log)
+      endif()
+    endif()
     message(FATAL_ERROR "Android BoringSSL build failed "
         "(${boringssl_build_status}). See "
-        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt")
+        "${BORINGSSL_ANDROID_BINARY_DIR}/output_cmake_build.txt\n${_boringssl_log}")
   endif()
 
   set(BORINGSSL_ANDROID_SOURCE_DIR "${BORINGSSL_ANDROID_SOURCE_DIR}"
