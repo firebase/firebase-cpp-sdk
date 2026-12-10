@@ -18,8 +18,9 @@
 // `http_bridge.h`), the shared queueing code in `websocket_common.cc`, and the
 // platform backends (`websocket_curl.cc`, `websocket_apple.mm`).
 //
-// The shared code owns every queue. A backend only moves whole messages: it
-// takes them from `WebSocketOperation::PopOutgoing` and hands received ones to
+// The shared code owns every queue. A backend takes whole messages to send
+// from `WebSocketOperation::PopOutgoing`. It hands received message data to
+// `WebSocketOperation::PushReceivedData` as it arrives, or a whole message to
 // `WebSocketOperation::PushReceivedMessage`. Fragmentation on the wire,
 // answering pings, and keepalive pings are the backend's job.
 
@@ -67,13 +68,12 @@ enum WebSocketMessageType : int32_t {
 // Whole messages queued for sending. A send is refused while the queue holds
 // this much or more.
 inline constexpr size_t kMaxWebSocketSendQueueBytes = 1024 * 1024;
-// Received messages not yet handed to the caller. The backend stops reading
-// from the network at or above the first value and resumes at or below the
-// second.
+// Received message data not yet handed to the caller. The backend stops
+// reading from the network at or above the first value and resumes at or below
+// the second.
 inline constexpr size_t kMaxWebSocketReceiveQueueBytes = 4 * 1024 * 1024;
 inline constexpr size_t kLowWaterWebSocketReceiveBytes = 2 * 1024 * 1024;
-// Largest message that may be received. Outgoing messages are not capped.
-inline constexpr size_t kMaxWebSocketMessageBytes = 16 * 1024 * 1024;
+// Messages are not capped in size in either direction.
 // A backend sends a ping after this long without traffic in either direction.
 inline constexpr int kWebSocketKeepaliveSeconds = 45;
 // How long a backend waits for a pong (or any other frame) after sending a
@@ -88,7 +88,6 @@ inline constexpr int kWebSocketDestroyLingerSeconds = 2;
 
 // RFC 6455 section 7.4.1 status codes the transport produces itself.
 inline constexpr int32_t kWebSocketCloseNoStatus = 1005;
-inline constexpr int32_t kWebSocketCloseMessageTooBig = 1009;
 // Longest Close reason that fits a control frame next to the status code.
 inline constexpr size_t kMaxWebSocketCloseReasonBytes = 123;
 
@@ -104,6 +103,9 @@ inline constexpr int64_t kWebSocketReceiveBinary = 2;
 struct WebSocketMessage {
   WebSocketMessageType type = kWebSocketText;
   std::vector<uint8_t> data;
+  // Receive queue only: false when more data of the same message follows in
+  // later entries.
+  bool end_of_message = true;
 };
 
 // Shared state of one WebSocket, held by `std::shared_ptr` in the registry and
@@ -135,10 +137,16 @@ struct WebSocketOperation {
   // the server selected none.
   void MarkOpen(std::string_view negotiated_subprotocol);
 
-  // Queues one whole received message. Returns true when the receive queue is
-  // now at or above `kMaxWebSocketReceiveQueueBytes`: the backend must stop
-  // reading from the network until `on_receive_space_available` runs.
-  // Messages pushed after a failure, cancellation, or close are dropped.
+  // Queues received data of one message, in order. `end_of_message` marks the
+  // last piece; a piece may be empty. `type` is the type of the message and is
+  // the same for all of its pieces. Returns true when the receive queue is now
+  // at or above `kMaxWebSocketReceiveQueueBytes`: the backend must stop
+  // reading from the network until `on_receive_space_available` runs. Data
+  // pushed after a failure, cancellation, or close is dropped.
+  bool PushReceivedData(WebSocketMessageType type, const uint8_t* data,
+                        size_t size, bool end_of_message);
+
+  // Queues one whole received message. Same result as `PushReceivedData`.
   bool PushReceivedMessage(WebSocketMessageType type,
                            std::vector<uint8_t> data);
 
@@ -168,7 +176,7 @@ struct WebSocketOperation {
   // canceled.
   //   `on_outgoing_available`: `PopOutgoing` has something new.
   //   `on_receive_space_available`: the receive queue drained to the low-water
-  //       mark after `PushReceivedMessage` returned true.
+  //       mark after a push returned true.
   //   `on_cancel`: the socket was canceled; drop the transport at once without
   //       a closing handshake.
   //   `on_destroy_linger`: the handle was destroyed while whole messages or a
@@ -197,7 +205,7 @@ struct WebSocketOperation {
   int32_t local_close_code = 0;
   std::string local_close_reason;
 
-  // Receive side. `receive_offset` counts the bytes of the front message that
+  // Receive side. `receive_offset` counts the bytes of the front entry that
   // were already handed to the caller.
   std::deque<WebSocketMessage> receive_queue;
   size_t receive_offset = 0;

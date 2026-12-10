@@ -440,6 +440,60 @@ TEST(WebSocketCommonTest, ReceiveQueueBoundPausesAndResumesTheBackend) {
   WebSocketDestroyInternal(handle);
 }
 
+TEST(WebSocketCommonTest, ReceivedDataIsReadableBeforeTheMessageEnds) {
+  DrainEvents();
+  int64_t handle = CreateOpenSocket("ws://127.0.0.1:9/receive-stream");
+  auto ws = FindWebSocket(handle);
+  ASSERT_NE(ws, nullptr);
+  auto push = [&ws](const std::string& text, bool end_of_message) {
+    return ws->PushReceivedData(kWebSocketBinary,
+                                reinterpret_cast<const uint8_t*>(text.data()),
+                                text.size(), end_of_message);
+  };
+  const int64_t kBinary = kWebSocketReceiveBinary;
+  const int64_t kEnd = kWebSocketReceiveEndOfMessage;
+
+  // The first piece is readable although the message has not ended.
+  std::string got;
+  EXPECT_EQ(Receive(handle, 8, &got), kWebSocketReceiveWouldBlock);
+  EXPECT_FALSE(push("abc", false));
+  ExpectEvent(handle, kHttpEventWebSocketReceive);
+  EXPECT_EQ(Receive(handle, 8, &got), (int64_t{3} << 8) | kBinary);
+  EXPECT_EQ(got, "abc");
+
+  // An empty piece that does not end the message adds nothing.
+  EXPECT_EQ(Receive(handle, 8, &got), kWebSocketReceiveWouldBlock);
+  EXPECT_FALSE(push("", false));
+  ExpectNoEvent();
+
+  // One read takes consecutive pieces of a message and stops at its end.
+  EXPECT_FALSE(push("defgh", false));
+  ExpectEvent(handle, kHttpEventWebSocketReceive);
+  EXPECT_FALSE(push("ij", true));
+  EXPECT_FALSE(push("next", true));
+  EXPECT_EQ(Receive(handle, 6, &got), (int64_t{6} << 8) | kBinary);
+  EXPECT_EQ(Receive(handle, 6, &got), (int64_t{1} << 8) | kBinary | kEnd);
+  EXPECT_EQ(got, "abcdefghij");
+  got.clear();
+  EXPECT_EQ(Receive(handle, 6, &got), (int64_t{4} << 8) | kBinary | kEnd);
+  EXPECT_EQ(got, "next");
+
+  // An empty last piece ends the message.
+  got.clear();
+  EXPECT_FALSE(push("tail", false));
+  EXPECT_FALSE(push("", true));
+  EXPECT_EQ(Receive(handle, 4, &got), (int64_t{4} << 8) | kBinary);
+  EXPECT_EQ(Receive(handle, 4, &got), kBinary | kEnd);
+  EXPECT_EQ(got, "tail");
+  EXPECT_EQ(Receive(handle, 4, &got), kWebSocketReceiveWouldBlock);
+
+  // Pieces of one unfinished message count toward the queue bound.
+  const std::string half(kMaxWebSocketReceiveQueueBytes / 2, 'x');
+  EXPECT_FALSE(push(half, false));
+  EXPECT_TRUE(push(half, false));
+  WebSocketDestroyInternal(handle);
+}
+
 TEST(WebSocketCommonTest, PeerCloseIsReportedAfterQueuedMessages) {
   DrainEvents();
   int64_t handle = CreateOpenSocket("ws://127.0.0.1:9/peer-close");

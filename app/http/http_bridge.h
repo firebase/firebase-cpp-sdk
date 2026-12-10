@@ -175,7 +175,8 @@ int32_t WebSocketTrySendInternal(int64_t handle, int32_t message_type,
                                  void* data, int32_t length,
                                  bool end_of_message);
 
-// Copies up to `max_length` bytes of the oldest received message. Returns:
+// Copies up to `max_length` bytes of the oldest received message. Data of a
+// message can be returned before the rest of the message has arrived. Returns:
 //   `>= 0`  `(bytes_copied << 8) | flags`; flag bit 0 = this was the end of
 //           the message, bit 1 = the message is binary (otherwise text). An
 //           empty message gives zero bytes with bit 0 set.

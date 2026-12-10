@@ -204,7 +204,9 @@ std::string FromNSString(NSString* ns) {
                                            delegate:self
                                       delegateQueue:_queue];
   _task = [_session webSocketTaskWithRequest:_request];
-  _task.maximumMessageSize = static_cast<NSInteger>(firebase::http::kMaxWebSocketMessageBytes);
+  // NSURLSession fails a receive above `maximumMessageSize`, 1 MiB unless
+  // raised. Received messages are not capped on any platform.
+  _task.maximumMessageSize = NSIntegerMax;
   [_task resume];
 }
 

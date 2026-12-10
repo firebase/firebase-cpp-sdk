@@ -896,39 +896,75 @@ TEST(WebSocketCurlTest, OneMebibyteEchoArrivesIntact) {
   WebSocketDestroyInternal(handle);
 }
 
-TEST(WebSocketCurlTest, ServerMessageOver16MiBClosesWith1009) {
+TEST(WebSocketCurlTest, ServerMessageLargerThanReceiveQueueStreamsThrough) {
   BlockingEventDemux demux;
   demux.DrainStale();
 
-  Mailbox<int> close_codes;
+  // One 24 MiB message: six times the receive queue.
+  constexpr size_t kSize = 24 * 1024 * 1024;
   WebSocketTestServer server([&](ServerConnection& connection) {
     if (!connection.ReadRequestAndAccept()) {
       return;
     }
-    // Announce one byte more than the limit and start sending it.
-    SendAll(connection.fd(),
-            FrameHeader(kOpBinary, kMaxWebSocketMessageBytes + 1, true) +
-                std::string(4096, 'x'));
-    while (auto frame = connection.ReadFrame()) {
-      if (frame->opcode == kOpClose) {
-        close_codes.Put(frame->CloseCode());
-        return;
-      }
+    if (!SendAll(connection.fd(), FrameHeader(kOpBinary, kSize, true) +
+                                      PatternBytes(0, kSize))) {
+      return;
     }
+    connection.WaitForPeerClose(5000);
   });
 
-  // The frame can arrive together with the handshake response, so the socket
-  // may fail before the caller sees it open.
-  int64_t handle = Connect(server.Url("/too-big"));
-  Received received = ReceiveMessage(&demux, handle);
-  EXPECT_EQ(received.status, kWebSocketReceiveError);
-  EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
-  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorOther);
-  EXPECT_NE(WebSocketGetErrorInternal(handle).find("16 MiB"),
-            std::string::npos);
+  int64_t handle = Connect(server.Url("/huge"));
+  ASSERT_TRUE(WaitOpen(&demux, handle));
+  auto ws = FindWebSocket(handle);
+  ASSERT_NE(ws, nullptr);
+  auto buffered_bytes = [&ws]() {
+    std::lock_guard<std::mutex> lock(ws->mutex);
+    return ws->receive_queue_bytes;
+  };
 
-  EXPECT_EQ(close_codes.Take(),
-            std::optional<int>(kWebSocketCloseMessageTooBig));
+  // Read nothing. The start of the message fills the receive queue and the
+  // backend then stops taking bytes from the socket.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (buffered_bytes() < kMaxWebSocketReceiveQueueBytes &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GE(buffered_bytes(), kMaxWebSocketReceiveQueueBytes);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // What arrived with the piece that reached the bound is still queued.
+  constexpr size_t kBufferedLimit =
+      kMaxWebSocketReceiveQueueBytes + 1024 * 1024;
+  EXPECT_LE(buffered_bytes(), kBufferedLimit);
+
+  // Reading resumes the transfer; the whole message arrives intact and never
+  // holds more than the bound.
+  std::vector<char> buffer(64 * 1024);
+  size_t received = 0;
+  size_t max_buffered = 0;
+  bool intact = true;
+  bool ended = false;
+  while (!ended) {
+    max_buffered = (std::max)(max_buffered, buffered_bytes());
+    int64_t result = WebSocketTryReceiveInternal(
+        handle, buffer.data(), static_cast<int32_t>(buffer.size()));
+    if (result == kWebSocketReceiveWouldBlock) {
+      ASSERT_TRUE(demux.WaitFor(handle, kHttpEventWebSocketReceive, 15000))
+          << "stalled after " << received << " bytes";
+      continue;
+    }
+    ASSERT_GE(result, 0) << "after " << received << " bytes";
+    EXPECT_NE(result & kWebSocketReceiveBinary, 0);
+    const size_t count = static_cast<size_t>(result >> 8);
+    intact = intact && std::string_view(buffer.data(), count) ==
+                           PatternBytes(received, count);
+    received += count;
+    ended = (result & kWebSocketReceiveEndOfMessage) != 0;
+    ASSERT_LE(received, kSize);
+  }
+  EXPECT_TRUE(intact);
+  EXPECT_EQ(received, kSize);
+  EXPECT_LE(max_buffered, kBufferedLimit);
   WebSocketDestroyInternal(handle);
 }
 
@@ -1313,7 +1349,7 @@ TEST(WebSocketCurlTest, ReceiveBackpressureBoundsBufferedBytes) {
     std::lock_guard<std::mutex> lock(ws->mutex);
     return ws->receive_queue_bytes;
   };
-  // The message that reaches the bound is still queued whole.
+  // What arrived with the piece that reached the bound is still queued.
   constexpr size_t kBufferedLimit =
       kMaxWebSocketReceiveQueueBytes + kMessageSize;
   EXPECT_LE(buffered_bytes(), kBufferedLimit);

@@ -202,29 +202,55 @@ void WebSocketOperation::MarkOpen(std::string_view subprotocol) {
   events.Post(id);
 }
 
-bool WebSocketOperation::PushReceivedMessage(WebSocketMessageType type,
-                                             std::vector<uint8_t> data) {
+namespace {
+
+// Appends `piece` to the receive queue of `ws`. Returns true when the queue is
+// now at or above its bound.
+bool QueueReceived(WebSocketOperation* ws, WebSocketMessage piece) {
   PendingEvents events;
   bool full = false;
   {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (IsFinished(*this) || peer_closed || destroyed) {
+    std::lock_guard<std::mutex> lock(ws->mutex);
+    if (IsFinished(*ws) || ws->peer_closed || ws->destroyed) {
       return false;
     }
-    receive_queue_bytes += data.size();
-    WebSocketMessage message;
-    message.type = type;
-    message.data = std::move(data);
-    receive_queue.push_back(std::move(message));
-    full = receive_queue_bytes >= kMaxWebSocketReceiveQueueBytes;
+    ws->receive_queue_bytes += piece.data.size();
+    ws->receive_queue.push_back(std::move(piece));
+    full = ws->receive_queue_bytes >= kMaxWebSocketReceiveQueueBytes;
     if (full) {
-      receive_backend_paused = true;
+      ws->receive_backend_paused = true;
     }
-    events.receive = receive_armed;
-    receive_armed = false;
+    events.receive = ws->receive_armed;
+    ws->receive_armed = false;
   }
-  events.Post(id);
+  events.Post(ws->id);
   return full;
+}
+
+}  // namespace
+
+bool WebSocketOperation::PushReceivedData(WebSocketMessageType type,
+                                          const uint8_t* data, size_t size,
+                                          bool end_of_message) {
+  // An empty piece that does not end the message carries nothing.
+  if (size == 0 && !end_of_message) {
+    return false;
+  }
+  WebSocketMessage piece;
+  piece.type = type;
+  if (size > 0) {
+    piece.data.assign(data, data + size);
+  }
+  piece.end_of_message = end_of_message;
+  return QueueReceived(this, std::move(piece));
+}
+
+bool WebSocketOperation::PushReceivedMessage(WebSocketMessageType type,
+                                             std::vector<uint8_t> data) {
+  WebSocketMessage message;
+  message.type = type;
+  message.data = std::move(data);
+  return QueueReceived(this, std::move(message));
 }
 
 void WebSocketOperation::MarkPeerClosed(int32_t code, std::string_view reason) {
@@ -529,22 +555,39 @@ int64_t WebSocketTryReceiveInternal(int64_t handle, void* dest,
       return http::kWebSocketReceiveWouldBlock;
     }
 
-    http::WebSocketMessage& front = ws->receive_queue.front();
-    size_t copied = (std::min)(static_cast<size_t>(max_length),
-                               front.data.size() - ws->receive_offset);
-    if (copied > 0) {
-      std::memcpy(dest, front.data.data() + ws->receive_offset, copied);
-    }
-    ws->receive_offset += copied;
-    ws->receive_queue_bytes -= copied;
-    result = static_cast<int64_t>(copied) << 8;
-    if (front.type == http::kWebSocketBinary) {
-      result |= http::kWebSocketReceiveBinary;
-    }
-    if (ws->receive_offset == front.data.size()) {
-      result |= http::kWebSocketReceiveEndOfMessage;
+    // Copy from consecutive entries of the front message until `dest` is
+    // full, the message ends, or nothing more of it has arrived.
+    const size_t capacity = static_cast<size_t>(max_length);
+    const http::WebSocketMessageType type = ws->receive_queue.front().type;
+    size_t copied = 0;
+    bool end_of_message = false;
+    while (!ws->receive_queue.empty()) {
+      http::WebSocketMessage& front = ws->receive_queue.front();
+      size_t count =
+          (std::min)(capacity - copied, front.data.size() - ws->receive_offset);
+      if (count > 0) {
+        std::memcpy(static_cast<uint8_t*>(dest) + copied,
+                    front.data.data() + ws->receive_offset, count);
+      }
+      ws->receive_offset += count;
+      copied += count;
+      if (ws->receive_offset < front.data.size()) {
+        break;
+      }
+      end_of_message = front.end_of_message;
       ws->receive_queue.pop_front();
       ws->receive_offset = 0;
+      if (end_of_message || copied == capacity) {
+        break;
+      }
+    }
+    ws->receive_queue_bytes -= copied;
+    result = static_cast<int64_t>(copied) << 8;
+    if (type == http::kWebSocketBinary) {
+      result |= http::kWebSocketReceiveBinary;
+    }
+    if (end_of_message) {
+      result |= http::kWebSocketReceiveEndOfMessage;
     }
     if (ws->receive_backend_paused &&
         ws->receive_queue_bytes <= http::kLowWaterWebSocketReceiveBytes) {
