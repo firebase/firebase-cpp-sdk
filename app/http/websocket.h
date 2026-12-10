@@ -73,7 +73,12 @@ inline constexpr size_t kMaxWebSocketSendQueueBytes = 1024 * 1024;
 // the second.
 inline constexpr size_t kMaxWebSocketReceiveQueueBytes = 4 * 1024 * 1024;
 inline constexpr size_t kLowWaterWebSocketReceiveBytes = 2 * 1024 * 1024;
-// Messages are not capped in size in either direction.
+// Largest message that may be received, on every backend. Outgoing messages
+// are not capped. NSURLSessionWebSocketTask only delivers whole messages and
+// fails a receive above its `maximumMessageSize` (1 MiB unless raised), so
+// that backend needs a bound. The curl backend enforces the same one so that
+// behaviour does not depend on the platform.
+inline constexpr size_t kMaxWebSocketMessageBytes = 16 * 1024 * 1024;
 // A backend sends a ping after this long without traffic in either direction.
 inline constexpr int kWebSocketKeepaliveSeconds = 45;
 // How long a backend waits for a pong (or any other frame) after sending a
@@ -88,6 +93,7 @@ inline constexpr int kWebSocketDestroyLingerSeconds = 2;
 
 // RFC 6455 section 7.4.1 status codes the transport produces itself.
 inline constexpr int32_t kWebSocketCloseNoStatus = 1005;
+inline constexpr int32_t kWebSocketCloseMessageTooBig = 1009;
 // Longest Close reason that fits a control frame next to the status code.
 inline constexpr size_t kMaxWebSocketCloseReasonBytes = 123;
 

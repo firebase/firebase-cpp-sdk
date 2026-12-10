@@ -900,8 +900,8 @@ TEST(WebSocketCurlTest, ServerMessageLargerThanReceiveQueueStreamsThrough) {
   BlockingEventDemux demux;
   demux.DrainStale();
 
-  // One 24 MiB message: six times the receive queue.
-  constexpr size_t kSize = 24 * 1024 * 1024;
+  // One 12 MiB message: three times the receive queue, under the limit.
+  constexpr size_t kSize = 12 * 1024 * 1024;
   WebSocketTestServer server([&](ServerConnection& connection) {
     if (!connection.ReadRequestAndAccept()) {
       return;
@@ -965,6 +965,44 @@ TEST(WebSocketCurlTest, ServerMessageLargerThanReceiveQueueStreamsThrough) {
   EXPECT_TRUE(intact);
   EXPECT_EQ(received, kSize);
   EXPECT_LE(max_buffered, kBufferedLimit);
+  WebSocketDestroyInternal(handle);
+}
+
+TEST(WebSocketCurlTest, ServerMessageOver16MiBClosesWith1009) {
+  BlockingEventDemux demux;
+  demux.DrainStale();
+
+  Mailbox<int> close_codes;
+  WebSocketTestServer server([&](ServerConnection& connection) {
+    if (!connection.ReadRequestAndAccept()) {
+      return;
+    }
+    // Announce one byte more than the limit and start sending it.
+    SendAll(connection.fd(),
+            FrameHeader(kOpBinary, kMaxWebSocketMessageBytes + 1, true) +
+                std::string(4096, 'x'));
+    while (auto frame = connection.ReadFrame()) {
+      if (frame->opcode == kOpClose) {
+        close_codes.Put(frame->CloseCode());
+        return;
+      }
+    }
+  });
+
+  // The frame can arrive together with the handshake response, so the socket
+  // may fail before the caller sees it open. None of the message is handed
+  // over.
+  int64_t handle = Connect(server.Url("/too-big"));
+  Received received = ReceiveMessage(&demux, handle);
+  EXPECT_EQ(received.status, kWebSocketReceiveError);
+  EXPECT_TRUE(received.data.empty());
+  EXPECT_EQ(WebSocketGetStateInternal(handle), kWebSocketAborted);
+  EXPECT_EQ(WebSocketGetErrorClassInternal(handle), kHttpErrorOther);
+  EXPECT_NE(WebSocketGetErrorInternal(handle).find("16 MiB"),
+            std::string::npos);
+
+  EXPECT_EQ(close_codes.Take(),
+            std::optional<int>(kWebSocketCloseMessageTooBig));
   WebSocketDestroyInternal(handle);
 }
 

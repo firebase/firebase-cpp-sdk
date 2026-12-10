@@ -206,20 +206,22 @@ struct CurlWebSocket {
 
   // Receiving. `frame_received` counts the payload bytes seen of the frame
   // that is arriving. Message data goes to the receive queue as it arrives;
-  // `message_active` and `message_type` describe the message it belongs to.
-  // `control` collects the payload of one control frame.
+  // `message_active` and `message_type` describe the message it belongs to
+  // and `message_bytes` counts the length of its frames so far. `control`
+  // collects the payload of one control frame.
   bool receive_paused = false;
   bool receive_blocked = false;
   bool wants_receive = false;
   curl_off_t frame_received = 0;
   bool message_active = false;
   WebSocketMessageType message_type = kWebSocketText;
+  uint64_t message_bytes = 0;
   std::vector<uint8_t> control;
   bool peer_closed = false;
   bool discard_input = false;
 
-  // Sending. `control_out` holds pongs and keepalive pings; `out` is the
-  // frame being handed to libcurl.
+  // Sending. `control_out` holds pongs, keepalive pings, and a Close sent
+  // after a protocol failure; `out` is the frame being handed to libcurl.
   bool send_paused = false;
   bool wants_send = false;
   std::deque<OutgoingFrame> control_out;
@@ -228,6 +230,9 @@ struct CurlWebSocket {
   bool out_active = false;
   bool close_sent = false;
 
+  // Set after a protocol failure was reported: the socket only lingers to
+  // deliver its Close frame.
+  bool failing = false;
   // Set when the handle was destroyed while outgoing messages or a Close were
   // still queued; the backend flushes them and waits briefly for peer Close.
   bool lingering = false;
@@ -316,6 +321,22 @@ size_t OnWebSocketHeader(char* buffer, size_t size, size_t nitems,
   return total;
 }
 
+// A message larger than the limit is arriving: report the failure now and
+// linger only to tell the peer why.
+void FailMessageTooBig(CurlWebSocket* t) {
+  t->discard_input = true;
+  t->message_active = false;
+  t->control_out.clear();
+  t->control_out.push_back(
+      {CURLWS_CLOSE,
+       EncodeClosePayload(kWebSocketCloseMessageTooBig, "Message too big")});
+  t->failing = true;
+  t->wants_send = true;
+  StartCloseGrace(t);
+  t->ws->MarkFailed("Received a WebSocket message larger than 16 MiB.",
+                    kHttpErrorOther);
+}
+
 void HandlePeerClose(CurlWebSocket* t) {
   int32_t code = kWebSocketCloseNoStatus;
   std::string_view reason;
@@ -356,17 +377,29 @@ size_t OnWebSocketWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
   const bool frame_start = t->frame_received == 0;
   const bool is_data = (meta->flags & (CURLWS_TEXT | CURLWS_BINARY)) != 0;
 
+  if (is_data && frame_start) {
+    if (!t->message_active) {
+      t->message_active = true;
+      t->message_type =
+          (meta->flags & CURLWS_BINARY) ? kWebSocketBinary : kWebSocketText;
+      t->message_bytes = 0;
+    }
+    // The frame header gives the length, so a message over the limit is
+    // refused before any of the frame that crosses it is handed over.
+    if (static_cast<uint64_t>(frame_length) >
+        kMaxWebSocketMessageBytes - t->message_bytes) {
+      FailMessageTooBig(t);
+      return total;
+    }
+    t->message_bytes += static_cast<uint64_t>(frame_length);
+  }
+
   t->frame_received += static_cast<curl_off_t>(total);
   const bool frame_done = t->frame_received >= frame_length;
 
   if (is_data) {
-    if (frame_start && !t->message_active) {
-      t->message_active = true;
-      t->message_type =
-          (meta->flags & CURLWS_BINARY) ? kWebSocketBinary : kWebSocketText;
-    }
-    // Hand the data over as it arrives, so that a message of any size only
-    // ever holds the receive queue's bound in memory.
+    // Hand the data over as it arrives, so that a large message only ever
+    // holds the receive queue's bound in memory.
     const bool end_of_message = frame_done && (meta->flags & CURLWS_CONT) == 0;
     if (end_of_message) {
       t->message_active = false;
@@ -411,7 +444,7 @@ bool NextOutgoingFrame(CurlWebSocket* t) {
     t->control_out.pop_front();
     return true;
   }
-  if (!t->open) {
+  if (t->failing || !t->open) {
     return false;
   }
   WebSocketOperation::Outgoing next = t->ws->PopOutgoing();
@@ -464,7 +497,7 @@ size_t OnWebSocketRead(char* buffer, size_t size, size_t nitems,
       t->close_sent = true;
       t->awaiting_pong = false;
       t->control_out.clear();
-      if (t->peer_closed) {
+      if (t->peer_closed || t->failing) {
         StartCloseGrace(t);
       } else {
         TightenCloseDeadline(t, t->lingering ? WebSocketDestroyLingerTimeout()
@@ -660,6 +693,9 @@ class CurlWebSocketEngine {
 
   // Reports how a finished transfer ended.
   static void Complete(const CurlWebSocket& t, CURLcode result) {
+    if (t.failing) {
+      return;  // Already reported.
+    }
     if (t.peer_closed) {
       t.ws->MarkClosed();
       return;
