@@ -618,6 +618,17 @@ code.
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
+    - General: Fixed a crash at process exit when an `App` or Firebase product
+      instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Functions`,
+      `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or `UMP`) is
+      owned by a static object (for example a static `std::unique_ptr`) and
+      destroyed after the SDK's own globals. An `AppCheck` instance must still
+      not be deleted after its `App`.
+      ([#110](https://github.com/firebase/firebase-cpp-sdk/issues/110))
+    - App Check (iOS): Fixed `AppCheck` always binding to the default `FIRApp`
+      (which crashed when creating a named `App` without a default app
+      configured) and scoped token-change notifications to each `App`'s
+      `FIRAppCheck` instance.
     - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
       uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
       default member initializers to `ConfigInfo`, captured throttle end times
@@ -642,6 +653,10 @@ code.
       never passed to a storage operation.
     - App Check (Desktop): Fixed requests from any `App` other than the first
       one created being sent without an App Check token.
+    - Installations: Fixed a crash when an `Installations` object is used
+      after its `App` has been destroyed. Its methods now return an invalid
+      `Future` in that state, and `Installations::GetInstance()` on a newly
+      created `App` returns a new instance instead of the stale one.
 
 ### 14.2.0
 - Changes
