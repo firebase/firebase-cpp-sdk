@@ -123,8 +123,7 @@ Common system library dependencies for desktop:
 *   **macOS**: Common dependencies include `pthread` (system library) and
     frameworks like `CoreFoundation`, `Foundation`, `Security`, and
     `SystemConfiguration`.
-*   **Linux**: Common dependencies include `pthread` (system library). When
-    using GCC 5+, define `-D_GLIBCXX_USE_CXX11_ABI=0`.
+*   **Linux**: Common dependencies include `pthread` (system library).
 
 On all desktop platforms, building with -DFIREBASE_USE_BORINGSSL=YES can help
 bypass any OpenSSL dependency issues.

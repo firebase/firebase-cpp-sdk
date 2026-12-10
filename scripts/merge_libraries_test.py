@@ -33,7 +33,7 @@ class MergeLibrariesTest(absltest.TestCase):
   def setUp(self):
     if not os.path.exists(_TEST_FILE):
       logging.info("Compiling merge_libraries_test_file.cc")
-      subprocess.run(['g++', '-O2', '-std=c++11', '-c', 'scripts/merge_libraries_test_file.cc', '-o', 'test_file.o'])
+      subprocess.run(['g++', '-O2', '-std=c++17', '-c', 'scripts/merge_libraries_test_file.cc', '-o', 'test_file.o'])
       subprocess.run([FLAGS.binutils_ar_cmd, 'rcs', _TEST_FILE, 'test_file.o'])
       warnings.filterwarnings("ignore", category=ResourceWarning)
 
