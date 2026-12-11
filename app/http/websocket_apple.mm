@@ -421,7 +421,7 @@ bool IsMessageTooBigError(NSError* error) {
   if (error != nil || message == nil) {
     // Nothing more to read.
     _receiveEnded = true;
-    if (!_peerCloseReceived && IsMessageTooBigError(error)) {
+    if (!_peerCloseReceived && firebase::http::IsMessageTooBigError(error)) {
       [self failMessageTooBig];
       return;
     }
@@ -724,7 +724,7 @@ bool IsMessageTooBigError(NSError* error) {
     // The task ended because of our Close; the earlier error is why the
     // connection was lost.
     [self failWithMessage:_transportErrorMessage errorClass:_transportErrorClass];
-  } else if (IsMessageTooBigError(_completionError)) {
+  } else if (firebase::http::IsMessageTooBigError(_completionError)) {
     [self failMessageTooBig];
   } else if (_completionError != nil) {
     std::string message = firebase::http::FromNSString(_completionError.localizedDescription);
