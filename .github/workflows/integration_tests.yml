@@ -377,7 +377,11 @@ jobs:
           if [[ -n "${GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK}" ]]; then
             # Building integration tests against a packaged SDK.
             mkdir downloaded_sdk
-            unzip -q firebase_cpp_sdk.zip -d downloaded_sdk/
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              7z x -y -bso0 -bsp0 firebase_cpp_sdk.zip -odownloaded_sdk
+            else
+              unzip -q firebase_cpp_sdk.zip -d downloaded_sdk/
+            fi
             additional_flags+=(--packaged_sdk downloaded_sdk/firebase_cpp_sdk)
           else
             # Building integration tests against the SDK source.
@@ -553,9 +557,11 @@ jobs:
           if [[ -n "${GITHUB_EVENT_INPUTS_TEST_PACKAGED_SDK}" ]]; then
             # Building integration tests against a packaged SDK.
             mkdir downloaded_sdk
-            cd downloaded_sdk
-            unzip -q ../firebase_cpp_sdk.zip
-            cd ..
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              7z x -y -bso0 -bsp0 firebase_cpp_sdk.zip -odownloaded_sdk
+            else
+              unzip -q firebase_cpp_sdk.zip -d downloaded_sdk/
+            fi
             additional_flags+=(--packaged_sdk downloaded_sdk/firebase_cpp_sdk)
           fi
           CLEAN_APIS=$(echo ${NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS} | tr -d "'" | tr -d "\"")
