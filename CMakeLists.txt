@@ -74,6 +74,9 @@ option(FIREBASE_USE_BORINGSSL
        "Build against BoringSSL instead of using your system's OpenSSL." OFF)
 option(FIREBASE_USE_LINUX_CXX11_ABI
        "Build Linux SDK using the C++11 ABI instead of the legacy ABI." OFF)
+option(FIREBASE_ANDROID_HTTP_CURL
+       "Build the native HTTP transport (app/http) for Android. Downloads and builds libcurl and BoringSSL."
+       OFF)
 
 # This should only be enabled by the GitHub Action build script.
 option(FIREBASE_GITHUB_ACTION_BUILD
@@ -438,8 +441,50 @@ if((FIREBASE_INCLUDE_DATABASE AND DESKTOP) AND NOT FIREBASE_INCLUDE_FIRESTORE)
   add_external_library(leveldb)
 endif()
 
-# Some of the external libraries are not used for mobile.
-if(DESKTOP)
+# The Android native HTTP transport (app/http, built only with
+# FIREBASE_ANDROID_HTTP_CURL) uses libcurl with a BoringSSL of its own, both
+# linked statically. They are built with firebase_app, so there is nothing to
+# do when reusing a prior Gradle build of it.
+if(ANDROID AND FIREBASE_ANDROID_HTTP_CURL AND
+   NOT FIREBASE_CPP_USE_PRIOR_GRADLE_BUILD)
+  set(firebase_build_android_curl ON)
+  message(STATUS "Building BoringSSL for the Android HTTP transport...")
+  build_android_boringssl()
+  message(STATUS "Build of BoringSSL for the Android HTTP transport complete.")
+
+  # Make libcurl's find_package(OpenSSL) resolve to that BoringSSL.
+  set(OPENSSL_INCLUDE_DIR ${BORINGSSL_ANDROID_SOURCE_DIR}/include
+      CACHE PATH "" FORCE)
+  set(OPENSSL_SSL_LIBRARY ${BORINGSSL_ANDROID_BINARY_DIR}/libssl.a
+      CACHE FILEPATH "" FORCE)
+  set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_ANDROID_BINARY_DIR}/libcrypto.a
+      CACHE FILEPATH "" FORCE)
+  add_library(OpenSSL::Crypto STATIC IMPORTED GLOBAL)
+  set_target_properties(OpenSSL::Crypto PROPERTIES
+    IMPORTED_LOCATION "${OPENSSL_CRYPTO_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+  )
+  add_library(OpenSSL::SSL STATIC IMPORTED GLOBAL)
+  set_target_properties(OpenSSL::SSL PROPERTIES
+    IMPORTED_LOCATION "${OPENSSL_SSL_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+    INTERFACE_LINK_LIBRARIES OpenSSL::Crypto
+  )
+
+  # libcurl detects SSL_set0_wbio() by linking a C program against libssl.
+  # BoringSSL's libssl is C++, so that check fails for want of a C++ runtime
+  # rather than of the function. libcurl would add one to the check, and to
+  # everything linking libcurl, if OPENSSL_USE_STATIC_LIBS were set, but which
+  # C++ runtime to link is the final Android library's choice (ANDROID_STL).
+  # BoringSSL has the function, so state the result instead.
+  set(HAVE_SSL_SET0_WBIO 1)
+else()
+  set(firebase_build_android_curl OFF)
+endif()
+
+# libcurl is used on desktop and by the Android HTTP transport, with the same
+# configuration. The other external libraries here are not used for mobile.
+if(DESKTOP OR firebase_build_android_curl)
   # Configure libcurl before adding its subdirectory.
   # Note: curl 8.23.0 requires CMake >= 3.18 (CMP0077=NEW), so plain set() of
   # normal variables overrides curl's option() defaults without polluting the
@@ -544,12 +589,21 @@ if(DESKTOP)
     endif()
   endif()
 
+  if(ANDROID)
+    # Compile libcurl's public API with hidden visibility as well (its internal
+    # symbols already are), so the shared library the transport is linked into
+    # does not export it.
+    target_compile_definitions(libcurl_static PRIVATE CURL_STATICLIB)
+  endif()
+
   # Clean up generic normal variables set specifically for curl so they do not
   # leak into subsequent add_subdirectory() calls (zlib, firestore, etc.).
   unset(BUILD_STATIC_LIBS)
   unset(BUILD_EXAMPLES)
 
-  add_external_library(zlib)
+  if(DESKTOP)
+    add_external_library(zlib)
+  endif()
 endif()
 
 if(DESKTOP AND NOT CMAKE_CROSSCOMPILING)
