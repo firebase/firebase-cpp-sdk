@@ -46,8 +46,6 @@ using callback::NewCallback;
 namespace database {
 namespace internal {
 
-Mutex g_database_reference_constructor_mutex;  // NOLINT
-
 namespace {
 
 struct AppPersistenceState {

@@ -29,7 +29,7 @@ else
         sleep 30
     done
     set -e
-    unzip -q Strings.zip && rm -f Strings.zip
+    7z x -y -bso0 -bsp0 Strings.zip && rm -f Strings.zip
 fi
 
 if [[ -z $(which cmake) ]]; then
@@ -41,17 +41,11 @@ if [[ -z $(which python3) ]]; then
     echo "Error, python3 is not installed or is not in the PATH."
     exit 1
 else
-    updated_pip=0
     if ! $(echo "import absl"$'\n' | python3 - 2> /dev/null); then
       echo "Installing python packages."
+      script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
       set -x
-      # On Windows bash shell, sudo doesn't exist
-      if [[ $(uname) == "Linux" ]] || [[ $(uname) == "Darwin" ]]; then
-        sudo python3 -m pip install --upgrade pip
-      else
-        python3 -m pip install  --upgrade pip
-      fi
-      pip3 install absl-py
+      python3 -m pip install --require-hashes -r "${script_dir}/../requirements.txt"
       set +x
     fi
 fi
@@ -84,7 +78,11 @@ if [[ -z "${NDK_ROOT}" || -z $(grep "Pkg\.Revision = 23\." "${NDK_ROOT}/source.p
                 sleep 30
             done
             set -e
-            (cd /tmp && unzip -oq android-ndk-r23b.zip && rm -f android-ndk-r23b.zip)
+            if [[ "${platform}" == "windows" ]]; then
+                (cd /tmp && 7z x -y -bso0 -bsp0 android-ndk-r23b.zip && rm -f android-ndk-r23b.zip)
+            else
+                (cd /tmp && unzip -oq android-ndk-r23b.zip && rm -f android-ndk-r23b.zip)
+            fi
             echo "NDK r23b has been downloaded into /tmp/android-ndk-r23b"
     fi
 fi
