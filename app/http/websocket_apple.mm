@@ -18,6 +18,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,18 @@ std::string FromNSString(NSString* ns) {
   }
   const char* utf8 = [ns UTF8String];
   return utf8 != nullptr ? std::string(utf8) : std::string();
+}
+
+// Whether `error`, or an error it wraps, is POSIX EMSGSIZE: what a receive is
+// expected to fail with when a message exceeds `maximumMessageSize`.
+bool IsMessageTooBigError(NSError* error) {
+  for (int depth = 0; error != nil && depth < 6; ++depth) {
+    if ([error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == EMSGSIZE) {
+      return true;
+    }
+    error = error.userInfo[NSUnderlyingErrorKey];
+  }
+  return false;
 }
 
 }  // namespace
@@ -225,6 +238,15 @@ std::string FromNSString(NSString* ns) {
              errorClass:(firebase::http::HttpErrorClass)errorClass {
   _ws->MarkFailed(message, errorClass);
   [self teardown];
+}
+
+// A message above the limit arrived: report the same failure as the curl
+// backend and ask the task to tell the peer why.
+- (void)failMessageTooBig {
+  [_task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeMessageTooBig
+                      reason:[@"Message too big" dataUsingEncoding:NSUTF8StringEncoding]];
+  [self failWithMessage:firebase::http::kWebSocketMessageTooBigError
+             errorClass:firebase::http::kHttpErrorOther];
 }
 
 // The socket is closed once the peer's Close was reported and the task has
@@ -399,6 +421,10 @@ std::string FromNSString(NSString* ns) {
   if (error != nil || message == nil) {
     // Nothing more to read.
     _receiveEnded = true;
+    if (!_peerCloseReceived && IsMessageTooBigError(error)) {
+      [self failMessageTooBig];
+      return;
+    }
     if (_taskCompleted) {
       // The task ended while this receive was outstanding.
       [self finishCompletedTask];
@@ -698,6 +724,8 @@ std::string FromNSString(NSString* ns) {
     // The task ended because of our Close; the earlier error is why the
     // connection was lost.
     [self failWithMessage:_transportErrorMessage errorClass:_transportErrorClass];
+  } else if (IsMessageTooBigError(_completionError)) {
+    [self failMessageTooBig];
   } else if (_completionError != nil) {
     std::string message = firebase::http::FromNSString(_completionError.localizedDescription);
     [self failWithMessage:message errorClass:firebase::http::ClassifyNSError(_completionError)];

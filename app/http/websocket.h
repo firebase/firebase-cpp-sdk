@@ -79,6 +79,10 @@ inline constexpr size_t kLowWaterWebSocketReceiveBytes = 2 * 1024 * 1024;
 // that backend needs a bound. The curl backend enforces the same one so that
 // behaviour does not depend on the platform.
 inline constexpr size_t kMaxWebSocketMessageBytes = 16 * 1024 * 1024;
+// The error every backend reports, with `kHttpErrorOther`, when a larger
+// message arrives.
+inline constexpr char kWebSocketMessageTooBigError[] =
+    "Received a WebSocket message larger than 16 MiB.";
 // A backend sends a ping after this long without traffic in either direction.
 inline constexpr int kWebSocketKeepaliveSeconds = 45;
 // How long a backend waits for a pong (or any other frame) after sending a

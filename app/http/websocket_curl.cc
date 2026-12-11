@@ -333,8 +333,7 @@ void FailMessageTooBig(CurlWebSocket* t) {
   t->failing = true;
   t->wants_send = true;
   StartCloseGrace(t);
-  t->ws->MarkFailed("Received a WebSocket message larger than 16 MiB.",
-                    kHttpErrorOther);
+  t->ws->MarkFailed(kWebSocketMessageTooBigError, kHttpErrorOther);
 }
 
 void HandlePeerClose(CurlWebSocket* t) {
