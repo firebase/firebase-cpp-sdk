@@ -39,6 +39,7 @@ import requests
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
 import pickle
 
@@ -324,6 +325,55 @@ def create_notes(text, debug=False):
   return final_text
 
 
+_LOG_DOWNLOAD_RETRIES = 4
+_LOG_DOWNLOAD_BACKOFF_SECONDS = 2
+_LOG_DOWNLOAD_TIMEOUT = (10, 60)
+_RETRYABLE_HTTP_STATUSES = (403, 429, 500, 502, 503, 504)
+
+
+def download_logs_zip(logs_url,
+                      token,
+                      retries=_LOG_DOWNLOAD_RETRIES,
+                      backoff_seconds=_LOG_DOWNLOAD_BACKOFF_SECONDS,
+                      timeout=_LOG_DOWNLOAD_TIMEOUT):
+  """Download and open a GitHub Actions log archive with per-request retries.
+
+  Retries transient transport/stream errors (including ChunkedEncodingError /
+  IncompleteRead), corrupted zip payloads, and retryable HTTP status codes.
+  Returns an open zipfile.ZipFile on success, or None if unavailable/failed.
+  """
+  headers = {
+      'Accept': 'application/vnd.github.v3+json',
+      'Authorization': 'Bearer %s' % token,
+  }
+  for attempt in range(retries):
+    try:
+      with requests.get(
+          logs_url, headers=headers, stream=True, timeout=timeout) as response:
+        if response.status_code == 200:
+          return zipfile.ZipFile(io.BytesIO(response.content))
+        if response.status_code in _RETRYABLE_HTTP_STATUSES:
+          logging.warning(
+              "Retryable HTTP %d downloading logs from %s (attempt %d/%d).",
+              response.status_code, logs_url, attempt + 1, retries)
+        else:
+          logging.warning(
+              "Non-retryable HTTP %d downloading logs from %s; skipping.",
+              response.status_code, logs_url)
+          return None
+    except (requests.exceptions.RequestException, zipfile.BadZipFile) as e:
+      logging.warning(
+          "Error downloading logs from %s (attempt %d/%d): %s",
+          logs_url, attempt + 1, retries, e)
+
+    if attempt + 1 < retries:
+      time.sleep(backoff_seconds * (2 ** attempt))
+
+  logging.error(
+      "Failed to download logs from %s after %d attempts.", logs_url, retries)
+  return None
+
+
 def get_message_from_github_log(logs_zip,
                                 regex_filename,
                                 regex_line, debug=False):
@@ -450,11 +500,9 @@ def main(argv):
         # Thus, we iterate over the attempts to look for the check_and_prepare file
         for attempt in range(run['run_attempt']):
           logs_url = run['url'] + '/attempts/%d/logs' % (attempt + 1)
-          headers = {'Accept': 'application/vnd.github.v3+json', 'Authorization': 'Bearer %s' % FLAGS.token}
-          with requests.get(logs_url, headers=headers, stream=True) as response:
-            if response.status_code == 200:
-              logs_compressed_data = io.BytesIO(response.content)
-              logs_zip = zipfile.ZipFile(logs_compressed_data)
+          logs_zip = download_logs_zip(logs_url, FLAGS.token)
+          if logs_zip is not None:
+            with logs_zip:
               m = get_message_from_github_log(
                 logs_zip,
                 r'check_and_prepare\.txt',
@@ -545,11 +593,9 @@ def main(argv):
             logging.info("Reading github logs for run %s instead", run['id'])
 
             logs_url = run['logs_url']
-            headers = {'Accept': 'application/vnd.github.v3+json', 'Authorization': 'Bearer %s' % FLAGS.token}
-            with requests.get(logs_url, headers=headers, stream=True) as response:
-              if response.status_code == 200:
-                logs_compressed_data = io.BytesIO(response.content)
-                logs_zip = zipfile.ZipFile(logs_compressed_data)
+            logs_zip = download_logs_zip(logs_url, FLAGS.token)
+            if logs_zip is not None:
+              with logs_zip:
                 m = get_message_from_github_log(
                   logs_zip,
                   r'summarize-results\.txt',
