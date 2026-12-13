@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): Added support for building on Linux for aarch64 and
+      32-bit ARM, which previously stopped at "Unknown Linux architecture".
+      ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
     - General: Fixed a crash at process exit when an `App` or Firebase product
       instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Functions`,
       `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or `UMP`) is
