@@ -25,6 +25,7 @@ import fcntl
 import pickle
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -564,6 +565,22 @@ def is_ignored_symbol(symbol):
     # Don't rename $LN*, those are local symbols.
     if symbol.startswith("$LN"):
       return True
+    # Don't rename MSVC/UCRT weak-fallback symbols referenced by
+    # /alternatename: directives in .drectve (e.g., Windows SDK 10.0.26100+
+    # <wchar.h> emits /alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue
+    # and MSVC CRT emits /alternatename:__isa_available=__isa_available_default;
+    # x86 cdecl prepends an extra underscore).
+    if symbol in (
+        "_Avx2WmemEnabled",
+        "__Avx2WmemEnabled",
+        "_Avx2WmemEnabledWeakValue",
+        "__Avx2WmemEnabledWeakValue",
+        "__isa_available",
+        "___isa_available",
+        "__isa_available_default",
+        "___isa_available_default",
+    ):
+      return True
   return False
 
 
@@ -858,13 +875,166 @@ def create_symbol_redefinition_file(rename_symbols):
   return redefinition_file if any_written else None
 
 
-def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None):
+# COFF header constants used by _sanitize_coff_drectve().
+_COFF_BIGOBJ_CLSID = bytes.fromhex("c7a1bad1eebaa94baf20faf66aa4dcb8")
+_COFF_KNOWN_MACHINES = frozenset((
+    0x014C,  # IMAGE_FILE_MACHINE_I386
+    0x01C4,  # IMAGE_FILE_MACHINE_ARMNT
+    0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    0xA641,  # IMAGE_FILE_MACHINE_ARM64EC
+    0xAA64,  # IMAGE_FILE_MACHINE_ARM64
+))
+_IMAGE_SCN_LNK_INFO = 0x00000200
+_IMAGE_SCN_LNK_REMOVE = 0x00000800
+_IMAGE_SCN_ALIGN_MASK = 0x00F00000
+
+
+def _tokenize_drectve(text):
+  """Split a Windows COFF .drectve section string into linker flag tokens."""
+  tokens = []
+  current = []
+  in_quotes = False
+  for ch in text:
+    if ch == '"':
+      in_quotes = not in_quotes
+      current.append(ch)
+    elif ch.isspace() and not in_quotes:
+      if current:
+        tokens.append("".join(current))
+        current = []
+    else:
+      current.append(ch)
+  if current:
+    tokens.append("".join(current))
+  return tokens
+
+
+def _extract_safe_alternatenames(raw_bytes, renamed_symbols):
+  """Extract /alternatename:LHS=RHS directives whose symbols were not renamed."""
+  text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\x00", " ")
+  kept = []
+  seen = set()
+  for token in _tokenize_drectve(text):
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+      token = token[1:-1]
+    if token[:15].lower() not in ("/alternatename:", "-alternatename:"):
+      continue
+    arg = token[15:]
+    if len(arg) >= 2 and arg[0] == '"' and arg[-1] == '"':
+      arg = arg[1:-1]
+    lhs, sep, rhs = arg.partition("=")
+    if not sep or not lhs or not rhs:
+      continue
+    if any(ch.isspace() or ch == '"' for ch in lhs + rhs):
+      continue
+    if lhs in renamed_symbols or rhs in renamed_symbols:
+      continue
+    directive = "/alternatename:%s=%s" % (lhs, rhs)
+    try:
+      directive.encode("ascii")
+    except UnicodeEncodeError:
+      continue
+    if directive not in seen:
+      seen.add(directive)
+      kept.append(directive)
+  return kept
+
+
+def _sanitize_coff_drectve(obj_path, renamed_symbols):
+  """Preserve safe /alternatename: directives in a Windows COFF .drectve section.
+
+  After objcopy disables .drectve (clearing IMAGE_SCN_LNK_INFO so link.exe
+  ignores pre-rename /INCLUDE:, /EXPORT:, /DEFAULTLIB:, and /FAILIFMISMATCH:
+  directives), CRT headers such as Windows SDK 10.0.26100+ <wchar.h> lose their
+  /alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue fallback, causing
+  LNK2001 when linking against older Windows SDKs.
+
+  If .drectve contains any /alternatename: directives whose symbols were not
+  renamed, overwrite .drectve in-place (preserving exact section size, file
+  offsets, and COFF symbol table indices for x86 SafeSEH .sxdata) with only
+  those directives padded with spaces, and restore IMAGE_SCN_LNK_INFO |
+  IMAGE_SCN_LNK_REMOVE on the section header.
+
+  Args:
+    obj_path: Path to the COFF object file to update in-place.
+    renamed_symbols: Set of original symbol names that were renamed.
+  Returns:
+    True if any .drectve section was updated, False otherwise.
+  """
+  file_size = os.path.getsize(obj_path)
+  if file_size < 20:
+    return False
+  with open(obj_path, "r+b") as f:
+    header = f.read(56)
+    sig1, sig2, version = struct.unpack_from("<HHH", header, 0)
+    if (len(header) >= 56 and sig1 == 0 and sig2 == 0xFFFF and version >= 2
+        and header[12:28] == _COFF_BIGOBJ_CLSID):
+      num_sections = struct.unpack_from("<I", header, 44)[0]
+      sec_table_offset = 56
+    elif sig1 in _COFF_KNOWN_MACHINES:
+      _, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack_from(
+          "<HHIIIHH", header, 0)
+      sec_table_offset = 20 + opt_hdr_size
+    else:
+      return False
+
+    sec_table_size = num_sections * 40
+    if sec_table_offset + sec_table_size > file_size:
+      return False
+
+    f.seek(sec_table_offset)
+    sec_table = f.read(sec_table_size)
+    modified = False
+    for i in range(num_sections):
+      hdr_off = i * 40
+      if sec_table[hdr_off:hdr_off + 8] != b".drectve":
+        continue
+      raw_size, raw_ptr = struct.unpack_from("<II", sec_table, hdr_off + 16)
+      old_chars = struct.unpack_from("<I", sec_table, hdr_off + 36)[0]
+      if raw_size == 0 or raw_ptr == 0 or raw_ptr + raw_size > file_size:
+        continue
+      f.seek(raw_ptr)
+      raw_bytes = f.read(raw_size)
+      kept = _extract_safe_alternatenames(raw_bytes, renamed_symbols)
+      if not kept:
+        continue
+      new_bytes = " ".join(kept).encode("ascii")
+      if len(new_bytes) > raw_size:
+        continue
+      padded = new_bytes + b" " * (raw_size - len(new_bytes))
+      f.seek(raw_ptr)
+      f.write(padded)
+      new_chars = ((old_chars & _IMAGE_SCN_ALIGN_MASK)
+                   | _IMAGE_SCN_LNK_INFO
+                   | _IMAGE_SCN_LNK_REMOVE)
+      f.seek(sec_table_offset + hdr_off + 36)
+      f.write(struct.pack("<I", new_chars))
+      modified = True
+  return modified
+
+
+def _read_renamed_symbols_from_file(redefinition_file):
+  """Read the set of original symbol names from an objcopy redefinition file."""
+  if not redefinition_file or not os.path.isfile(redefinition_file):
+    return frozenset()
+  renamed = set()
+  with open(redefinition_file, "r") as f:
+    for line in f:
+      parts = line.split()
+      if len(parts) >= 2 and parts[0] != parts[1]:
+        renamed.add(parts[0])
+  return frozenset(renamed)
+
+
+def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None,
+                     renamed_symbols=None):
   """Move an object file from src to dest, renaming symbols as requested.
 
   Args:
     src_obj_file: Object file to move from.
     dest_obj_file: Object file to move to.
     redefinition_file: Filename to use for redefining symbols.
+    renamed_symbols: Optional set of original symbol names being renamed.
   Returns:
     Blank list on success, error text list on failure.
   """
@@ -890,7 +1060,8 @@ def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None):
       # link.exe to fail with LNK1279. Setting .drectve to
       # contents,readonly,noload sets IMAGE_SCN_LNK_REMOVE and clears
       # IMAGE_SCN_LNK_INFO (matching GNU objcopy's behavior) while leaving COFF
-      # symbol table indices intact.
+      # symbol table indices intact. Safe /alternatename: directives (such as
+      # UCRT's _Avx2WmemEnabled fallback) are then restored in-place below.
       (["--remove-section", ".pdata",
         "--set-section-flags=.drectve=contents,readonly,noload"]
        if FLAGS.platform == "windows" else []) +
@@ -900,6 +1071,10 @@ def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None):
 
   # If we created the output file, remove the input file.
   if os.path.isfile(dest_obj_file):
+    if FLAGS.platform == "windows":
+      if renamed_symbols is None:
+        renamed_symbols = _read_renamed_symbols_from_file(redefinition_file)
+      _sanitize_coff_drectve(dest_obj_file, renamed_symbols)
     os.unlink(src_obj_file)
   else:
     logging.error("Failed to create '%s':", dest_obj_file)
@@ -1210,7 +1385,8 @@ def get_unique_object_filename(lib_name_hash, obj_file):
   return new_obj_file
 
 
-def move_object_files(obj_file_moves, redefinition_file, jobs):
+def move_object_files(obj_file_moves, redefinition_file, jobs,
+                      renamed_symbols=None):
   """Move (and rename symbols in) a list of object files, in parallel.
 
   Each object file is processed by a separate objcopy process, so we use a
@@ -1220,6 +1396,7 @@ def move_object_files(obj_file_moves, redefinition_file, jobs):
     obj_file_moves: List of (src_obj_file, dest_obj_file) tuples.
     redefinition_file: Filename to use for redefining symbols, or None.
     jobs: Maximum number of objcopy processes to run at once.
+    renamed_symbols: Optional set of original symbol names being renamed.
   """
   if not obj_file_moves:
     return
@@ -1228,15 +1405,19 @@ def move_object_files(obj_file_moves, redefinition_file, jobs):
   # binutils_force_target_format during this call, which all subsequent
   # (parallel) calls will then use.
   move_object_file(obj_file_moves[0][0], obj_file_moves[0][1],
-                   redefinition_file)
+                   redefinition_file, renamed_symbols=renamed_symbols)
   remaining = obj_file_moves[1:]
   if jobs <= 1 or len(remaining) <= 1:
     for (src, dest) in remaining:
-      move_object_file(src, dest, redefinition_file)
+      move_object_file(src, dest, redefinition_file,
+                       renamed_symbols=renamed_symbols)
     return
   with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
-    futures = [executor.submit(move_object_file, src, dest, redefinition_file)
-               for (src, dest) in remaining]
+    futures = [
+        executor.submit(move_object_file, src, dest, redefinition_file,
+                        renamed_symbols)
+        for (src, dest) in remaining
+    ]
     for future in concurrent.futures.as_completed(futures):
       future.result()  # Re-raise any exception from the worker thread.
 
@@ -1370,6 +1551,11 @@ def main(argv):
       shutdown_demanglers()
 
     logging.debug("Found %d symbols to rename", len(rename_symbols))
+    # Use the full set of renamed symbols across all archives when sanitizing
+    # COFF .drectve /alternatename: directives so cross-archive renamed symbols
+    # referenced only as plain text in .drectve are still rejected.
+    all_renamed_symbols = frozenset(
+        old for old, new in rename_symbols.items() if old != new)
     if not FLAGS.filter_renames_per_archive:
       # Use a single redefinition file for all input archives.
       logging.debug("Creating symbol redefinition file for %d symbols",
@@ -1442,7 +1628,8 @@ def main(argv):
       ]
       with timer.phase("objcopy", log=False):
         move_object_files(obj_file_moves, symbol_redefinition_file.name
-                          if symbol_redefinition_file else None, jobs)
+                          if symbol_redefinition_file else None, jobs,
+                          renamed_symbols=all_renamed_symbols)
       all_obj_files.extend([dest for (_, dest) in obj_file_moves])
       archive_elapsed = time.monotonic() - archive_start
       if archive_elapsed >= FLAGS.log_timing_archive_threshold:

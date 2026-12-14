@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Windows): Fixed `error LNK2001: unresolved external symbol
+      _Avx2WmemEnabled` when linking packaged Windows libraries (such as
+      Firestore or Analytics) with older Windows SDKs (for example
+      10.0.22621.0).
+      ([#1798](https://github.com/firebase/firebase-cpp-sdk/issues/1798))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

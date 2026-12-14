@@ -14,6 +14,7 @@
 
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -474,6 +475,340 @@ int main() {
                     cmdline)
       self.assertFalse(os.path.exists(src_obj))
       self.assertTrue(os.path.exists(dest_obj))
+    finally:
+      merge_libraries.FLAGS.platform = prev_platform
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_ignored_crt_weak_fallback_symbols(self):
+    """Verify MSVC/UCRT weak-fallback CRT symbols are never renamed."""
+    prev_platform = merge_libraries.FLAGS.platform
+    prev_rename = merge_libraries.FLAGS.rename_string
+    try:
+      merge_libraries.FLAGS.platform = "windows"
+      merge_libraries.FLAGS.rename_string = "f_b_"
+      ignored_symbols = [
+          "$LN4",
+          "_Avx2WmemEnabled",
+          "__Avx2WmemEnabled",
+          "_Avx2WmemEnabledWeakValue",
+          "__Avx2WmemEnabledWeakValue",
+          "__isa_available",
+          "___isa_available",
+          "__isa_available_default",
+          "___isa_available_default",
+      ]
+      for sym in ignored_symbols:
+        self.assertTrue(
+            merge_libraries.is_ignored_symbol(sym),
+            f"Expected {sym} to be ignored on windows")
+        self.assertEqual(
+            merge_libraries.rename_symbol(sym), {},
+            f"Expected {sym} not to be renamed on windows")
+
+      self.assertFalse(merge_libraries.is_ignored_symbol("wmemcmp"))
+      self.assertEqual(
+          merge_libraries.rename_symbol("wmemcmp"),
+          {"wmemcmp": "f_b_wmemcmp"})
+    finally:
+      merge_libraries.FLAGS.platform = prev_platform
+      merge_libraries.FLAGS.rename_string = prev_rename
+
+  @staticmethod
+  def _make_coff_obj(drectve_bytes, machine=0x8664, bigobj=False,
+                     drectve_chars=0x40100800):
+    """Build a minimal valid COFF or BigObj file containing a .drectve section."""
+    if bigobj:
+      # ANON_OBJECT_HEADER_BIGOBJ (56 bytes) + 1 section header (40 bytes).
+      raw_ptr = 56 + 40
+      header = struct.pack(
+          "<HHHHI16sIIIIIII",
+          0x0000,  # Sig1
+          0xFFFF,  # Sig2
+          2,       # Version
+          machine,
+          0,       # TimeDateStamp
+          merge_libraries._COFF_BIGOBJ_CLSID,
+          0, 0, 0, 0,  # unused1..4
+          1,       # NumberOfSections
+          0,       # PointerToSymbolTable
+          0,       # NumberOfSymbols
+      )
+    else:
+      # IMAGE_FILE_HEADER (20 bytes) + 1 section header (40 bytes).
+      raw_ptr = 20 + 40
+      header = struct.pack(
+          "<HHIIIHH",
+          machine,
+          1,  # NumberOfSections
+          0,  # TimeDateStamp
+          0,  # PointerToSymbolTable
+          0,  # NumberOfSymbols
+          0,  # SizeOfOptionalHeader
+          0,  # Characteristics
+      )
+    sec_header = struct.pack(
+        "<8sIIIIIIHHI",
+        b".drectve",
+        0,                   # VirtualSize
+        0,                   # VirtualAddress
+        len(drectve_bytes),  # SizeOfRawData
+        raw_ptr,             # PointerToRawData
+        0,                   # PointerToRelocations
+        0,                   # PointerToLinenumbers
+        0,                   # NumberOfRelocations
+        0,                   # NumberOfLinenumbers
+        drectve_chars,
+    )
+    return header + sec_header + drectve_bytes
+
+  def test_windows_sanitize_drectve_standard_coff(self):
+    """Verify safe /alternatename: directives are preserved in COFF .drectve."""
+    tempdir = tempfile.mkdtemp()
+    prev_platform = merge_libraries.FLAGS.platform
+    try:
+      merge_libraries.FLAGS.platform = "windows"
+      for machine, directive in (
+          (0x8664, "/alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue"),
+          (0x014C, "/alternatename:__Avx2WmemEnabled=__Avx2WmemEnabledWeakValue"),
+      ):
+        drectve_content = (
+            '   /FAILIFMISMATCH:"_MSC_VER=1900"'
+            ' /DEFAULTLIB:"MSVCRTD"'
+            ' /INCLUDE:?foo@grpc_core@@YAXXZ'
+            f' {directive}'
+            ' /alternatename:renamed_old=other_sym'
+            ' /DEFAULTLIB:"OLDNAMES" '
+        ).encode("ascii")
+        coff_bytes = self._make_coff_obj(drectve_content, machine=machine)
+        src_obj = os.path.join(tempdir, f"in_{machine:x}.obj")
+        dest_obj = os.path.join(tempdir, f"out_{machine:x}.obj")
+        redef_file = os.path.join(tempdir, f"redef_{machine:x}.txt")
+        with open(src_obj, "wb") as f:
+          f.write(coff_bytes)
+        with open(redef_file, "w") as f:
+          f.write("renamed_old f_b_renamed_old\n")
+
+        def fake_run_binutils(cmdline, error_output=None, ignore_errors=False):
+          with open(dest_obj, "wb") as f:
+            f.write(coff_bytes)
+          return []
+
+        with mock.patch.object(merge_libraries, "run_binutils_command",
+                               side_effect=fake_run_binutils):
+          merge_libraries.move_object_file(src_obj, dest_obj, redef_file)
+
+        with open(dest_obj, "rb") as f:
+          updated = f.read()
+        self.assertLen(updated, len(coff_bytes))
+        new_chars = struct.unpack_from("<I", updated, 20 + 36)[0]
+        self.assertEqual(new_chars, 0x00100A00)
+        new_drectve = updated[20 + 40:]
+        self.assertLen(new_drectve, len(drectve_content))
+        self.assertEqual(new_drectve.strip(), directive.encode("ascii"))
+    finally:
+      merge_libraries.FLAGS.platform = prev_platform
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_sanitize_drectve_bigobj_and_bom(self):
+    """Verify BigObj COFF and UTF-8 BOM / quoted /alternatename: handling."""
+    tempdir = tempfile.mkdtemp()
+    try:
+      drectve_content = (
+          b'\xef\xbb\xbf'
+          b' "/alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue"'
+          b' -ALTERNATENAME:"__isa_available=__isa_available_default"'
+          b' /DEFAULTLIB:"MSVCRT" '
+      )
+      coff_bytes = self._make_coff_obj(drectve_content, bigobj=True)
+      obj_path = os.path.join(tempdir, "big.obj")
+      with open(obj_path, "wb") as f:
+        f.write(coff_bytes)
+
+      modified = merge_libraries._sanitize_coff_drectve(obj_path, frozenset())
+      self.assertTrue(modified)
+      with open(obj_path, "rb") as f:
+        updated = f.read()
+      self.assertLen(updated, len(coff_bytes))
+      new_chars = struct.unpack_from("<I", updated, 56 + 36)[0]
+      self.assertEqual(new_chars, 0x00100A00)
+      new_drectve = updated[56 + 40:]
+      self.assertEqual(
+          new_drectve.strip(),
+          b"/alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue "
+          b"/alternatename:__isa_available=__isa_available_default",
+      )
+    finally:
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_sanitize_drectve_no_safe_alternatename_stays_disabled(self):
+    """Verify .drectve stays disabled when no safe /alternatename: is present."""
+    tempdir = tempfile.mkdtemp()
+    try:
+      drectve_content = (
+          b'   /DEFAULTLIB:"MSVCRT"'
+          b' /INCLUDE:?foo@bar@@YAXXZ'
+          b' /alternatename:foo=renamed_weak '
+      )
+      coff_bytes = self._make_coff_obj(drectve_content, drectve_chars=0x40100800)
+      obj_path = os.path.join(tempdir, "plain.obj")
+      with open(obj_path, "wb") as f:
+        f.write(coff_bytes)
+
+      modified = merge_libraries._sanitize_coff_drectve(
+          obj_path, frozenset(["renamed_weak"]))
+      self.assertFalse(modified)
+      with open(obj_path, "rb") as f:
+        updated = f.read()
+      self.assertEqual(updated, coff_bytes)
+    finally:
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_sanitize_drectve_rejects_invalid_utf8(self):
+    """Verify invalid UTF-8 bytes in /alternatename: are rejected, not dropped."""
+    tempdir = tempfile.mkdtemp()
+    try:
+      # Invalid UTF-8 inside /alternatename: alone should not be silently
+      # stripped into a valid-looking ASCII symbol name.
+      only_bad_drectve = b" /alternatename:bad\xffsym=fallback /DEFAULTLIB:MSVCRT "
+      only_bad_coff = self._make_coff_obj(only_bad_drectve)
+      only_bad_path = os.path.join(tempdir, "only_bad.obj")
+      with open(only_bad_path, "wb") as f:
+        f.write(only_bad_coff)
+      self.assertFalse(
+          merge_libraries._sanitize_coff_drectve(only_bad_path, frozenset()))
+      with open(only_bad_path, "rb") as f:
+        self.assertEqual(f.read(), only_bad_coff)
+
+      # When mixed with a valid CRT /alternatename:, only the valid one survives.
+      mixed_drectve = (
+          b" /alternatename:bad\x80sym=fallback"
+          b" /alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue "
+      )
+      mixed_coff = self._make_coff_obj(mixed_drectve)
+      mixed_path = os.path.join(tempdir, "mixed.obj")
+      with open(mixed_path, "wb") as f:
+        f.write(mixed_coff)
+      self.assertTrue(
+          merge_libraries._sanitize_coff_drectve(mixed_path, frozenset()))
+      with open(mixed_path, "rb") as f:
+        updated = f.read()
+      self.assertLen(updated, len(mixed_coff))
+      self.assertEqual(
+          updated[20 + 40:].strip(),
+          b"/alternatename:_Avx2WmemEnabled=_Avx2WmemEnabledWeakValue",
+      )
+    finally:
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_move_object_files_multi_section_preserves_layout(self):
+    """Verify multi-section COFF (.text/.drectve/.sxdata + symtab) via move_object_files."""
+    tempdir = tempfile.mkdtemp()
+    prev_platform = merge_libraries.FLAGS.platform
+    try:
+      merge_libraries.FLAGS.platform = "windows"
+      text_bytes = b"\x55\x8b\xec\x33\xc0\x5d\xc3\x90"
+      sxdata_bytes = struct.pack("<II", 3, 7)
+      # Minimal COFF symbol table (2 18-byte entries) + 4-byte empty string table.
+      symtab_bytes = (
+          struct.pack("<8sIhHBB", b".text\x00\x00\x00", 0, 1, 0, 3, 0) +
+          struct.pack("<8sIhHBB", b"_handler", 0, 1, 0x20, 2, 0) +
+          struct.pack("<I", 4)
+      )
+
+      def build_multi_section_coff(drectve_bytes):
+        header_and_secs_size = 20 + 3 * 40
+        text_ptr = header_and_secs_size
+        drectve_ptr = text_ptr + len(text_bytes)
+        sxdata_ptr = drectve_ptr + len(drectve_bytes)
+        symtab_ptr = sxdata_ptr + len(sxdata_bytes)
+        coff_hdr = struct.pack(
+            "<HHIIIHH",
+            0x014C,  # IMAGE_FILE_MACHINE_I386
+            3,       # NumberOfSections
+            0,       # TimeDateStamp
+            symtab_ptr,
+            2,       # NumberOfSymbols
+            0,       # SizeOfOptionalHeader
+            0,       # Characteristics
+        )
+        sec_text = struct.pack(
+            "<8sIIIIIIHHI", b".text\x00\x00\x00", 0, 0, len(text_bytes),
+            text_ptr, 0, 0, 0, 0, 0x60500020)
+        sec_drectve = struct.pack(
+            "<8sIIIIIIHHI", b".drectve", 0, 0, len(drectve_bytes),
+            drectve_ptr, 0, 0, 0, 0, 0x40100800)
+        sec_sxdata = struct.pack(
+            "<8sIIIIIIHHI", b".sxdata\x00", 0, 0, len(sxdata_bytes),
+            sxdata_ptr, 0, 0, 0, 0, 0x40300040)
+        return (
+            coff_hdr + sec_text + sec_drectve + sec_sxdata +
+            text_bytes + drectve_bytes + sxdata_bytes + symtab_bytes
+        ), (text_ptr, drectve_ptr, sxdata_ptr, symtab_ptr)
+
+      drectve_keep = (
+          b' /DEFAULTLIB:"MSVCRTD"'
+          b' /alternatename:__Avx2WmemEnabled=__Avx2WmemEnabledWeakValue'
+          b' /alternatename:local_alias=cross_archive_renamed'
+          b' /INCLUDE:?foo@bar@@YAXXZ '
+      )
+      drectve_drop = b' /DEFAULTLIB:"MSVCRTD" /alternatename:a=cross_archive_renamed '
+      obj_specs = [
+          ("first", drectve_keep, True),
+          ("second", drectve_drop, False),
+          ("third", drectve_keep, True),
+      ]
+      redef_file = os.path.join(tempdir, "redef.txt")
+      with open(redef_file, "w") as f:
+        f.write("local_only f_b_local_only\n")
+
+      moves = []
+      expected = {}
+      for name, drectve_bytes, should_update in obj_specs:
+        coff_bytes, offsets = build_multi_section_coff(drectve_bytes)
+        src = os.path.join(tempdir, f"{name}_in.obj")
+        dst = os.path.join(tempdir, f"{name}_out.obj")
+        with open(src, "wb") as f:
+          f.write(coff_bytes)
+        moves.append((src, dst))
+        expected[dst] = (coff_bytes, offsets, len(drectve_bytes), should_update)
+
+      def fake_run_binutils(cmdline, error_output=None, ignore_errors=False):
+        src_arg, dst_arg = cmdline[-2], cmdline[-1]
+        shutil.copyfile(src_arg, dst_arg)
+        return []
+
+      with mock.patch.object(merge_libraries, "run_binutils_command",
+                             side_effect=fake_run_binutils):
+        merge_libraries.move_object_files(
+            moves, redef_file, jobs=2,
+            renamed_symbols=frozenset(["cross_archive_renamed"]))
+
+      for _, dst in moves:
+        orig, (text_ptr, drectve_ptr, sxdata_ptr, symtab_ptr), drectve_len, should_update = expected[dst]
+        with open(dst, "rb") as f:
+          updated = f.read()
+        self.assertLen(updated, len(orig))
+        # Header, .text header, .sxdata header, .text data, .sxdata data, and
+        # trailing symbol/string tables must be byte-for-byte identical.
+        self.assertEqual(updated[:20 + 40], orig[:20 + 40])
+        self.assertEqual(updated[20 + 40:20 + 40 + 36], orig[20 + 40:20 + 40 + 36])
+        self.assertEqual(updated[20 + 80:text_ptr + len(text_bytes)], orig[20 + 80:text_ptr + len(text_bytes)])
+        self.assertEqual(updated[sxdata_ptr:], orig[sxdata_ptr:])
+        new_chars = struct.unpack_from("<I", updated, 20 + 40 + 36)[0]
+        if should_update:
+          self.assertEqual(new_chars, 0x00100A00)
+          self.assertEqual(
+              updated[drectve_ptr:drectve_ptr + drectve_len].strip(),
+              b"/alternatename:__Avx2WmemEnabled=__Avx2WmemEnabledWeakValue",
+          )
+        else:
+          self.assertEqual(new_chars, 0x40100800)
+          self.assertEqual(updated, orig)
     finally:
       merge_libraries.FLAGS.platform = prev_platform
       if os.path.exists(tempdir):
