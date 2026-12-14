@@ -24,6 +24,8 @@
 #include "Firestore/core/src/api/listener_registration.h"
 #include "Firestore/core/src/core/filter.h"
 #include "Firestore/core/src/core/listen_options.h"
+#include "Firestore/core/src/model/aggregate_alias.h"
+#include "Firestore/core/src/model/aggregate_field.h"
 #include "Firestore/core/src/model/document_key.h"
 #include "Firestore/core/src/model/field_path.h"
 #include "Firestore/core/src/model/resource_path.h"
@@ -99,7 +101,41 @@ Future<QuerySnapshot> QueryInternal::Get(Source source) {
   return promise.future();
 }
 
-AggregateQuery QueryInternal::Count() { return MakePublic(query_.Count()); }
+AggregateQuery QueryInternal::Count() const {
+  return MakePublic(query_.Count());
+}
+
+model::AggregateField QueryInternal::ToCoreAggregateField(
+    const AggregateField& field) {
+  switch (field.type()) {
+    case AggregateField::Type::kInvalid:
+      SIMPLE_HARD_FAIL("AggregateField is invalid.");
+    case AggregateField::Type::kCount:
+      return model::AggregateField(model::AggregateField::OpKind::Count,
+                                   model::AggregateAlias(field.alias()));
+    case AggregateField::Type::kSum:
+      SIMPLE_HARD_ASSERT(field.field_path().is_valid());
+      return model::AggregateField(model::AggregateField::OpKind::Sum,
+                                   model::AggregateAlias(field.alias()),
+                                   GetInternal(field.field_path()));
+    case AggregateField::Type::kAverage:
+      SIMPLE_HARD_ASSERT(field.field_path().is_valid());
+      return model::AggregateField(model::AggregateField::OpKind::Avg,
+                                   model::AggregateAlias(field.alias()),
+                                   GetInternal(field.field_path()));
+  }
+  FIRESTORE_UNREACHABLE();
+}
+
+AggregateQuery QueryInternal::Aggregate(
+    const std::vector<AggregateField>& aggregate_fields) const {
+  std::vector<model::AggregateField> core_fields;
+  core_fields.reserve(aggregate_fields.size());
+  for (const AggregateField& field : aggregate_fields) {
+    core_fields.push_back(ToCoreAggregateField(field));
+  }
+  return MakePublic(query_.Aggregate(std::move(core_fields)));
+}
 
 Query QueryInternal::Where(const Filter& filter) const {
   SIMPLE_HARD_ASSERT(!filter.IsEmpty());

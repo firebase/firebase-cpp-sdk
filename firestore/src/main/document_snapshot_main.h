@@ -68,26 +68,36 @@ class DocumentSnapshotInternal {
   friend bool operator==(const DocumentSnapshotInternal& lhs,
                          const DocumentSnapshotInternal& rhs);
 
+  static FieldValue ConvertAnyValue(
+      const google_firestore_v1_Value& input,
+      const std::shared_ptr<api::Firestore>& firestore,
+      DocumentSnapshot::ServerTimestampBehavior stb);
+
  private:
   using ServerTimestampBehavior = DocumentSnapshot::ServerTimestampBehavior;
 
   FieldValue GetValue(const model::FieldPath& path,
                       ServerTimestampBehavior stb) const;
 
-  // Note: these are member functions only because access to `api::Firestore`
-  // is needed to create a `DocumentReferenceInternal`.
-  FieldValue ConvertAnyValue(const google_firestore_v1_Value& input,
-                             ServerTimestampBehavior stb) const;
-  FieldValue ConvertObject(const google_firestore_v1_MapValue& object,
-                           ServerTimestampBehavior stb) const;
-  FieldValue ConvertArray(const google_firestore_v1_ArrayValue& array,
-                          ServerTimestampBehavior stb) const;
-  FieldValue ConvertReference(const google_firestore_v1_Value& reference) const;
-  FieldValue ConvertServerTimestamp(
+  static FieldValue ConvertObject(
+      const google_firestore_v1_MapValue& object,
+      const std::shared_ptr<api::Firestore>& firestore,
+      ServerTimestampBehavior stb);
+  static FieldValue ConvertArray(
+      const google_firestore_v1_ArrayValue& array,
+      const std::shared_ptr<api::Firestore>& firestore,
+      ServerTimestampBehavior stb);
+  static FieldValue ConvertReference(
+      const google_firestore_v1_Value& reference,
+      const std::shared_ptr<api::Firestore>& firestore);
+  static FieldValue ConvertServerTimestamp(
       const google_firestore_v1_Value& server_timestamp,
-      ServerTimestampBehavior stb) const;
-  FieldValue ConvertScalar(const google_firestore_v1_Value& scalar,
-                           ServerTimestampBehavior stb) const;
+      const std::shared_ptr<api::Firestore>& firestore,
+      ServerTimestampBehavior stb);
+  static FieldValue ConvertScalar(
+      const google_firestore_v1_Value& scalar,
+      const std::shared_ptr<api::Firestore>& firestore,
+      ServerTimestampBehavior stb);
 
   api::DocumentSnapshot snapshot_;
 };

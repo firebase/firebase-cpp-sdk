@@ -17,7 +17,11 @@
 #ifndef FIREBASE_FIRESTORE_SRC_MAIN_AGGREGATE_QUERY_MAIN_H_
 #define FIREBASE_FIRESTORE_SRC_MAIN_AGGREGATE_QUERY_MAIN_H_
 
+#include <type_traits>
+#include <vector>
+
 #include "Firestore/core/src/api/aggregate_query.h"
+#include "Firestore/core/src/model/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/aggregate_source.h"
 #include "firestore/src/main/firestore_main.h"
 
@@ -41,7 +45,7 @@ class AggregateQueryInternal {
 
   Future<AggregateQuerySnapshot> Get(AggregateSource source);
 
-  size_t Hash() const { return aggregate_query_.query().Hash(); }
+  size_t Hash() const { return aggregate_query_.Hash(); }
 
   friend bool operator==(const AggregateQueryInternal& lhs,
                          const AggregateQueryInternal& rhs);
@@ -57,6 +61,12 @@ class AggregateQueryInternal {
   api::AggregateQuery aggregate_query_;
   PromiseFactory<AsyncApis> promise_factory_;
 };
+
+static_assert(
+    std::is_constructible<api::AggregateQuery,
+                          api::Query,
+                          std::vector<model::AggregateField>&&>::value,
+    "api::AggregateQuery must bind AggregateField to model::AggregateField.");
 
 inline bool operator!=(const AggregateQueryInternal& lhs,
                        const AggregateQueryInternal& rhs) {

@@ -117,3 +117,42 @@ diff --git a/Firestore/core/test/unit/model/mutation_test.cc b/Firestore/core/te
    TransformBaseDoc(std::move(base_data), transforms, std::move(expected));
  }
  
+diff --git a/Firestore/core/src/api/query_core.h b/Firestore/core/src/api/query_core.h
+--- a/Firestore/core/src/api/query_core.h
++++ b/Firestore/core/src/api/query_core.h
+@@ -30,4 +30,2 @@
+ 
+-using firebase::firestore::model::AggregateField;
+-
+ namespace firebase {
+@@ -200,3 +198,4 @@
+    */
+-  AggregateQuery Aggregate(std::vector<AggregateField>&& aggregateFields) const;
++  AggregateQuery Aggregate(
++      std::vector<model::AggregateField>&& aggregateFields) const;
+ 
+diff --git a/Firestore/core/src/api/aggregate_query.h b/Firestore/core/src/api/aggregate_query.h
+--- a/Firestore/core/src/api/aggregate_query.h
++++ b/Firestore/core/src/api/aggregate_query.h
+@@ -22,4 +22,2 @@
+ 
+-using firebase::firestore::model::AggregateField;
+-
+ namespace firebase {
+@@ -36,3 +34,3 @@
+   explicit AggregateQuery(Query query,
+-                          std::vector<AggregateField>&& aggregates);
++                          std::vector<model::AggregateField>&& aggregates);
+ 
+@@ -62,3 +60,3 @@
+   Query query_;
+-  std::vector<AggregateField> aggregates_;
++  std::vector<model::AggregateField> aggregates_;
+ };
+diff --git a/Firestore/core/test/unit/api/aggregate_query_test.cc b/Firestore/core/test/unit/api/aggregate_query_test.cc
+--- a/Firestore/core/test/unit/api/aggregate_query_test.cc
++++ b/Firestore/core/test/unit/api/aggregate_query_test.cc
+@@ -38,2 +38,3 @@
+ using model::AggregateAlias;
++using model::AggregateField;
+ using ::testing::Invoke;

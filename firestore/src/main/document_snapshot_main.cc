@@ -81,7 +81,8 @@ MapFieldValue DocumentSnapshotInternal::GetData(
       snapshot_.GetValue(model::FieldPath::EmptyPath());
   if (!data) return MapFieldValue{};
 
-  FieldValue result = ConvertObject(data->map_value, stb);
+  FieldValue result =
+      ConvertObject(data->map_value, snapshot_.firestore(), stb);
   SIMPLE_HARD_ASSERT(result.type() == FieldValue::Type::kMap,
                      "Expected snapshot data to parse to a map");
   return result.map_value();
@@ -97,7 +98,8 @@ FieldValue DocumentSnapshotInternal::GetValue(
   absl::optional<google_firestore_v1_Value> maybe_value =
       snapshot_.GetValue(path);
   if (maybe_value) {
-    return ConvertAnyValue(std::move(maybe_value).value(), stb);
+    return ConvertAnyValue(std::move(maybe_value).value(),
+                           snapshot_.firestore(), stb);
   } else {
     return FieldValue();
   }
@@ -106,28 +108,31 @@ FieldValue DocumentSnapshotInternal::GetValue(
 // FieldValue parsing
 
 FieldValue DocumentSnapshotInternal::ConvertAnyValue(
-    const google_firestore_v1_Value& input, ServerTimestampBehavior stb) const {
+    const google_firestore_v1_Value& input,
+    const std::shared_ptr<api::Firestore>& firestore,
+    ServerTimestampBehavior stb) {
   switch (input.which_value_type) {
     case google_firestore_v1_Value_map_value_tag:
       if (IsServerTimestamp(input)) {
-        return ConvertServerTimestamp(input, stb);
+        return ConvertServerTimestamp(input, firestore, stb);
       }
-      return ConvertObject(input.map_value, stb);
+      return ConvertObject(input.map_value, firestore, stb);
     case google_firestore_v1_Value_array_value_tag:
-      return ConvertArray(input.array_value, stb);
+      return ConvertArray(input.array_value, firestore, stb);
     default:
-      return ConvertScalar(input, stb);
+      return ConvertScalar(input, firestore, stb);
   }
 }
 
 FieldValue DocumentSnapshotInternal::ConvertObject(
     const google_firestore_v1_MapValue& object,
-    ServerTimestampBehavior stb) const {
+    const std::shared_ptr<api::Firestore>& firestore,
+    ServerTimestampBehavior stb) {
   MapFieldValue result;
   for (pb_size_t i = 0; i < object.fields_count; ++i) {
     std::string key = MakeString(object.fields[i].key);
     const google_firestore_v1_Value& value = object.fields[i].value;
-    result[std::move(key)] = ConvertAnyValue(value, stb);
+    result[std::move(key)] = ConvertAnyValue(value, firestore, stb);
   }
 
   return FieldValue::Map(std::move(result));
@@ -135,10 +140,11 @@ FieldValue DocumentSnapshotInternal::ConvertObject(
 
 FieldValue DocumentSnapshotInternal::ConvertArray(
     const google_firestore_v1_ArrayValue& array,
-    ServerTimestampBehavior stb) const {
+    const std::shared_ptr<api::Firestore>& firestore,
+    ServerTimestampBehavior stb) {
   std::vector<FieldValue> result;
   for (pb_size_t i = 0; i < array.values_count; ++i) {
-    result.push_back(ConvertAnyValue(array.values[i], stb));
+    result.push_back(ConvertAnyValue(array.values[i], firestore, stb));
   }
 
   return FieldValue::Array(std::move(result));
@@ -146,7 +152,8 @@ FieldValue DocumentSnapshotInternal::ConvertArray(
 
 FieldValue DocumentSnapshotInternal::ConvertScalar(
     const google_firestore_v1_Value& scalar,
-    ServerTimestampBehavior stb) const {
+    const std::shared_ptr<api::Firestore>& firestore,
+    ServerTimestampBehavior stb) {
   switch (scalar.which_value_type) {
     case google_firestore_v1_Value_null_value_tag:
       return FieldValue::Null();
@@ -169,7 +176,7 @@ FieldValue DocumentSnapshotInternal::ConvertScalar(
                                                    scalar.bytes_value->size)
                                 : FieldValue::Blob(nullptr, 0);
     case google_firestore_v1_Value_reference_value_tag:
-      return ConvertReference(scalar);
+      return ConvertReference(scalar, firestore);
     default: {
       // TODO(b/147444199): use string formatting.
       // HARD_FAIL("Unexpected kind of FieldValue: '%s'", scalar.type());
@@ -180,21 +187,23 @@ FieldValue DocumentSnapshotInternal::ConvertScalar(
 }
 
 FieldValue DocumentSnapshotInternal::ConvertReference(
-    const google_firestore_v1_Value& reference) const {
+    const google_firestore_v1_Value& reference,
+    const std::shared_ptr<api::Firestore>& firestore) {
   std::string ref = MakeString(reference.reference_value);
   DatabaseId database_id = DatabaseId::FromName(ref);
   DocumentKey key = DocumentKey::FromName(ref);
 
-  SIMPLE_HARD_ASSERT(database_id == firestore_internal()->database_id(),
+  SIMPLE_HARD_ASSERT(database_id == firestore->database_id(),
                      "Converted reference is from another database");
 
-  api::DocumentReference api_reference{std::move(key), snapshot_.firestore()};
+  api::DocumentReference api_reference{std::move(key), firestore};
   return FieldValue::Reference(MakePublic(std::move(api_reference)));
 }
 
 FieldValue DocumentSnapshotInternal::ConvertServerTimestamp(
     const google_firestore_v1_Value& server_timestamp,
-    ServerTimestampBehavior stb) const {
+    const std::shared_ptr<api::Firestore>& firestore,
+    ServerTimestampBehavior stb) {
   switch (stb) {
     case ServerTimestampBehavior::kNone:
       return FieldValue::Null();
@@ -207,7 +216,7 @@ FieldValue DocumentSnapshotInternal::ConvertServerTimestamp(
       absl::optional<google_firestore_v1_Value> previous_value =
           GetPreviousValue(server_timestamp);
       if (previous_value) {
-        return ConvertScalar(*previous_value, stb);
+        return ConvertScalar(*previous_value, firestore, stb);
       }
       return FieldValue::Null();
     }

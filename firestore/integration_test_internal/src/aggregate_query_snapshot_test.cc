@@ -17,7 +17,12 @@
 #include "firestore_integration_test.h"
 
 #include "firebase/firestore.h"
+#include "firestore/src/common/macros.h"
 
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include "gtest/gtest.h"
 
 #if defined(__ANDROID__)
@@ -26,6 +31,10 @@
 #include "firestore/src/android/converter_android.h"
 #include "firestore/src/jni/object.h"
 #else
+#include "Firestore/Protos/nanopb/google/firestore/v1/document.nanopb.h"
+#include "Firestore/core/src/model/field_path.h"
+#include "Firestore/core/src/model/object_value.h"
+#include "Firestore/core/src/nanopb/message.h"
 #include "firestore/src/main/aggregate_query_snapshot_main.h"
 #include "firestore/src/main/converter_main.h"
 #endif  // defined(__ANDROID__)
@@ -37,6 +46,10 @@ class AggregateQuerySnapshotTest : public FirestoreIntegrationTest {
  protected:
   static AggregateQuerySnapshot TestAggregateQuerySnapshot(
       AggregateQuery aggregate_query, const int count);
+#if !defined(__ANDROID__)
+  static AggregateQuerySnapshot TestAggregateQuerySnapshotWithObjectValue(
+      AggregateQuery aggregate_query, model::ObjectValue result);
+#endif  // !defined(__ANDROID__)
 };
 
 #if defined(__ANDROID__)
@@ -52,8 +65,23 @@ AggregateQuerySnapshot AggregateQuerySnapshotTest::TestAggregateQuerySnapshot(
     firebase::firestore::AggregateQuery aggregate_query, const int count) {
   api::AggregateQuery aggregateQuery =
       GetInternal(&aggregate_query)->aggregate_query_;
-  return MakePublic(
-      AggregateQuerySnapshotInternal(std::move(aggregateQuery), count));
+  model::ObjectValue result;
+  nanopb::Message<google_firestore_v1_Value> count_value;
+  count_value->which_value_type = google_firestore_v1_Value_integer_value_tag;
+  count_value->integer_value = count;
+  result.Set(model::FieldPath{"count"}, std::move(count_value));
+  return MakePublic(AggregateQuerySnapshotInternal(std::move(aggregateQuery),
+                                                   std::move(result)));
+}
+
+AggregateQuerySnapshot
+AggregateQuerySnapshotTest::TestAggregateQuerySnapshotWithObjectValue(
+    firebase::firestore::AggregateQuery aggregate_query,
+    model::ObjectValue result) {
+  api::AggregateQuery aggregateQuery =
+      GetInternal(&aggregate_query)->aggregate_query_;
+  return MakePublic(AggregateQuerySnapshotInternal(std::move(aggregateQuery),
+                                                   std::move(result)));
 }
 #endif  // defined(__ANDROID__)
 
@@ -67,6 +95,8 @@ TEST_F(AggregateQuerySnapshotTest, DefaultConstructorReturnsInvalidObject) {
   AggregateQuerySnapshot snapshot;
   EXPECT_EQ(snapshot.query(), AggregateQuery());
   EXPECT_EQ(snapshot.count(), 0);
+  EXPECT_FALSE(snapshot.Get(AggregateField::Count()).is_valid());
+  EXPECT_FALSE(snapshot.Get(AggregateField::Sum("a")).is_valid());
   EXPECT_FALSE(snapshot.is_valid());
 }
 
@@ -566,6 +596,135 @@ TEST_F(AggregateQuerySnapshotTest, TestHashCode) {
   EXPECT_EQ(AggregateQuerySnapshotHash(snapshot4),
             AggregateQuerySnapshotHash(snapshot4));
 }
+
+#if FIRESTORE_HAVE_EXCEPTIONS
+TEST_F(AggregateQuerySnapshotTest, MovedFromAggregateFieldThrowsInvalidArg) {
+  const AggregateQuery aggregate_query =
+      TestFirestore()->Collection("foo").Limit(10).Count();
+  AggregateQuerySnapshot snapshot =
+      TestAggregateQuerySnapshot(aggregate_query, 5);
+
+  AggregateField moved_from = AggregateField::Sum("score");
+  AggregateField sink(std::move(moved_from));
+  (void)sink;
+  EXPECT_THROW(snapshot.Get(moved_from), std::invalid_argument);
+}
+#endif  // FIRESTORE_HAVE_EXCEPTIONS
+
+#if !defined(__ANDROID__)
+nanopb::Message<google_firestore_v1_Value> MakeIntProto(int64_t value) {
+  nanopb::Message<google_firestore_v1_Value> msg;
+  msg->which_value_type = google_firestore_v1_Value_integer_value_tag;
+  msg->integer_value = value;
+  return msg;
+}
+
+nanopb::Message<google_firestore_v1_Value> MakeDoubleProto(double value) {
+  nanopb::Message<google_firestore_v1_Value> msg;
+  msg->which_value_type = google_firestore_v1_Value_double_value_tag;
+  msg->double_value = value;
+  return msg;
+}
+
+nanopb::Message<google_firestore_v1_Value> MakeNullProto() {
+  nanopb::Message<google_firestore_v1_Value> msg;
+  msg->which_value_type = google_firestore_v1_Value_null_value_tag;
+  msg->null_value = google_protobuf_NullValue_NULL_VALUE;
+  return msg;
+}
+
+TEST_F(AggregateQuerySnapshotTest, SyntheticGetSumAverageNullAndNestedAliases) {
+  const AggregateQuery query = TestFirestore()->Collection("scores").Aggregate(
+      AggregateField::Sum("nested.score"),
+      AggregateField::Sum(FieldPath({"a.b"})),
+      AggregateField::Average("nested.score"),
+      AggregateField::Average("empty_avg"));
+
+  model::ObjectValue result;
+  result.Set(model::FieldPath{"sum_nested.score"}, MakeIntProto(42));
+  result.Set(model::FieldPath{"sum_`a.b`"}, MakeDoubleProto(12.5));
+  result.Set(model::FieldPath{"avg_nested.score"}, MakeDoubleProto(21.0));
+  result.Set(model::FieldPath{"avg_empty_avg"}, MakeNullProto());
+
+  AggregateQuerySnapshot snap =
+      TestAggregateQuerySnapshotWithObjectValue(query, std::move(result));
+
+  FieldValue sum_nested = snap.Get(AggregateField::Sum("nested.score"));
+  EXPECT_TRUE(sum_nested.is_valid());
+  EXPECT_EQ(sum_nested.type(), FieldValue::Type::kInteger);
+  EXPECT_EQ(sum_nested.integer_value(), 42);
+
+  FieldValue sum_dotted = snap.Get(AggregateField::Sum(FieldPath({"a.b"})));
+  EXPECT_TRUE(sum_dotted.is_valid());
+  EXPECT_EQ(sum_dotted.type(), FieldValue::Type::kDouble);
+  EXPECT_DOUBLE_EQ(sum_dotted.double_value(), 12.5);
+
+  FieldValue avg_nested = snap.Get(AggregateField::Average("nested.score"));
+  EXPECT_TRUE(avg_nested.is_valid());
+  EXPECT_EQ(avg_nested.type(), FieldValue::Type::kDouble);
+  EXPECT_DOUBLE_EQ(avg_nested.double_value(), 21.0);
+
+  FieldValue avg_empty = snap.Get(AggregateField::Average("empty_avg"));
+  EXPECT_TRUE(avg_empty.is_valid());
+  EXPECT_TRUE(avg_empty.is_null());
+
+#if FIRESTORE_HAVE_EXCEPTIONS
+  EXPECT_THROW(snap.count(), std::invalid_argument);
+  EXPECT_THROW(snap.Get(AggregateField::Count()), std::invalid_argument);
+  EXPECT_THROW(snap.Get(AggregateField::Sum("unrequested")),
+               std::invalid_argument);
+#endif  // FIRESTORE_HAVE_EXCEPTIONS
+}
+
+TEST_F(AggregateQuerySnapshotTest, DoubleBitEqualityAndCanonicalizedHashing) {
+  const AggregateQuery query = TestFirestore()->Collection("floats").Aggregate(
+      AggregateField::Average("x"));
+
+  auto make_snap = [&](double val) {
+    model::ObjectValue obj;
+    obj.Set(model::FieldPath{"avg_x"}, MakeDoubleProto(val));
+    return TestAggregateQuerySnapshotWithObjectValue(query, std::move(obj));
+  };
+
+  // Fractional precision below 0.1 must not collapse hashes or equality.
+  AggregateQuerySnapshot snap_101 = make_snap(1.01);
+  AggregateQuerySnapshot snap_104 = make_snap(1.04);
+  EXPECT_NE(snap_101, snap_104);
+  EXPECT_NE(AggregateQuerySnapshotHash(snap_101),
+            AggregateQuerySnapshotHash(snap_104));
+
+  // -0.0 and +0.0 remain distinct in DoubleBitwiseEquals.
+  AggregateQuerySnapshot snap_pos_zero = make_snap(0.0);
+  AggregateQuerySnapshot snap_neg_zero = make_snap(-0.0);
+  EXPECT_NE(snap_pos_zero, snap_neg_zero);
+  EXPECT_NE(AggregateQuerySnapshotHash(snap_pos_zero),
+            AggregateQuerySnapshotHash(snap_neg_zero));
+
+  // -NAN and +NAN compare equal and must produce identical hashes.
+  double pos_nan = std::nan("");
+  double neg_nan = std::copysign(pos_nan, -1.0);
+  AggregateQuerySnapshot snap_pos_nan = make_snap(pos_nan);
+  AggregateQuerySnapshot snap_neg_nan = make_snap(neg_nan);
+  EXPECT_EQ(snap_pos_nan, snap_neg_nan);
+  EXPECT_EQ(AggregateQuerySnapshotHash(snap_pos_nan),
+            AggregateQuerySnapshotHash(snap_neg_nan));
+
+  // Integer(5) and Double(5.0) are distinct types and must not compare equal.
+  const AggregateQuery sum_query =
+      TestFirestore()->Collection("floats").Aggregate(AggregateField::Sum("x"));
+  model::ObjectValue int_obj;
+  int_obj.Set(model::FieldPath{"sum_x"}, MakeIntProto(5));
+  model::ObjectValue dbl_obj;
+  dbl_obj.Set(model::FieldPath{"sum_x"}, MakeDoubleProto(5.0));
+  AggregateQuerySnapshot snap_int =
+      TestAggregateQuerySnapshotWithObjectValue(sum_query, std::move(int_obj));
+  AggregateQuerySnapshot snap_dbl =
+      TestAggregateQuerySnapshotWithObjectValue(sum_query, std::move(dbl_obj));
+  EXPECT_NE(snap_int, snap_dbl);
+  EXPECT_NE(AggregateQuerySnapshotHash(snap_int),
+            AggregateQuerySnapshotHash(snap_dbl));
+}
+#endif  // !defined(__ANDROID__)
 
 }  // namespace
 }  // namespace firestore

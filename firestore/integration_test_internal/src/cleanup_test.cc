@@ -240,12 +240,42 @@ void ExpectAllMethodsAreNoOps(Query* ptr) {
   EXPECT_EQ(ptr->EndAt(DocumentSnapshot()), Query());
   EXPECT_EQ(ptr->EndAt(std::vector<FieldValue>()), Query());
 
+  EXPECT_EQ(ptr->Count(), AggregateQuery());
+  EXPECT_EQ(ptr->Aggregate({AggregateField::Count()}), AggregateQuery());
+  EXPECT_EQ(ptr->Aggregate(AggregateField::Count()), AggregateQuery());
+  EXPECT_EQ(ptr->Aggregate(AggregateField::Count(), AggregateField::Sum("a")),
+            AggregateQuery());
+
   EXPECT_EQ(ptr->Get(), FailedFuture<QuerySnapshot>());
 
   EXPECT_EQ(ptr->Get(), FailedFuture<QuerySnapshot>());
 
   ptr->AddSnapshotListener(
       [](const QuerySnapshot&, Error, const std::string&) {});
+}
+
+void ExpectAllMethodsAreNoOps(AggregateQuery* ptr) {
+  EXPECT_FALSE(ptr->is_valid());
+
+  ExpectEqualityToWork(ptr);
+  ExpectCopyableAndMoveable(ptr);
+
+  EXPECT_EQ(ptr->query(), Query());
+  EXPECT_EQ(ptr->Get(AggregateSource::kServer),
+            FailedFuture<AggregateQuerySnapshot>());
+}
+
+void ExpectAllMethodsAreNoOps(AggregateQuerySnapshot* ptr) {
+  EXPECT_FALSE(ptr->is_valid());
+
+  ExpectEqualityToWork(ptr);
+  ExpectCopyableAndMoveable(ptr);
+
+  EXPECT_EQ(ptr->query(), AggregateQuery());
+  EXPECT_EQ(ptr->count(), 0);
+  EXPECT_FALSE(ptr->Get(AggregateField::Count()).is_valid());
+  EXPECT_FALSE(ptr->Get(AggregateField::Sum("foo")).is_valid());
+  EXPECT_FALSE(ptr->Get(AggregateField::Average("foo")).is_valid());
 }
 
 void ExpectAllMethodsAreNoOps(QuerySnapshot* ptr) {
@@ -282,6 +312,39 @@ void ExpectAllMethodsAreNoOps(WriteBatch* ptr, const DocumentReference& doc) {
 }
 
 using CleanupTest = FirestoreIntegrationTest;
+
+TEST_F(CleanupTest, AggregateQueryIsBlankAfterCleanup) {
+  {
+    AggregateQuery default_constructed;
+    SCOPED_TRACE("AggregateQuery.DefaultConstructed");
+    ExpectAllMethodsAreNoOps(&default_constructed);
+  }
+
+  CollectionReference col = Collection("col");
+  AggregateQuery agg =
+      col.Aggregate(AggregateField::Count(), AggregateField::Sum("foo"));
+  DeleteFirestore(col.firestore());
+  SCOPED_TRACE("AggregateQuery.AfterCleanup");
+  ExpectAllMethodsAreNoOps(&agg);
+}
+
+TEST_F(CleanupTest, AggregateQuerySnapshotIsBlankAfterCleanup) {
+  {
+    AggregateQuerySnapshot default_constructed;
+    SCOPED_TRACE("AggregateQuerySnapshot.DefaultConstructed");
+    ExpectAllMethodsAreNoOps(&default_constructed);
+  }
+
+  CollectionReference col = Collection("col");
+  DocumentReference doc = col.Document();
+  WriteDocument(doc, MapFieldValue{{"foo", FieldValue::Integer(42)}});
+
+  AggregateQuerySnapshot snap = ReadAggregate(
+      col.Aggregate(AggregateField::Count(), AggregateField::Sum("foo")));
+  DeleteFirestore(col.firestore());
+  SCOPED_TRACE("AggregateQuerySnapshot.AfterCleanup");
+  ExpectAllMethodsAreNoOps(&snap);
+}
 
 TEST_F(CleanupTest, CollectionReferenceIsBlankAfterCleanup) {
   {

@@ -20,6 +20,7 @@ else()
 endif()
 
 set(common_SRCS
+    src/common/aggregate_field.cc
     src/common/aggregate_query.cc
     src/common/aggregate_query_snapshot.cc
     src/common/cleanup.h
@@ -68,6 +69,8 @@ binary_to_array("firestore_resources"
 
 set(android_SRCS
     ${firestore_resources_source}
+    src/android/aggregate_field_android.cc
+    src/android/aggregate_field_android.h
     src/android/aggregate_query_android.cc
     src/android/aggregate_query_android.h
     src/android/aggregate_query_snapshot_android.cc
@@ -427,6 +430,10 @@ elseif(IOS)
   # Enable Automatic Reference Counting (ARC) and Bitcode.
   target_compile_options(firebase_firestore
                          PUBLIC "-fobjc-arc" "-fembed-bitcode")
+  target_compile_options(
+    firebase_firestore
+    PRIVATE
+      "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include Firestore/core/src/api/aggregate_query.h>")
   target_link_libraries(firebase_firestore
                         PUBLIC "-fembed-bitcode")
 

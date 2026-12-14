@@ -25,6 +25,7 @@
 #include "app/src/no_destructor.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "firestore/firestore_resources.h"
+#include "firestore/src/android/aggregate_field_android.h"
 #include "firestore/src/android/aggregate_query_android.h"
 #include "firestore/src/android/aggregate_query_snapshot_android.h"
 #include "firestore/src/android/aggregate_source_android.h"
@@ -332,6 +333,7 @@ bool FirestoreInternal::Initialize(App* app) {
     InitializeFirestoreTasks(loader);
     InitializeUserCallbackExecutor(loader);
 
+    AggregateFieldConverter::Initialize(loader);
     AggregateQueryInternal::Initialize(loader);
     AggregateQuerySnapshotInternal::Initialize(loader);
     AggregateSourceInternal::Initialize(loader);
@@ -387,6 +389,7 @@ bool FirestoreInternal::Initialize(App* app) {
 void FirestoreInternal::ReleaseClassesLocked(Env& env) {
   // Assumes `InitMutex()` is held.
   String::Terminate(env);
+  AggregateFieldConverter::Terminate();
 
   delete global_loader;
   global_loader = nullptr;

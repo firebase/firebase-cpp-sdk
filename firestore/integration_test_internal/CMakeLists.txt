@@ -92,6 +92,8 @@ set(FIREBASE_INTEGRATION_TEST_PORTABLE_TEST_SRCS
     src/integration_test.cc
     # Internal tests below.
     src/aggregate_count_test.cc
+    src/aggregate_field_test.cc
+    src/aggregate_query_integration_test.cc
     src/aggregate_query_snapshot_test.cc
     src/aggregate_query_test.cc
     src/bundle_test.cc

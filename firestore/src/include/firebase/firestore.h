@@ -27,6 +27,7 @@
 #include "firebase/log.h"
 // Include *all* the public headers to make sure including just "firestore.h" is
 // sufficient for users.
+#include "firebase/firestore/aggregate_field.h"
 #include "firebase/firestore/aggregate_query.h"
 #include "firebase/firestore/aggregate_query_snapshot.h"
 #include "firebase/firestore/aggregate_source.h"

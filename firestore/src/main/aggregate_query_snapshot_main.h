@@ -17,12 +17,14 @@
 #ifndef FIREBASE_FIRESTORE_SRC_MAIN_AGGREGATE_QUERY_SNAPSHOT_MAIN_H_
 #define FIREBASE_FIRESTORE_SRC_MAIN_AGGREGATE_QUERY_SNAPSHOT_MAIN_H_
 
-#include <stdint.h>
 #include <cstddef>
-#include <vector>
+#include <cstdint>
 
 #include "Firestore/core/src/api/aggregate_query.h"
+#include "Firestore/core/src/model/object_value.h"
+#include "firestore/src/include/firebase/firestore/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/aggregate_query.h"
+#include "firestore/src/include/firebase/firestore/field_value.h"
 #include "firestore/src/main/firestore_main.h"
 
 #if defined(__ANDROID__)
@@ -34,25 +36,31 @@ namespace firestore {
 
 class AggregateQuerySnapshotInternal {
  public:
-  explicit AggregateQuerySnapshotInternal(api::AggregateQuery&& aggregate_query,
-                                          int64_t count);
+  AggregateQuerySnapshotInternal(api::AggregateQuery&& aggregate_query,
+                                 model::ObjectValue&& result);
+  AggregateQuerySnapshotInternal(const AggregateQuerySnapshotInternal&) =
+      default;
+  AggregateQuerySnapshotInternal(AggregateQuerySnapshotInternal&&) = default;
+  AggregateQuerySnapshotInternal& operator=(
+      const AggregateQuerySnapshotInternal&) = delete;
+  AggregateQuerySnapshotInternal& operator=(AggregateQuerySnapshotInternal&&) =
+      default;
 
   FirestoreInternal* firestore_internal();
   const FirestoreInternal* firestore_internal() const;
 
   AggregateQuery query() const;
   int64_t count() const;
+  FieldValue Get(const AggregateField& aggregate_field) const;
 
-  std::size_t Hash() const {
-    return util::Hash(aggregate_query_.query().Hash(), count_result_);
-  }
+  std::size_t Hash() const;
 
   friend bool operator==(const AggregateQuerySnapshotInternal& lhs,
                          const AggregateQuerySnapshotInternal& rhs);
 
  private:
   api::AggregateQuery aggregate_query_;
-  int64_t count_result_ = 0;
+  model::ObjectValue result_;
 };
 
 inline bool operator!=(const AggregateQuerySnapshotInternal& lhs,

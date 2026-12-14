@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Firestore: Added `AggregateField` (`Count`, `Sum`, `Average`),
+      `Query::Aggregate()`, and `AggregateQuerySnapshot::Get()` to support
+      server-side count, sum, and average aggregations.
+      ([#1703](https://github.com/firebase/firebase-cpp-sdk/issues/1703))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

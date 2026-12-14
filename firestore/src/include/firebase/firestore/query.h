@@ -21,10 +21,14 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "firebase/internal/common.h"
 
+#include "firebase/firestore/aggregate_field.h"
+#include "firebase/firestore/aggregate_query.h"
 #include "firebase/firestore/firestore_errors.h"
 #include "firebase/firestore/metadata_changes.h"
 #include "firebase/firestore/source.h"
@@ -48,6 +52,24 @@ class ListenerRegistration;
 class Firestore;
 class QueryInternal;
 class QuerySnapshot;
+
+#if !defined(SWIG)
+/// @cond FIREBASE_APP_INTERNAL
+namespace internal {
+
+template <typename... Ts>
+struct AreAllAggregateFields : std::true_type {};
+
+template <typename Head, typename... Tail>
+struct AreAllAggregateFields<Head, Tail...>
+    : std::integral_constant<bool,
+                             std::is_same<typename std::decay<Head>::type,
+                                          AggregateField>::value &&
+                                 AreAllAggregateFields<Tail...>::value> {};
+
+}  // namespace internal
+/// @endcond
+#endif  // !defined(SWIG)
 
 /**
  * @brief A Query which you can read or listen to.
@@ -661,6 +683,36 @@ class Query {
       MetadataChanges metadata_changes,
       std::function<void(const QuerySnapshot&, Error, const std::string&)>
           callback);
+
+  /**
+   * @brief Returns a query that calculates the specified aggregations over the
+   * documents in the result set of this query.
+   *
+   * @param[in] aggregate_fields A non-empty list of aggregations to calculate.
+   * @return An AggregateQuery that calculates the specified aggregations.
+   */
+  virtual AggregateQuery Aggregate(
+      const std::vector<AggregateField>& aggregate_fields) const;
+
+#if !defined(SWIG)
+  /**
+   * @brief Returns a query that calculates one or more aggregations over the
+   * documents in the result set of this query.
+   *
+   * @param[in] first The first AggregateField to calculate.
+   * @param[in] rest Additional AggregateField values to calculate.
+   * @return An AggregateQuery that calculates the specified aggregations.
+   */
+  template <typename First,
+            typename... Rest,
+            typename std::enable_if<
+                internal::AreAllAggregateFields<First, Rest...>::value>::type* =
+                nullptr>
+  AggregateQuery Aggregate(First&& first, Rest&&... rest) const {
+    return Aggregate(std::vector<AggregateField>{std::forward<First>(first),
+                                                 std::forward<Rest>(rest)...});
+  }
+#endif  // !defined(SWIG)
 
   /**
    * @brief Returns true if this `Query` is valid, false if it is not valid. An

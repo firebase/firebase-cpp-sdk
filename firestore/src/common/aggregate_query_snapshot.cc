@@ -18,9 +18,12 @@
 #include <cstdint>
 
 #include "firestore/src/common/cleanup.h"
+#include "firestore/src/common/exception_common.h"
 #include "firestore/src/common/hard_assert_common.h"
 #include "firestore/src/common/util.h"
+#include "firestore/src/include/firebase/firestore/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/aggregate_query.h"
+#include "firestore/src/include/firebase/firestore/field_value.h"
 
 #if defined(__ANDROID__)
 #include "firestore/src/android/aggregate_query_snapshot_android.h"
@@ -102,6 +105,16 @@ AggregateQuery AggregateQuerySnapshot::query() const {
 int64_t AggregateQuerySnapshot::count() const {
   if (!internal_) return 0;
   return internal_->count();
+}
+
+FieldValue AggregateQuerySnapshot::Get(
+    const AggregateField& aggregate_field) const {
+  if (!internal_) return {};
+  if (!aggregate_field.IsValid()) {
+    SimpleThrowInvalidArgument(
+        "AggregateQuerySnapshot::Get received an invalid AggregateField.");
+  }
+  return internal_->Get(aggregate_field);
 }
 
 bool operator==(const AggregateQuerySnapshot& lhs,

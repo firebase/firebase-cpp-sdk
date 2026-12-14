@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "app/src/assert.h"
+#include "firestore/src/android/aggregate_field_android.h"
 #include "firestore/src/android/direction_android.h"
 #include "firestore/src/android/document_snapshot_android.h"
 #include "firestore/src/android/event_listener_android.h"
@@ -34,6 +35,7 @@
 #include "firestore/src/android/metadata_changes_android.h"
 #include "firestore/src/android/promise_android.h"
 #include "firestore/src/android/source_android.h"
+#include "firestore/src/common/hard_assert_common.h"
 #include "firestore/src/include/firebase/firestore.h"
 #include "firestore/src/jni/array.h"
 #include "firestore/src/jni/array_list.h"
@@ -56,6 +58,10 @@ using jni::Task;
 
 constexpr char kClassName[] =
     PROGUARD_KEEP_CLASS "com/google/firebase/firestore/Query";
+Method<Object> kAggregate("aggregate",
+                          "(Lcom/google/firebase/firestore/AggregateField;"
+                          "[Lcom/google/firebase/firestore/AggregateField;)"
+                          "Lcom/google/firebase/firestore/AggregateQuery;");
 Method<Object> kCount("count",
                       "()Lcom/google/firebase/firestore/AggregateQuery;");
 Method<Object> kWhere("where",
@@ -145,12 +151,13 @@ Method<int32_t> kHashCode("hashCode", "()I");
 }  // namespace
 
 void QueryInternal::Initialize(jni::Loader& loader) {
-  loader.LoadClass(
-      kClassName, kCount, kEqualTo, kNotEqualTo, kLessThan, kLessThanOrEqualTo,
-      kGreaterThan, kGreaterThanOrEqualTo, kArrayContains, kArrayContainsAny,
-      kIn, kNotIn, kOrderBy, kLimit, kLimitToLast, kStartAtSnapshot, kStartAt,
-      kStartAfterSnapshot, kStartAfter, kEndBeforeSnapshot, kEndBefore,
-      kEndAtSnapshot, kEndAt, kGet, kAddSnapshotListener, kHashCode, kWhere);
+  loader.LoadClass(kClassName, kAggregate, kCount, kEqualTo, kNotEqualTo,
+                   kLessThan, kLessThanOrEqualTo, kGreaterThan,
+                   kGreaterThanOrEqualTo, kArrayContains, kArrayContainsAny,
+                   kIn, kNotIn, kOrderBy, kLimit, kLimitToLast,
+                   kStartAtSnapshot, kStartAt, kStartAfterSnapshot, kStartAfter,
+                   kEndBeforeSnapshot, kEndBefore, kEndAtSnapshot, kEndAt, kGet,
+                   kAddSnapshotListener, kHashCode, kWhere);
 }
 
 Firestore* QueryInternal::firestore() {
@@ -161,6 +168,23 @@ Firestore* QueryInternal::firestore() {
 AggregateQuery QueryInternal::Count() const {
   Env env = GetEnv();
   Local<Object> aggregate_query = env.Call(obj_, kCount);
+  return firestore_->NewAggregateQuery(env, aggregate_query);
+}
+
+AggregateQuery QueryInternal::Aggregate(
+    const std::vector<AggregateField>& aggregate_fields) const {
+  SIMPLE_HARD_ASSERT(!aggregate_fields.empty());
+  Env env = GetEnv();
+  Local<Object> first =
+      AggregateFieldConverter::Create(env, aggregate_fields[0]);
+  size_t rest_size = aggregate_fields.size() - 1;
+  Local<Array<Object>> rest =
+      env.NewArray<Object>(rest_size, AggregateFieldConverter::GetClass());
+  for (size_t i = 0; i < rest_size; ++i) {
+    rest.Set(env, i,
+             AggregateFieldConverter::Create(env, aggregate_fields[i + 1]));
+  }
+  Local<Object> aggregate_query = env.Call(obj_, kAggregate, first, rest);
   return firestore_->NewAggregateQuery(env, aggregate_query);
 }
 

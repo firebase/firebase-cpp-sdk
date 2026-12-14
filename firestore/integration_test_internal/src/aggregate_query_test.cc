@@ -17,6 +17,11 @@
 #include "firebase/firestore.h"
 #include "firestore_integration_test.h"
 
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "firestore/src/common/macros.h"
 #if defined(__ANDROID__)
 #include "firestore/src/android/aggregate_query_android.h"
 #include "firestore/src/common/wrapper_assertions.h"
@@ -335,6 +340,94 @@ TEST_F(AggregateQueryTest, TestHashCode) {
             AggregateQueryHash(query2.Count()));
   EXPECT_EQ(AggregateQueryHash(query1.Count()),
             AggregateQueryHash(query1.Count()));
+}
+
+TEST_F(AggregateQueryTest, CountMatchesAggregateWithCountField) {
+  const Query query = TestFirestore()->Collection("foo").Limit(10);
+  const AggregateQuery from_count = query.Count();
+  const AggregateQuery from_vec = query.Aggregate({AggregateField::Count()});
+  const AggregateQuery from_variadic = query.Aggregate(AggregateField::Count());
+
+  EXPECT_EQ(from_count, from_vec);
+  EXPECT_EQ(from_count, from_variadic);
+  EXPECT_EQ(AggregateQueryHash(from_count), AggregateQueryHash(from_vec));
+  EXPECT_EQ(AggregateQueryHash(from_count), AggregateQueryHash(from_variadic));
+}
+
+TEST_F(AggregateQueryTest, AggregateOverloadsEqualityOrderAndHash) {
+  const CollectionReference collection = TestFirestore()->Collection("items");
+  const Query query = collection.Limit(10);
+  const std::vector<AggregateField> fields = {AggregateField::Count(),
+                                              AggregateField::Sum("a")};
+  const AggregateField count_lval = AggregateField::Count();
+  const AggregateField sum_lval = AggregateField::Sum("a");
+
+  const AggregateQuery from_vec = query.Aggregate(fields);
+  const AggregateQuery from_braced =
+      query.Aggregate({AggregateField::Count(), AggregateField::Sum("a")});
+  const AggregateQuery from_rvals =
+      query.Aggregate(AggregateField::Count(), AggregateField::Sum("a"));
+  const AggregateQuery from_lvals = query.Aggregate(count_lval, sum_lval);
+  const AggregateQuery from_collection = collection.Limit(10).Aggregate(
+      AggregateField::Count(), AggregateField::Sum("a"));
+
+  EXPECT_EQ(from_vec, from_braced);
+  EXPECT_EQ(from_vec, from_rvals);
+  EXPECT_EQ(from_vec, from_lvals);
+  EXPECT_EQ(from_vec, from_collection);
+  EXPECT_EQ(AggregateQueryHash(from_vec), AggregateQueryHash(from_braced));
+  EXPECT_EQ(AggregateQueryHash(from_vec), AggregateQueryHash(from_rvals));
+
+  // Order and multiplicity sensitivity.
+  const AggregateQuery reversed =
+      query.Aggregate(AggregateField::Sum("a"), AggregateField::Count());
+  EXPECT_NE(from_vec, reversed);
+
+  const AggregateQuery single_sum = query.Aggregate(AggregateField::Sum("a"));
+  const AggregateQuery dup_sum =
+      query.Aggregate(AggregateField::Sum("a"), AggregateField::Sum("a"));
+  EXPECT_NE(single_sum, dup_sum);
+
+  // Distinct aggregations over the same base Query have distinct equality/hash.
+  const AggregateQuery avg_a = query.Aggregate(AggregateField::Average("a"));
+  const AggregateQuery sum_b = query.Aggregate(AggregateField::Sum("b"));
+  EXPECT_NE(single_sum, avg_a);
+  EXPECT_NE(single_sum, sum_b);
+  EXPECT_NE(AggregateQueryHash(single_sum), AggregateQueryHash(avg_a));
+  EXPECT_NE(AggregateQueryHash(single_sum), AggregateQueryHash(sum_b));
+}
+
+TEST_F(AggregateQueryTest, InvalidQueryAndInvalidArguments) {
+  EXPECT_FALSE(Query().Aggregate({AggregateField::Count()}).is_valid());
+  EXPECT_FALSE(Query().Aggregate({}).is_valid());
+  EXPECT_FALSE(Query().Aggregate(AggregateField::Count()).is_valid());
+
+#if FIRESTORE_HAVE_EXCEPTIONS
+  const Query query = TestFirestore()->Collection("foo");
+  EXPECT_THROW(query.Aggregate({}), std::invalid_argument);
+
+  AggregateField moved_from = AggregateField::Sum("score");
+  AggregateField sink(std::move(moved_from));
+  (void)sink;
+  EXPECT_THROW(query.Aggregate({moved_from}), std::invalid_argument);
+  EXPECT_THROW(query.Aggregate(moved_from), std::invalid_argument);
+
+  AggregateField moved_from_count = AggregateField::Count();
+  AggregateField count_sink(std::move(moved_from_count));
+  (void)count_sink;
+  EXPECT_THROW(query.Aggregate({moved_from_count}), std::invalid_argument);
+  EXPECT_THROW(query.Aggregate(moved_from_count), std::invalid_argument);
+
+  AggregateField sum_overwritten = AggregateField::Sum("a");
+  AggregateField count_move_src = AggregateField::Count();
+  sum_overwritten = std::move(count_move_src);
+  EXPECT_THROW(query.Aggregate(count_move_src), std::invalid_argument);
+
+  AggregateField sum_overwritten_avg = AggregateField::Sum("a");
+  AggregateField avg_move_src = AggregateField::Average("b");
+  sum_overwritten_avg = std::move(avg_move_src);
+  EXPECT_THROW(query.Aggregate(avg_move_src), std::invalid_argument);
+#endif  // FIRESTORE_HAVE_EXCEPTIONS
 }
 
 #if defined(__ANDROID__)

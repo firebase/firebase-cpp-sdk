@@ -71,6 +71,9 @@ class QueryInternal : public Wrapper {
    */
   virtual AggregateQuery Count() const;
 
+  virtual AggregateQuery Aggregate(
+      const std::vector<AggregateField>& aggregate_fields) const;
+
   /**
    * @brief Creates and returns a new Query with the additional filter.
    *

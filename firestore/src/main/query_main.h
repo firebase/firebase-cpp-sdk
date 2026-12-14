@@ -18,6 +18,7 @@
 #define FIREBASE_FIRESTORE_SRC_MAIN_QUERY_MAIN_H_
 
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "Firestore/Protos/nanopb/google/firestore/v1/document.nanopb.h"
@@ -26,7 +27,9 @@
 #include "Firestore/core/src/core/field_filter.h"
 #include "Firestore/core/src/core/order_by.h"
 #include "Firestore/core/src/core/query.h"
+#include "Firestore/core/src/model/aggregate_field.h"
 #include "Firestore/core/src/nanopb/message.h"
+#include "firestore/src/include/firebase/firestore/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/field_path.h"
 #include "firestore/src/include/firebase/firestore/filter.h"
 #include "firestore/src/include/firebase/firestore/query.h"
@@ -58,7 +61,9 @@ class QueryInternal {
 
   virtual Future<QuerySnapshot> Get(Source source);
 
-  AggregateQuery Count();
+  AggregateQuery Count() const;
+  AggregateQuery Aggregate(
+      const std::vector<AggregateField>& aggregate_fields) const;
 
   ListenerRegistration AddSnapshotListener(
       MetadataChanges metadata_changes, EventListener<QuerySnapshot>* listener);
@@ -205,6 +210,8 @@ class QueryInternal {
       const nanopb::Message<google_firestore_v1_Value>& from,
       const core::Query& internal_query) const;
 
+  static model::AggregateField ToCoreAggregateField(
+      const AggregateField& field);
   static bool IsInclusive(BoundPosition bound_pos);
 
   core::Bound ToBound(BoundPosition bound_pos,
@@ -218,6 +225,12 @@ class QueryInternal {
   PromiseFactory<AsyncApis> promise_factory_;
   UserDataConverter user_data_converter_;
 };
+
+static_assert(
+    std::is_same<decltype(&api::Query::Aggregate),
+                 api::AggregateQuery (api::Query::*)(
+                     std::vector<model::AggregateField>&&) const>::value,
+    "api::Query::Aggregate must bind AggregateField to model::AggregateField.");
 
 inline bool operator!=(const QueryInternal& lhs, const QueryInternal& rhs) {
   return !(lhs == rhs);

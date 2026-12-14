@@ -60,6 +60,12 @@ TEST_F(IncludesTest, TestIncludingFirestoreHeaderIsSufficient) {
       // Check that Firestore isn't just forward-declared.
       DocumentReference doc = firestore->Document("foo/bar");
       Future<DocumentSnapshot> future = doc.Get();
+      AggregateField aggregate_count = AggregateField::Count();
+      AggregateField aggregate_sum = AggregateField::Sum("foo");
+      AggregateField aggregate_avg = AggregateField::Average("foo");
+      AggregateQuery aggregate_query;
+      AggregateQuerySnapshot aggregate_query_snapshot;
+      AggregateSource aggregate_source = AggregateSource::kServer;
       DocumentChange doc_change;
       DocumentReference doc_ref;
       DocumentSnapshot doc_snap;

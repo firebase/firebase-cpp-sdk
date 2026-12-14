@@ -23,8 +23,10 @@
 namespace firebase {
 namespace firestore {
 
+class AggregateField;
 class AggregateQuery;
 class AggregateQuerySnapshotInternal;
+class FieldValue;
 
 /**
  * @brief The results of executing an AggregateQuery.
@@ -104,9 +106,35 @@ class AggregateQuerySnapshot {
    * @brief Returns the number of documents in the result set of the underlying
    * query.
    *
-   * @return The number of documents in the result set of the underlying query.
+   * Requires that `AggregateField::Count()` was included in the
+   * `AggregateQuery` that produced this snapshot (for example, via
+   * `Query::Count()` or `Query::Aggregate()`). Throws `std::invalid_argument`
+   * if `AggregateField::Count()` was not requested by the query (when
+   * exceptions are disabled, aborts on Desktop/iOS, or logs an error and
+   * returns `0` on Android).
+   *
+   * @return The number of documents in the result set of the underlying query,
+   * or `0` if this snapshot is invalid.
    */
   virtual int64_t count() const;
+
+  /**
+   * @brief Returns the result of the given aggregation from the server.
+   *
+   * Throws `std::invalid_argument` if `aggregate_field` is invalid (aborts when
+   * exceptions are disabled) or was not requested by the `AggregateQuery` that
+   * produced this snapshot (when exceptions are disabled, aborts on
+   * Desktop/iOS, or logs an error and returns an invalid `FieldValue` on
+   * Android).
+   *
+   * @param[in] aggregate_field The aggregation whose result to retrieve. Must
+   * be valid and have been included in the `AggregateQuery` that produced this
+   * snapshot.
+   *
+   * @return The FieldValue result (integer, double, or null). Returns an
+   * invalid FieldValue if this snapshot is invalid.
+   */
+  virtual FieldValue Get(const AggregateField& aggregate_field) const;
 
   /**
    * @brief Returns true if this `AggregateQuerySnapshot` is valid, false if it

@@ -649,6 +649,43 @@ TEST_F(FirebaseFirestoreBasicTest, TestQuery) {
                   "int", firebase::firestore::FieldValue::Integer(101))))));
 }
 
+TEST_F(FirebaseFirestoreBasicTest, TestAggregateQuery) {
+  SignIn();
+
+  firebase::firestore::CollectionReference collection = GetTestCollection();
+  WaitForCompletion(
+      Doc("1").Set(firebase::firestore::MapFieldValue{
+          {"score", firebase::firestore::FieldValue::Integer(10)}}),
+      "document.Set 1");
+  WaitForCompletion(
+      Doc("2").Set(firebase::firestore::MapFieldValue{
+          {"score", firebase::firestore::FieldValue::Integer(20)}}),
+      "document.Set 2");
+  WaitForCompletion(
+      Doc("3").Set(firebase::firestore::MapFieldValue{
+          {"score", firebase::firestore::FieldValue::Integer(30)}}),
+      "document.Set 3");
+
+  auto query = collection.Aggregate(
+      firebase::firestore::AggregateField::Count(),
+      firebase::firestore::AggregateField::Sum("score"),
+      firebase::firestore::AggregateField::Average("score"));
+  auto future = query.Get(firebase::firestore::AggregateSource::kServer);
+  WaitForCompletion(future, "aggregate_query.Get");
+  ASSERT_NE(future.result(), nullptr);
+  EXPECT_EQ(future.result()->count(), 3);
+  EXPECT_EQ(future.result()->Get(firebase::firestore::AggregateField::Count()),
+            firebase::firestore::FieldValue::Integer(3));
+  EXPECT_EQ(
+      future.result()->Get(firebase::firestore::AggregateField::Sum("score")),
+      firebase::firestore::FieldValue::Integer(60));
+  firebase::firestore::FieldValue avg = future.result()->Get(
+      firebase::firestore::AggregateField::Average("score"));
+  EXPECT_TRUE(avg.is_valid());
+  EXPECT_EQ(avg.type(), firebase::firestore::FieldValue::Type::kDouble);
+  EXPECT_DOUBLE_EQ(avg.double_value(), 20.0);
+}
+
 TEST_F(FirebaseFirestoreBasicTest, TestDocumentChangeNpos) {
   // This test may seem pointless, but it exists to avoid the long-standing
   // latent bug that `npos` was not defined on non-Android platforms and

@@ -17,7 +17,9 @@
 #include "firestore/src/android/aggregate_query_snapshot_android.h"
 #include <cstdint>
 
+#include "firestore/src/android/aggregate_field_android.h"
 #include "firestore/src/android/aggregate_query_android.h"
+#include "firestore/src/android/field_value_android.h"
 #include "firestore/src/jni/compare.h"
 #include "firestore/src/jni/env.h"
 #include "firestore/src/jni/loader.h"
@@ -35,6 +37,9 @@ using jni::StaticMethod;
 
 constexpr char kClassName[] =
     PROGUARD_KEEP_CLASS "com/google/firebase/firestore/AggregateQuerySnapshot";
+Method<Object> kGet(
+    "get",
+    "(Lcom/google/firebase/firestore/AggregateField;)Ljava/lang/Object;");
 Method<int64_t> kGetCount("getCount", "()J");
 Method<Object> kGetQuery("getQuery",
                          "()Lcom/google/firebase/firestore/AggregateQuery;");
@@ -47,7 +52,7 @@ StaticMethod<Object> kCreateWithCount(
 }  // namespace
 
 void AggregateQuerySnapshotInternal::Initialize(jni::Loader& loader) {
-  loader.LoadClass(kClassName, kGetCount, kGetQuery, kHashCode,
+  loader.LoadClass(kClassName, kGet, kGetCount, kGetQuery, kHashCode,
                    kCreateWithCount);
 }
 
@@ -68,6 +73,15 @@ AggregateQuery AggregateQuerySnapshotInternal::query() const {
 int64_t AggregateQuerySnapshotInternal::count() const {
   Env env = GetEnv();
   return env.Call(obj_, kGetCount);
+}
+
+FieldValue AggregateQuerySnapshotInternal::Get(
+    const AggregateField& aggregate_field) const {
+  Env env = GetEnv();
+  Local<Object> java_field =
+      AggregateFieldConverter::Create(env, aggregate_field);
+  Local<Object> value = env.Call(obj_, kGet, java_field);
+  return FieldValueInternal::Create(env, value);
 }
 
 std::size_t AggregateQuerySnapshotInternal::Hash() const {

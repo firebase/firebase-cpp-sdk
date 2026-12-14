@@ -21,9 +21,11 @@
 #include "app/src/include/firebase/future.h"
 #include "firestore/src/common/cleanup.h"
 #include "firestore/src/common/event_listener.h"
+#include "firestore/src/common/exception_common.h"
 #include "firestore/src/common/futures.h"
 #include "firestore/src/common/hard_assert_common.h"
 #include "firestore/src/common/util.h"
+#include "firestore/src/include/firebase/firestore/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/aggregate_query.h"
 #include "firestore/src/include/firebase/firestore/document_snapshot.h"
 #include "firestore/src/include/firebase/firestore/field_path.h"
@@ -112,6 +114,22 @@ Firestore* Query::firestore() {
 AggregateQuery Query::Count() const {
   if (!internal_) return {};
   return internal_->Count();
+}
+
+AggregateQuery Query::Aggregate(
+    const std::vector<AggregateField>& aggregate_fields) const {
+  if (!internal_) return {};
+  if (aggregate_fields.empty()) {
+    SimpleThrowInvalidArgument(
+        "Aggregate query must specify at least one AggregateField.");
+  }
+  for (const AggregateField& field : aggregate_fields) {
+    if (!field.IsValid()) {
+      SimpleThrowInvalidArgument(
+          "Aggregate query received an invalid AggregateField.");
+    }
+  }
+  return internal_->Aggregate(aggregate_fields);
 }
 
 Query Query::Where(const Filter& filter) const {

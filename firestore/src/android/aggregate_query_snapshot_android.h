@@ -19,8 +19,10 @@
 
 #include <stdint.h>
 #include "firestore/src/android/wrapper.h"
+#include "firestore/src/include/firebase/firestore/aggregate_field.h"
 #include "firestore/src/include/firebase/firestore/aggregate_query.h"
 #include "firestore/src/include/firebase/firestore/aggregate_query_snapshot.h"
+#include "firestore/src/include/firebase/firestore/field_value.h"
 
 namespace firebase {
 namespace firestore {
@@ -35,6 +37,7 @@ class AggregateQuerySnapshotInternal : public Wrapper {
 
   AggregateQuery query() const;
   int64_t count() const;
+  FieldValue Get(const AggregateField& aggregate_field) const;
 
   std::size_t Hash() const;
 

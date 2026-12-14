@@ -33,6 +33,10 @@
 		1BAFACA82A449C2B00834979 /* aggregate_query_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACA22A449C2B00834979 /* aggregate_query_test.cc */; };
 		1BAFACAA2A449CBD00834979 /* filter_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACA92A449CBD00834979 /* filter_test.cc */; };
 		1BAFACAB2A449CBD00834979 /* filter_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACA92A449CBD00834979 /* filter_test.cc */; };
+		1BAFACB12A449C2B00834979 /* aggregate_field_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACB02A449C2B00834979 /* aggregate_field_test.cc */; };
+		1BAFACB22A449C2B00834979 /* aggregate_field_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACB02A449C2B00834979 /* aggregate_field_test.cc */; };
+		1BAFACB42A449C2B00834979 /* aggregate_query_integration_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACB32A449C2B00834979 /* aggregate_query_integration_test.cc */; };
+		1BAFACB52A449C2B00834979 /* aggregate_query_integration_test.cc in Sources */ = {isa = PBXBuildFile; fileRef = 1BAFACB32A449C2B00834979 /* aggregate_query_integration_test.cc */; };
 		520BC0391C869159008CFBC3 /* GoogleService-Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = 520BC0381C869159008CFBC3 /* GoogleService-Info.plist */; };
 		5270BB448DF5ECE860FDD68B /* firebase_firestore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EAFAF9474EC412ADCC65F2CC /* firebase_firestore.framework */; };
 		529226D61C85F68000C89379 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 529226D51C85F68000C89379 /* Foundation.framework */; };
@@ -136,6 +140,8 @@
 		1BAFACA12A449C2B00834979 /* aggregate_count_test.cc */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = aggregate_count_test.cc; path = src/aggregate_count_test.cc; sourceTree = "<group>"; };
 		1BAFACA22A449C2B00834979 /* aggregate_query_test.cc */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = aggregate_query_test.cc; path = src/aggregate_query_test.cc; sourceTree = "<group>"; };
 		1BAFACA92A449CBD00834979 /* filter_test.cc */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = filter_test.cc; path = src/filter_test.cc; sourceTree = "<group>"; };
+		1BAFACB02A449C2B00834979 /* aggregate_field_test.cc */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = aggregate_field_test.cc; path = src/aggregate_field_test.cc; sourceTree = "<group>"; };
+		1BAFACB32A449C2B00834979 /* aggregate_query_integration_test.cc */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = aggregate_query_integration_test.cc; path = src/aggregate_query_integration_test.cc; sourceTree = "<group>"; };
 		520BC0381C869159008CFBC3 /* GoogleService-Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = "GoogleService-Info.plist"; sourceTree = "<group>"; };
 		529226D21C85F68000C89379 /* integration_test.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = integration_test.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		529226D51C85F68000C89379 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
@@ -279,6 +285,8 @@
 			children = (
 				1BAFACA92A449CBD00834979 /* filter_test.cc */,
 				1BAFACA12A449C2B00834979 /* aggregate_count_test.cc */,
+				1BAFACB02A449C2B00834979 /* aggregate_field_test.cc */,
+				1BAFACB32A449C2B00834979 /* aggregate_query_integration_test.cc */,
 				1BAFACA02A449C2B00834979 /* aggregate_query_snapshot_test.cc */,
 				1BAFACA22A449C2B00834979 /* aggregate_query_test.cc */,
 				12CCF1DF28FDBD9F00C24941 /* set_options_test.cc */,
@@ -501,6 +509,8 @@
 				D61CFBC126091C3B0035CB2A /* integration_test.cc in Sources */,
 				D6AAAD532606C22D0025C53B /* includes_test.cc in Sources */,
 				1BAFACA52A449C2B00834979 /* aggregate_count_test.cc in Sources */,
+				1BAFACB12A449C2B00834979 /* aggregate_field_test.cc in Sources */,
+				1BAFACB42A449C2B00834979 /* aggregate_query_integration_test.cc in Sources */,
 				D6AAAD502606C22D0025C53B /* numeric_transforms_test.cc in Sources */,
 				D6ED33BE2606CD890058CBF9 /* integration_test_util.cc in Sources */,
 				D6C179EA22CB322900C2651A /* ios_firebase_test_framework.mm in Sources */,
@@ -540,6 +550,8 @@
 			files = (
 				1BAFACAB2A449CBD00834979 /* filter_test.cc in Sources */,
 				1BAFACA62A449C2B00834979 /* aggregate_count_test.cc in Sources */,
+				1BAFACB22A449C2B00834979 /* aggregate_field_test.cc in Sources */,
+				1BAFACB52A449C2B00834979 /* aggregate_query_integration_test.cc in Sources */,
 				BC1D6850267B00EB005DC2DA /* app_framework.cc in Sources */,
 				BC1D6853267B00EB005DC2DA /* transaction_extra_test.cc in Sources */,
 				BC1D683E267B00EB005DC2DA /* integration_test_util.cc in Sources */,
@@ -724,6 +736,11 @@
 				);
 				INFOPLIST_FILE = "$(SRCROOT)/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(inherited)",
+					"-include",
+					"Firestore/core/src/api/aggregate_query.h",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.google.firebase.cpp.firestore.testapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -769,6 +786,11 @@
 				);
 				INFOPLIST_FILE = "$(SRCROOT)/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(inherited)",
+					"-include",
+					"Firestore/core/src/api/aggregate_query.h",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.google.firebase.cpp.firestore.testapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -835,6 +857,11 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(inherited)",
+					"-include",
+					"Firestore/core/src/api/aggregate_query.h",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.google.firebase.cpp.firestore.testapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -902,6 +929,11 @@
 				INFOPLIST_FILE = "$(SRCROOT)/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MTL_FAST_MATH = YES;
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(inherited)",
+					"-include",
+					"Firestore/core/src/api/aggregate_query.h",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.google.firebase.cpp.firestore.testapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
