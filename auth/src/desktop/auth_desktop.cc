@@ -640,7 +640,8 @@ void DestroyUserDataPersist(AuthData* auth_data) {
   auth_data->auth->RemoveAuthStateListener(auth_impl->user_data_persist.get());
 }
 
-void LoadFinishTriggerListeners(AuthData* auth_data) {
+void LoadFinishTriggerListeners(AuthData* auth_data,
+                                bool skip_if_already_loaded) {
   MutexLock destructing_lock(auth_data->destructing_mutex);
   if (auth_data->destructing) {
     // If auth is destructing, abort.
@@ -650,6 +651,12 @@ void LoadFinishTriggerListeners(AuthData* auth_data) {
   // on how many times a listener should be triggered. We would rely on first
   // listener trigger to flip the persistence loading bit.
   MutexLock lock(auth_data->listeners_mutex);
+  if (skip_if_already_loaded && !auth_data->persistent_cache_load_pending.load(
+                                    std::memory_order_acquire)) {
+    // Listeners were already notified by an earlier SignIn*() or SignOut()
+    // that completed before the asynchronous persistent load finished.
+    return;
+  }
   NotifyAuthStateListeners(auth_data);
   NotifyIdTokenListeners(auth_data);
 }

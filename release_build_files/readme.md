@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed a race where calling `Auth::SignOut()` immediately
+      after `Auth::GetAuth()` could still restore the previously persisted user
+      once the asynchronous cache load finished, and ensured persisted user data
+      is deleted on sign-out even before the cache finishes loading.
+      ([#1771](https://github.com/firebase/firebase-cpp-sdk/issues/1771))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

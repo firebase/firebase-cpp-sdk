@@ -465,25 +465,27 @@ void UserDataPersist::OnAuthStateChanged(Auth* auth) {  // NOLINT
   }
 }
 
-void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
-  // This function will change the persistent_cache_load_pending, which is
-  // a critical flag to decide listener trigger event, so lock listener_mutex
-  // to protect it.
+bool AssignLoadedData(const Future<std::string>& future, AuthData* auth_data,
+                      uint64_t expected_generation) {
   if (future.error() == firebase::app::secure::kNoEntry) {
     LogDebug(future.error_message());
-    return;
+    return false;
+  }
+  if (future.error() != firebase::app::secure::kSuccess ||
+      future.result() == nullptr) {
+    return false;
   }
 
   std::string loaded_string = *(future.result());
   if (loaded_string.length() == 0) {
-    return;
+    return false;
   }
 
   // Decode to flatbuffer
   std::string decoded;
   if (!UserSecureManager::AsciiToBinary(loaded_string, &decoded)) {
     LogWarning("Auth: Error decoding persistent user data.");
-    return;
+    return false;
   }
 
   // Verify the Flatbuffer is valid.
@@ -491,13 +493,13 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
       reinterpret_cast<const uint8_t*>(decoded.c_str()), decoded.length());
   if (!VerifyUserDataDesktopBuffer(verifier)) {
     LogWarning("Auth: Error verifying persistent user data.");
-    return;
+    return false;
   }
 
   auto userData = GetUserDataDesktop(decoded.c_str());
   if (userData == nullptr) {
     LogWarning("Auth: Error reading persistent user data.");
-    return;
+    return false;
   }
 
   UserData loaded_user;
@@ -537,27 +539,46 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
     }
   }
 
-  auto writer = UserView::ResetUser(auth_data, loaded_user);
+  auto writer = UserView::ResetUserIfGenerationMatches(auth_data, loaded_user,
+                                                       expected_generation);
+  if (!writer.IsValid()) {
+    return false;
+  }
   writer.ResetUserInfos(loaded_provider_data);
+  return true;
 }
 
-void HandleLoadedData(const Future<std::string>& future, void* auth_data) {
-  auto cast_auth_data = static_cast<AuthData*>(auth_data);
+void HandleLoadedData(const Future<std::string>& future,
+                      AuthData* cast_auth_data, uint64_t expected_generation) {
   MutexLock destructing_lock(cast_auth_data->destructing_mutex);
   if (cast_auth_data->destructing) {
     // If auth is destructing, abort.
     return;
   }
-  AssignLoadedData(future, cast_auth_data);
+  const bool applied_loaded_user =
+      AssignLoadedData(future, cast_auth_data, expected_generation);
   auto scheduler_callback = NewCallback(
-      [](AuthData* callback_auth_data) {
-        // Don't trigger token listeners if token get refreshed, since
-        // it will get triggered inside LoadFinishTriggerListeners anyways.
-        const GetTokenResult get_token_result =
-            EnsureFreshToken(callback_auth_data, false, false);
-        LoadFinishTriggerListeners(callback_auth_data);
+      [](AuthData* callback_auth_data, bool should_refresh_token,
+         uint64_t generation) {
+        auto generation_matches = [callback_auth_data, generation]() {
+          MutexLock lock(callback_auth_data->future_impl.mutex());
+          auto* callback_auth_impl =
+              static_cast<AuthImpl*>(callback_auth_data->auth_impl);
+          return callback_auth_impl != nullptr &&
+                 callback_auth_impl->user_state_generation == generation;
+        };
+        if (should_refresh_token && generation_matches()) {
+          // Don't trigger token listeners if token get refreshed, since
+          // it will get triggered inside LoadFinishTriggerListeners anyways.
+          (void)EnsureFreshToken(callback_auth_data, false, false);
+        }
+        // Only suppress LoadFinishTriggerListeners() if an explicit SignIn*()
+        // or SignOut() already superseded this load and notified listeners.
+        LoadFinishTriggerListeners(
+            callback_auth_data,
+            /*skip_if_already_loaded=*/!generation_matches());
       },
-      cast_auth_data);
+      cast_auth_data, applied_loaded_user, expected_generation);
 
   auto auth_impl = static_cast<AuthImpl*>(cast_auth_data->auth_impl);
   auth_impl->scheduler_.Schedule(scheduler_callback);
@@ -568,9 +589,23 @@ Future<std::string> UserDataPersist::LoadUserData(AuthData* auth_data) {
     return Future<std::string>();
   }
 
-  Future<std::string> future =
-      user_secure_manager_->LoadUserData(auth_data->app->name());
-  future.OnCompletion(HandleLoadedData, auth_data);
+  uint64_t load_generation = 0;
+  Future<std::string> future;
+  {
+    MutexLock lock(mutex_);
+    {
+      MutexLock user_lock(auth_data->future_impl.mutex());
+      auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+      if (auth_impl != nullptr) {
+        load_generation = auth_impl->user_state_generation;
+      }
+    }
+    future = user_secure_manager_->LoadUserData(auth_data->app->name());
+  }
+  future.OnCompletion(
+      [auth_data, load_generation](const Future<std::string>& completed) {
+        HandleLoadedData(completed, auth_data, load_generation);
+      });
   return future;
 }
 
@@ -579,58 +614,63 @@ Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
     return Future<void>();
   }
 
-  const auto user = UserView::GetReader(auth_data);
-  if (!user.IsValid()) {
-    return Future<void>();
-  }
-
-  // Build up a serialized buffer algorithmically:
-  flatbuffers::FlatBufferBuilder builder;
-
-  const auto& user_infos = user.GetUserInfos();
-
-  auto create_callback = [&builder, &user_infos](size_t index) {
-    const auto& user_info = user_infos[index];
-
-    auto uid = builder.CreateString(user_info->uid());
-    auto email = builder.CreateString(user_info->email());
-    auto display_name = builder.CreateString(user_info->display_name());
-    auto photo_url = builder.CreateString(user_info->photo_url());
-    auto provider_id = builder.CreateString(user_info->provider_id());
-    auto phone_number = builder.CreateString(user_info->phone_number());
-
-    return CreateUserProviderData(builder, uid, email, display_name, photo_url,
-                                  provider_id, phone_number);
-  };
-
-  auto provider_data_list =
-      builder.CreateVector<flatbuffers::Offset<UserProviderData>>(
-          user_infos.size(), create_callback);
-
-  // Compile data using schema
-  auto uid = builder.CreateString(user->uid);
-  auto email = builder.CreateString(user->email);
-  auto display_name = builder.CreateString(user->display_name);
-  auto photo_url = builder.CreateString(user->photo_url);
-  auto provider_id = builder.CreateString(user->provider_id);
-  auto phone_number = builder.CreateString(user->phone_number);
-
-  auto id_token = builder.CreateString(user->id_token);
-  auto refresh_token = builder.CreateString(user->refresh_token);
-  auto access_token = builder.CreateString(user->access_token);
-
-  auto desktop = CreateUserDataDesktop(
-      builder, uid, email, display_name, photo_url, provider_id, phone_number,
-      user->is_anonymous, user->is_email_verified, id_token, refresh_token,
-      access_token, user->access_token_expiration_date,
-      user->has_email_password_credential, user->last_sign_in_timestamp,
-      user->creation_timestamp, provider_data_list);
-  builder.Finish(desktop);
-
+  MutexLock lock(mutex_);
   std::string save_string;
-  auto bufferpointer =
-      reinterpret_cast<const char*>(builder.GetBufferPointer());
-  save_string.assign(bufferpointer, bufferpointer + builder.GetSize());
+  {
+    const auto user = UserView::GetReader(auth_data);
+    if (!user.IsValid()) {
+      return Future<void>();
+    }
+
+    // Build up a serialized buffer algorithmically:
+    flatbuffers::FlatBufferBuilder builder;
+
+    const auto& user_infos = user.GetUserInfos();
+
+    auto create_callback = [&builder, &user_infos](size_t index) {
+      const auto& user_info = user_infos[index];
+
+      auto uid = builder.CreateString(user_info->uid());
+      auto email = builder.CreateString(user_info->email());
+      auto display_name = builder.CreateString(user_info->display_name());
+      auto photo_url = builder.CreateString(user_info->photo_url());
+      auto provider_id = builder.CreateString(user_info->provider_id());
+      auto phone_number = builder.CreateString(user_info->phone_number());
+
+      return CreateUserProviderData(builder, uid, email, display_name,
+                                    photo_url, provider_id, phone_number);
+    };
+
+    auto provider_data_list =
+        builder.CreateVector<flatbuffers::Offset<UserProviderData>>(
+            user_infos.size(), create_callback);
+
+    // Compile data using schema
+    auto uid = builder.CreateString(user->uid);
+    auto email = builder.CreateString(user->email);
+    auto display_name = builder.CreateString(user->display_name);
+    auto photo_url = builder.CreateString(user->photo_url);
+    auto provider_id = builder.CreateString(user->provider_id);
+    auto phone_number = builder.CreateString(user->phone_number);
+
+    auto id_token = builder.CreateString(user->id_token);
+    auto refresh_token = builder.CreateString(user->refresh_token);
+    auto access_token = builder.CreateString(user->access_token);
+
+    auto desktop = CreateUserDataDesktop(
+        builder, uid, email, display_name, photo_url, provider_id, phone_number,
+        user->is_anonymous, user->is_email_verified, id_token, refresh_token,
+        access_token, user->access_token_expiration_date,
+        user->has_email_password_credential, user->last_sign_in_timestamp,
+        user->creation_timestamp, provider_data_list);
+    builder.Finish(desktop);
+
+    auto bufferpointer =
+        reinterpret_cast<const char*>(builder.GetBufferPointer());
+    save_string.assign(bufferpointer, bufferpointer + builder.GetSize());
+  }
+  // Release UserView::Reader (future_impl.mutex()) before scheduling secure
+  // storage I/O so future_impl.mutex() stays the innermost lock.
   // Encode flatbuffer
   std::string encoded;
   UserSecureManager::BinaryToAscii(save_string, &encoded);
@@ -639,6 +679,28 @@ Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
 }
 
 Future<void> UserDataPersist::DeleteUserData(AuthData* auth_data) {
+  if (auth_data == nullptr) {
+    return Future<void>();
+  }
+  MutexLock lock(mutex_);
+  return user_secure_manager_->DeleteUserData(auth_data->app->name());
+}
+
+Future<void> UserDataPersist::DeleteUserDataIfGenerationMatches(
+    AuthData* auth_data, uint64_t expected_generation) {
+  if (auth_data == nullptr) {
+    return Future<void>();
+  }
+  MutexLock lock(mutex_);
+  {
+    MutexLock user_lock(auth_data->future_impl.mutex());
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+    if (auth_impl == nullptr ||
+        auth_impl->user_state_generation != expected_generation ||
+        auth_data->user_impl != nullptr) {
+      return Future<void>();
+    }
+  }
   return user_secure_manager_->DeleteUserData(auth_data->app->name());
 }
 

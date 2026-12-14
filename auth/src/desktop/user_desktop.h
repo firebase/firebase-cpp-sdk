@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/secure/user_secure_manager.h"
 
 namespace firebase {
@@ -113,8 +114,11 @@ class UserDataPersist : public firebase::auth::AuthStateListener {
   Future<void> SaveUserData(AuthData* auth_data);
   Future<std::string> LoadUserData(AuthData* auth_data);
   Future<void> DeleteUserData(AuthData* auth_data);
+  Future<void> DeleteUserDataIfGenerationMatches(AuthData* auth_data,
+                                                 uint64_t expected_generation);
 
  private:
+  Mutex mutex_;
   std::unique_ptr<firebase::app::secure::UserSecureManager>
       user_secure_manager_;
 };

@@ -25,9 +25,13 @@
 #include "app/rest/transport_builder.h"
 #include "app/rest/transport_curl.h"
 #include "app/rest/transport_mock.h"
+#include "app/src/app_identifier.h"
+#include "app/src/callback.h"
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/secure/user_secure_internal.h"
+#include "app/src/secure/user_secure_manager.h"
 #include "app/src/semaphore.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "auth/src/desktop/sign_in_flow.h"
@@ -227,6 +231,177 @@ bool WaitOnLoadPersistence(AuthData* auth_data) {
   return load_finished;
 }
 
+// Controllable in-memory UserSecureInternal that can pause LoadUserData() so
+// tests can deterministically order SignOut() / SignIn*() before persistent
+// cache loading completes.
+class BlockingUserSecureInternal : public app::secure::UserSecureInternal {
+ public:
+  BlockingUserSecureInternal(std::string initial_data, bool block_on_load)
+      : stored_data_(std::move(initial_data)),
+        block_on_load_(block_on_load),
+        load_started_(0),
+        allow_load_finish_(0),
+        delete_called_(0),
+        save_called_(0) {}
+
+  std::string LoadUserData(const std::string& /*app_name*/) override {
+    if (block_on_load_) {
+      load_started_.Post();
+      allow_load_finish_.Wait();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stored_data_;
+  }
+
+  void SaveUserData(const std::string& /*app_name*/,
+                    const std::string& user_data) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stored_data_ = user_data;
+      ++save_count_;
+    }
+    save_called_.Post();
+  }
+
+  void DeleteUserData(const std::string& /*app_name*/) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stored_data_.clear();
+      ++delete_count_;
+    }
+    delete_called_.Post();
+  }
+
+  void DeleteAllData() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stored_data_.clear();
+  }
+
+  void WaitForLoadStarted() { load_started_.Wait(); }
+  void AllowLoadToFinish() {
+    if (!load_released_.exchange(true, std::memory_order_acq_rel)) {
+      allow_load_finish_.Post();
+    }
+  }
+  void WaitForDelete() { delete_called_.Wait(); }
+  void WaitForSave() { save_called_.Wait(); }
+
+  void ResetForBlockedLoad() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      delete_count_ = 0;
+      save_count_ = 0;
+      block_on_load_ = true;
+    }
+    load_released_.store(false, std::memory_order_release);
+    while (load_started_.TryWait()) {
+    }
+    while (delete_called_.TryWait()) {
+    }
+    while (save_called_.TryWait()) {
+    }
+  }
+
+  std::string stored_data() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stored_data_;
+  }
+
+  int delete_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return delete_count_;
+  }
+
+  int save_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return save_count_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::string stored_data_;
+  bool block_on_load_;
+  int delete_count_ = 0;
+  int save_count_ = 0;
+  Semaphore load_started_;
+  Semaphore allow_load_finish_;
+  std::atomic<bool> load_released_{false};
+  Semaphore delete_called_;
+  Semaphore save_called_;
+};
+
+// Ensures a paused BlockingUserSecureInternal::LoadUserData() is always
+// released on scope exit so an early ASSERT_* failure cannot deadlock
+// TearDown() -> ~UserSecureManager().
+class ScopedLoadRelease {
+ public:
+  explicit ScopedLoadRelease(BlockingUserSecureInternal* storage)
+      : storage_(storage) {}
+  ~ScopedLoadRelease() {
+    if (storage_ != nullptr) {
+      storage_->AllowLoadToFinish();
+    }
+  }
+
+ private:
+  BlockingUserSecureInternal* storage_;
+};
+
+class CountingTransportMock : public rest::TransportMock {
+ public:
+  static std::atomic<int>& request_count() {
+    static std::atomic<int> count{0};
+    return count;
+  }
+
+  void PerformInternal(
+      rest::Request* request, rest::Response* response,
+      flatbuffers::unique_ptr<rest::Controller>* controller_out) override {
+    request_count().fetch_add(1, std::memory_order_relaxed);
+    rest::TransportMock::PerformInternal(request, response, controller_out);
+  }
+};
+
+BlockingUserSecureInternal* InstallBlockingPersistenceWithPersistedUser(
+    Auth* auth, AuthData* auth_data) {
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  auth->RemoveAuthStateListener(auth_impl->user_data_persist.get());
+
+  // Keep the previous UserDataPersist alive until SaveUserData() below runs on
+  // the shared UserSecureManager scheduler, draining any DeleteUserData()
+  // enqueued during SetUp()'s initial LoadFinishTriggerListeners().
+  auto previous_persist = std::move(auth_impl->user_data_persist);
+
+  auto blocking_storage = std::make_unique<BlockingUserSecureInternal>(
+      /*initial_data=*/"", /*block_on_load=*/false);
+  BlockingUserSecureInternal* storage_ptr = blocking_storage.get();
+  auth_impl->user_data_persist = std::make_unique<UserDataPersist>(
+      std::make_unique<app::secure::UserSecureManager>(
+          std::move(blocking_storage)));
+
+  // Persist a valid serialized user via the real UserDataPersist serializer.
+  SetupAuthDataForPersist(auth_data);
+  WaitForFuture(auth_impl->user_data_persist->SaveUserData(auth_data));
+  UserView::ClearUser(auth_data);
+
+  storage_ptr->ResetForBlockedLoad();
+  {
+    MutexLock lock(auth_data->listeners_mutex);
+    auth_data->persistent_cache_load_pending.store(true,
+                                                   std::memory_order_release);
+  }
+  auth->AddAuthStateListener(auth_impl->user_data_persist.get());
+  return storage_ptr;
+}
+
+void DrainAuthScheduler(AuthData* auth_data) {
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  Semaphore drained(0);
+  auth_impl->scheduler_.Schedule(
+      callback::NewCallback([](Semaphore* sem) { sem->Post(); }, &drained));
+  drained.Wait();
+}
+
 }  // namespace
 
 class AuthDesktopTest : public ::testing::Test {
@@ -253,16 +428,20 @@ class AuthDesktopTest : public ::testing::Test {
     // Reset listeners before signing out.
     id_token_listener.VerifyAndReset();
     auth_state_listener.VerifyAndReset();
-    firebase_auth_->SignOut();
+    if (firebase_auth_) {
+      firebase_auth_->SignOut();
 
-    // Wait for the app to finish any remaining tasks in queue,
-    // specifically delete app data from persistent cache after SignOut.
-    // This is to avoid race conditions where the next test's SignIn
-    // doesn't cause a change in auth state or id tokens because persistent
-    // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+      // Wait for the app to finish any remaining tasks in queue,
+      // specifically delete app data from persistent cache after SignOut.
+      // This is to avoid race conditions where the next test's SignIn
+      // doesn't cause a change in auth state or id tokens because persistent
+      // cache has valid user logged in, preventing listeners from firing.
+      {
+        SleepUponDestruction sleep_for_listeners;
+      }
 
-    firebase_auth_.reset(nullptr);
+      firebase_auth_.reset(nullptr);
+    }
     firebase_app_.reset(nullptr);
     // cppsdk needs to be the last thing torn down, because the mocks are still
     // needed for parts of the firebase destructors.
@@ -283,6 +462,7 @@ class AuthDesktopTest : public ::testing::Test {
   }
 
   AuthData* auth_data() { return firebase_auth_->auth_data_; }
+  static AuthData* auth_data(Auth* auth) { return auth->auth_data_; }
 
   std::unique_ptr<App> firebase_app_;
   std::unique_ptr<Auth> firebase_auth_;
@@ -449,6 +629,475 @@ TEST_F(AuthDesktopTest,
       ::firebase::internal::FnAuthGetCurrentToken, firebase_app_.get(),
       /*args=*/nullptr, &signed_out_token));
   EXPECT_TRUE(signed_out_token.empty());
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1771:
+// Calling Auth::SignOut() before the asynchronous UserDataPersist load finishes
+// must discard the loaded user, avoid refreshing its token, unblock
+// Auth::current_user() with an invalid User, and delete persisted storage.
+TEST_F(
+    AuthDesktopTest,
+    SignOutBeforePersistentLoadCompletesDiscardsLoadedUserAndDeletesStorage) {
+  // Count any outgoing HTTP requests so we can verify EnsureFreshToken() is not
+  // invoked for the discarded persisted user (whose token is expired).
+  CountingTransportMock::request_count().store(0, std::memory_order_relaxed);
+  rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+    return flatbuffers::unique_ptr<rest::Transport>(new CountingTransportMock);
+  });
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data()->auth_impl);
+  BlockingUserSecureInternal* storage_ptr =
+      InstallBlockingPersistenceWithPersistedUser(firebase_auth_.get(),
+                                                  auth_data());
+  ASSERT_FALSE(storage_ptr->stored_data().empty());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+  auth_impl->user_data_persist->LoadUserData(auth_data());
+
+  ScopedLoadRelease release_load(storage_ptr);
+  // Ensure LoadUserData() is actively in flight before calling SignOut().
+  storage_ptr->WaitForLoadStarted();
+  firebase_auth_->SignOut();
+
+  // Start current_user() on a worker thread while load is still pending so we
+  // also verify CurrentUserBlockListener unblocks cleanly.
+  bool observed_valid_user = true;
+  std::thread current_user_thread([&]() {
+    observed_valid_user = firebase_auth_->current_user().is_valid();
+  });
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  // Allow the delayed LoadUserData() to finish after SignOut().
+  storage_ptr->AllowLoadToFinish();
+  current_user_thread.join();
+  storage_ptr->WaitForDelete();
+  DrainAuthScheduler(auth_data());
+
+  EXPECT_FALSE(observed_valid_user);
+  EXPECT_FALSE(firebase_auth_->current_user().is_valid());
+  EXPECT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+  EXPECT_GE(storage_ptr->delete_count(), 1);
+  EXPECT_TRUE(storage_ptr->stored_data().empty());
+  EXPECT_EQ(
+      CountingTransportMock::request_count().load(std::memory_order_relaxed),
+      0);
+}
+
+// Verifies that signing in after an early SignOut() while the initial
+// persistent cache load is still in flight is not overwritten when the delayed
+// load completes with the stale persisted user.
+TEST_F(AuthDesktopTest,
+       SignInAfterEarlySignOutNotOverwrittenByDelayedPersistentLoad) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"idtoken123\","
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"localid123\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      FakeSuccessfulResponse("GetAccountInfoResponse",
+                             "\"users\": ["
+                             "  {"
+                             "    \"localId\": \"localid123\","
+                             "    \"lastLoginAt\": \"123\","
+                             "    \"createdAt\": \"123\""
+                             "  }"
+                             "]");
+  InitializeConfigWithFakes(fakes);
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data()->auth_impl);
+  BlockingUserSecureInternal* storage_ptr =
+      InstallBlockingPersistenceWithPersistedUser(firebase_auth_.get(),
+                                                  auth_data());
+  ASSERT_FALSE(storage_ptr->stored_data().empty());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+  auth_impl->user_data_persist->LoadUserData(auth_data());
+
+  ScopedLoadRelease release_load(storage_ptr);
+  storage_ptr->WaitForLoadStarted();
+  firebase_auth_->SignOut();
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  // Sign in a new user before the delayed persistent load finishes.
+  AuthResult result = WaitForFuture(firebase_auth_->SignInAnonymously());
+  ASSERT_TRUE(result.user.is_valid());
+  ASSERT_EQ(result.user.uid(), "localid123");
+
+  // Release the stale persistent load and wait for both storage tasks and the
+  // auth scheduler callback scheduled by HandleLoadedData() to drain.
+  storage_ptr->AllowLoadToFinish();
+  storage_ptr->WaitForDelete();
+  storage_ptr->WaitForSave();
+
+  DrainAuthScheduler(auth_data());
+
+  User current = firebase_auth_->current_user();
+  EXPECT_TRUE(current.is_valid());
+  EXPECT_EQ(current.uid(), "localid123");
+  EXPECT_EQ(storage_ptr->save_count(), 1);
+}
+
+// Verifies the happy path for ResetUserIfGenerationMatches(): when no SignOut()
+// or SignIn*() intervenes, persistent cache loading restores the persisted user
+// and refreshes its expired ID token.
+TEST_F(AuthDesktopTest,
+       PersistentLoadRestoresUserAndRefreshesExpiredTokenWhenUninterrupted) {
+  FakeSetT fakes;
+  fakes[std::string("https://securetoken.googleapis.com/v1/token?key=") +
+        API_KEY] =
+      FakeSuccessfulResponse("SecureTokenResponse",
+                             "\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"refreshed_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"persist_id\","
+                             "\"project_id\": \"53101460582\"");
+  InitializeConfigWithFakes(fakes);
+
+  CountingTransportMock::request_count().store(0, std::memory_order_relaxed);
+  rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+    return flatbuffers::unique_ptr<rest::Transport>(new CountingTransportMock);
+  });
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data()->auth_impl);
+  BlockingUserSecureInternal* storage_ptr =
+      InstallBlockingPersistenceWithPersistedUser(firebase_auth_.get(),
+                                                  auth_data());
+  ASSERT_FALSE(storage_ptr->stored_data().empty());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+  auth_impl->user_data_persist->LoadUserData(auth_data());
+
+  ScopedLoadRelease release_load(storage_ptr);
+  storage_ptr->WaitForLoadStarted();
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  storage_ptr->AllowLoadToFinish();
+
+  User current = firebase_auth_->current_user();
+  DrainAuthScheduler(auth_data());
+  EXPECT_TRUE(current.is_valid());
+  EXPECT_EQ(current.uid(), "persist_id");
+  EXPECT_EQ(current.email(), "test@persist.com");
+  EXPECT_EQ(
+      CountingTransportMock::request_count().load(std::memory_order_relaxed),
+      1);
+
+  std::string token;
+  EXPECT_TRUE(firebase_app_->function_registry()->CallFunction(
+      ::firebase::internal::FnAuthGetCurrentToken, firebase_app_.get(),
+      /*args=*/nullptr, &token));
+  EXPECT_EQ(token, "refreshed_id_token");
+}
+
+// Verifies the race window where SignOut() runs after AssignLoadedData() has
+// applied the persisted user but before the auth scheduler callback executes
+// EnsureFreshToken() and LoadFinishTriggerListeners().
+TEST_F(
+    AuthDesktopTest,
+    SignOutAfterAssignLoadedDataBeforeRefreshSkipsRefreshAndDuplicateNotify) {
+  CountingTransportMock::request_count().store(0, std::memory_order_relaxed);
+  rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+    return flatbuffers::unique_ptr<rest::Transport>(new CountingTransportMock);
+  });
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data()->auth_impl);
+  BlockingUserSecureInternal* storage_ptr =
+      InstallBlockingPersistenceWithPersistedUser(firebase_auth_.get(),
+                                                  auth_data());
+  ASSERT_FALSE(storage_ptr->stored_data().empty());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  // Pause auth_impl->scheduler_ so HandleLoadedData()'s scheduled callback
+  // cannot run until after SignOut() executes.
+  struct SchedulerBlocker {
+    Semaphore blocked{0};
+    Semaphore allow{0};
+    Semaphore done{0};
+    std::atomic<bool> released{false};
+
+    void ReleaseAndWait() {
+      if (!released.exchange(true, std::memory_order_acq_rel)) {
+        allow.Post();
+        done.Wait();
+      }
+    }
+
+    ~SchedulerBlocker() { ReleaseAndWait(); }
+  } scheduler_blocker;
+
+  auth_impl->scheduler_.Schedule(callback::NewCallback(
+      [](SchedulerBlocker* blocker) {
+        blocker->blocked.Post();
+        blocker->allow.Wait();
+        blocker->done.Post();
+      },
+      &scheduler_blocker));
+  scheduler_blocker.blocked.Wait();
+
+  auth_impl->user_data_persist->LoadUserData(auth_data());
+
+  ScopedLoadRelease release_load(storage_ptr);
+  storage_ptr->WaitForLoadStarted();
+  storage_ptr->AllowLoadToFinish();
+
+  // Drain UserSecureManager's FIFO scheduler so AssignLoadedData() and
+  // HandleLoadedData()'s Schedule() call have completed.
+  // Keep barrier_mgr alive until after SignOut()'s DeleteUserData() runs on
+  // the shared scheduler so barrier_mgr's RequestData is fully destroyed
+  // before barrier_mgr goes out of scope.
+  app::secure::UserSecureManager barrier_mgr(
+      std::make_unique<BlockingUserSecureInternal>("",
+                                                   /*block_on_load=*/false));
+  Future<void> barrier_future = barrier_mgr.DeleteUserData("barrier");
+  WaitForFuture(barrier_future);
+
+  ASSERT_TRUE(UserView::GetReader(auth_data()).IsValid());
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  // SignOut() runs after AssignLoadedData() but before EnsureFreshToken().
+  firebase_auth_->SignOut();
+  storage_ptr->WaitForDelete();
+
+  // Now allow HandleLoadedData()'s scheduled callback to execute and drain.
+  scheduler_blocker.ReleaseAndWait();
+  DrainAuthScheduler(auth_data());
+
+  EXPECT_FALSE(firebase_auth_->current_user().is_valid());
+  EXPECT_EQ(
+      CountingTransportMock::request_count().load(std::memory_order_relaxed),
+      0);
+  EXPECT_EQ(storage_ptr->delete_count(), 1);
+}
+
+// Verifies that if NotifyIdTokenListeners() runs between AssignLoadedData() and
+// HandleLoadedData()'s scheduler callback (for example, from
+// IdTokenRefreshThread), flipping persistent_cache_load_pending to false before
+// AuthStateListeners have run, LoadFinishTriggerListeners() still notifies
+// AuthStateListeners so callers blocked in Auth::current_user() unblock.
+TEST_F(AuthDesktopTest,
+       NotifyIdTokenListenersBeforeLoadFinishDoesNotDeadlockCurrentUser) {
+  FakeSetT fakes;
+  fakes[std::string("https://securetoken.googleapis.com/v1/token?key=") +
+        API_KEY] =
+      FakeSuccessfulResponse("SecureTokenResponse",
+                             "\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"refreshed_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"persist_id\","
+                             "\"project_id\": \"53101460582\"");
+  InitializeConfigWithFakes(fakes);
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data()->auth_impl);
+  BlockingUserSecureInternal* storage_ptr =
+      InstallBlockingPersistenceWithPersistedUser(firebase_auth_.get(),
+                                                  auth_data());
+  ASSERT_FALSE(storage_ptr->stored_data().empty());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  // Pause auth_impl->scheduler_ so HandleLoadedData()'s callback waits while
+  // we simulate an intervening NotifyIdTokenListeners().
+  struct SchedulerBlocker {
+    Semaphore blocked{0};
+    Semaphore allow{0};
+    Semaphore done{0};
+    std::atomic<bool> released{false};
+
+    void ReleaseAndWait() {
+      if (!released.exchange(true, std::memory_order_acq_rel)) {
+        allow.Post();
+        done.Wait();
+      }
+    }
+
+    ~SchedulerBlocker() { ReleaseAndWait(); }
+  } scheduler_blocker;
+
+  auth_impl->scheduler_.Schedule(callback::NewCallback(
+      [](SchedulerBlocker* blocker) {
+        blocker->blocked.Post();
+        blocker->allow.Wait();
+        blocker->done.Post();
+      },
+      &scheduler_blocker));
+  scheduler_blocker.blocked.Wait();
+
+  auth_impl->user_data_persist->LoadUserData(auth_data());
+  ScopedLoadRelease release_load(storage_ptr);
+  storage_ptr->WaitForLoadStarted();
+  storage_ptr->AllowLoadToFinish();
+
+  // Drain UserSecureManager's FIFO scheduler so AssignLoadedData() and
+  // HandleLoadedData()'s Schedule() call have completed.
+  app::secure::UserSecureManager barrier_mgr(
+      std::make_unique<BlockingUserSecureInternal>("",
+                                                   /*block_on_load=*/false));
+  Future<void> barrier_future = barrier_mgr.DeleteUserData("barrier");
+  WaitForFuture(barrier_future);
+
+  // Start a thread blocked in current_user() on CurrentUserBlockListener.
+  size_t initial_listener_count = 0;
+  {
+    MutexLock lock(auth_data()->listeners_mutex);
+    initial_listener_count = auth_data()->listeners.size();
+  }
+  bool observed_valid_user = false;
+  std::string observed_uid;
+  std::thread current_user_thread([&]() {
+    User user = firebase_auth_->current_user();
+    observed_valid_user = user.is_valid();
+    if (observed_valid_user) {
+      observed_uid = user.uid();
+    }
+  });
+  while (true) {
+    {
+      MutexLock lock(auth_data()->listeners_mutex);
+      if (auth_data()->listeners.size() > initial_listener_count) {
+        break;
+      }
+    }
+    std::this_thread::yield();
+  }
+
+  // Simulate IdTokenRefreshThread calling NotifyIdTokenListeners() first,
+  // which clears persistent_cache_load_pending without notifying
+  // AuthStateListeners.
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(1);
+  NotifyIdTokenListeners(auth_data());
+  EXPECT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+
+  // Release HandleLoadedData()'s callback and verify current_user() unblocks
+  // with the restored user rather than deadlocking.
+  scheduler_blocker.ReleaseAndWait();
+  current_user_thread.join();
+  DrainAuthScheduler(auth_data());
+  storage_ptr->WaitForSave();
+
+  EXPECT_TRUE(observed_valid_user);
+  EXPECT_EQ(observed_uid, "persist_id");
+}
+
+// End-to-end regression test for #1771: persists a user, restarts App/Auth and
+// immediately calls SignOut() after GetAuth(), then restarts again to verify
+// the persisted user was deleted and is not restored.
+TEST_F(AuthDesktopTest,
+       SignOutImmediatelyAfterGetAuthDeletesPersistedUserAcrossRestart) {
+  // Tear down the fixture's default Auth/App first so each session below is
+  // the sole UserSecureManager owner and cleanly joins its shared scheduler on
+  // scope exit.
+  firebase_auth_.reset();
+  firebase_app_.reset();
+
+  // Provide a mock securetoken response in case Session 2's asynchronous load
+  // reaches EnsureFreshToken() before SignOut() executes.
+  FakeSetT fakes;
+  fakes[std::string("https://securetoken.googleapis.com/v1/token?key=") +
+        API_KEY] =
+      FakeSuccessfulResponse("SecureTokenResponse",
+                             "\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"refreshed_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"persist_id\","
+                             "\"project_id\": \"53101460582\"");
+  InitializeConfigWithFakes(fakes);
+
+  const char* kAppName = "signout_restart_test_app";
+  AppOptions options = testing::MockAppOptions();
+  options.set_app_id("com.firebase.test.issue1771");
+  options.set_api_key(API_KEY);
+  const std::string app_identifier =
+      internal::CreateAppIdentifierFromOptions(options);
+
+  // Ensure any persisted entry is cleaned up on exit (including failure paths)
+  // so macOS/Windows host keystores are never polluted.
+  struct ScopedStorageCleanup {
+    std::string app_id;
+    std::string app_name;
+    ~ScopedStorageCleanup() {
+      app::secure::UserSecureManager cleaner("auth", app_id.c_str());
+      Future<void> delete_future = cleaner.DeleteUserData(app_name);
+      while (delete_future.status() == kFutureStatusPending) {
+      }
+    }
+  } cleanup{app_identifier, kAppName};
+
+  // Session 1: persist a user to secure storage and shut down without signing
+  // out.
+  {
+    std::unique_ptr<App> app(App::Create(options, kAppName));
+    std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+    ASSERT_NE(nullptr, auth);
+    AuthData* data = auth_data(auth.get());
+    ASSERT_TRUE(WaitOnLoadPersistence(data));
+    SetupAuthDataForPersist(data);
+    auto* auth_impl = static_cast<AuthImpl*>(data->auth_impl);
+    WaitForFuture(auth_impl->user_data_persist->SaveUserData(data));
+  }
+
+  // Confirm Session 1 actually persisted data so this test cannot pass
+  // vacuously on headless CI environments without a working OS keystore.
+  {
+    app::secure::UserSecureManager verifier("auth", app_identifier.c_str());
+    Future<std::string> check_future = verifier.LoadUserData(kAppName);
+    while (check_future.status() == kFutureStatusPending) {
+    }
+    if (check_future.error() == app::secure::kNoEntry) {
+      GTEST_SKIP() << "OS secure storage unavailable in this environment.";
+    }
+    ASSERT_EQ(check_future.error(), app::secure::kSuccess);
+  }
+
+  // Session 2: immediately SignOut() right after GetAuth().
+  {
+    std::unique_ptr<App> app(App::Create(options, kAppName));
+    std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+    ASSERT_NE(nullptr, auth);
+    auth->SignOut();
+    EXPECT_FALSE(auth->current_user().is_valid());
+
+    // Enqueue a LoadUserData() on the shared UserSecureManager scheduler after
+    // SignOut() so we deterministically observe that DeleteUserData() ran.
+    app::secure::UserSecureManager verifier("auth", app_identifier.c_str());
+    {
+      Future<std::string> check_future = verifier.LoadUserData(kAppName);
+      while (check_future.status() == kFutureStatusPending) {
+      }
+      EXPECT_EQ(check_future.error(), app::secure::kNoEntry);
+    }
+    // Destroy Auth before verifier so verifier drops the scheduler refcount to
+    // zero and joins the shared worker thread cleanly.
+    auth.reset();
+    app.reset();
+  }
+
+  // Session 3: restart and verify no persisted user is restored.
+  {
+    std::unique_ptr<App> app(App::Create(options, kAppName));
+    std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+    ASSERT_NE(nullptr, auth);
+    EXPECT_FALSE(auth->current_user().is_valid());
+  }
 }
 
 TEST_F(AuthDesktopTest, TestSignInWithProviderReturnsUnsupportedError) {

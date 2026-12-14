@@ -169,6 +169,12 @@ struct AuthImpl {
   std::string language_code;
 
   std::string assigned_emulator_url;
+
+  // Monotonically incremented under AuthData::future_impl.mutex() whenever the
+  // current user state is explicitly modified (SignOut or sign-in). Used by
+  // HandleLoadedData() to discard stale persistent-cache loads that raced with
+  // an explicit sign-out or sign-in.
+  uint64_t user_state_generation = 0;
 };
 
 // Constant, describing how often we automatically fetch a new auth token.
@@ -222,7 +228,8 @@ class ExponentialBackoff {
 
 void InitializeUserDataPersist(AuthData* auth_data);
 void DestroyUserDataPersist(AuthData* auth_data);
-void LoadFinishTriggerListeners(AuthData* auth_data);
+void LoadFinishTriggerListeners(AuthData* auth_data,
+                                bool skip_if_already_loaded = false);
 
 }  // namespace auth
 }  // namespace firebase

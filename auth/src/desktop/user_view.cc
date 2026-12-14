@@ -14,6 +14,10 @@
 
 #include "auth/src/desktop/user_view.h"
 
+#include <cstdint>
+
+#include "auth/src/desktop/auth_desktop.h"
+
 namespace firebase {
 namespace auth {
 
@@ -56,6 +60,10 @@ UserView::Writer UserView::ResetUser(AuthData* const auth_data,
   Mutex& mutex = auth_data->future_impl.mutex();
   mutex.Acquire();
 
+  if (auth_data->auth_impl != nullptr) {
+    ++static_cast<AuthImpl*>(auth_data->auth_impl)->user_state_generation;
+  }
+
   {
     UserView* user = CastToUser(auth_data);
     if (user && out_previous_user) {
@@ -70,11 +78,46 @@ UserView::Writer UserView::ResetUser(AuthData* const auth_data,
   return Writer(&mutex, &CastToUser(auth_data)->user_data_, *auth_data);
 }
 
+UserView::Writer UserView::ResetUserIfGenerationMatches(
+    AuthData* const auth_data, const UserData& user_data,
+    uint64_t expected_generation) {
+  FIREBASE_ASSERT_RETURN(Writer(), auth_data);
+
+  Mutex& mutex = auth_data->future_impl.mutex();
+  mutex.Acquire();
+
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl != nullptr &&
+      auth_impl->user_state_generation != expected_generation) {
+    mutex.Release();
+    return Writer();
+  }
+
+  {
+    UserView* user = CastToUser(auth_data);
+    delete user;
+  }
+  auth_data->user_impl = new UserView(user_data);
+
+  // Ownership of mutex is transferred to Writer, which will take care to
+  // release it in the destructor.
+  return Writer(&mutex, &CastToUser(auth_data)->user_data_, *auth_data);
+}
+
 void UserView::ClearUser(AuthData* const auth_data,
-                         UserData* const out_previous_user) {
+                         UserData* const out_previous_user,
+                         uint64_t* const out_generation) {
   FIREBASE_ASSERT_RETURN_VOID(auth_data);
 
   MutexLock lock(auth_data->future_impl.mutex());
+
+  if (auth_data->auth_impl != nullptr) {
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+    ++auth_impl->user_state_generation;
+    if (out_generation != nullptr) {
+      *out_generation = auth_impl->user_state_generation;
+    }
+  }
 
   {
     UserView* user = CastToUser(auth_data);

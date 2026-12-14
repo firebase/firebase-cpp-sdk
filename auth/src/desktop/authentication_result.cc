@@ -14,8 +14,10 @@
 
 #include "auth/src/desktop/authentication_result.h"
 
+#include <cstdint>
 #include <vector>
 
+#include "auth/src/desktop/auth_desktop.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/user_view.h"
 
@@ -76,10 +78,21 @@ void AuthenticationResult::SignOut(AuthData* const auth_data) {
   // Save the previous user state to be able to check whether listeners should
   // be notified later on.
   UserData previous_user;
-  UserView::ClearUser(auth_data, &previous_user);
+  uint64_t sign_out_generation = 0;
+  UserView::ClearUser(auth_data, &previous_user, &sign_out_generation);
 
   if (!previous_user.uid.empty()) {
     NotifyAuthStateListeners(auth_data);
+  } else if (auth_data->auth_impl != nullptr) {
+    // Even if no user is currently loaded in memory (for example, SignOut() was
+    // called before the asynchronous persistent cache load completed), delete
+    // any persisted user data so a subsequent restart does not restore the
+    // signed-out user, unless a subsequent sign-in has already superseded it.
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+    if (auth_impl->user_data_persist != nullptr) {
+      auth_impl->user_data_persist->DeleteUserDataIfGenerationMatches(
+          auth_data, sign_out_generation);
+    }
   }
   if (!previous_user.id_token.empty()) {
     NotifyIdTokenListeners(auth_data);

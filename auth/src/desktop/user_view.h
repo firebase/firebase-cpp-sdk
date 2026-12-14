@@ -17,6 +17,7 @@
 
 #include <assert.h>
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -119,15 +120,27 @@ class UserView {
   static Writer ResetUser(AuthData* auth_data, const UserData& user_data,
                           UserData* const out_previous_user = nullptr);
 
+  // Like ResetUser(), but only replaces the current user if AuthImpl's
+  // user_state_generation still equals expected_generation, and does not
+  // increment user_state_generation. Returns an invalid Writer if the
+  // generation has changed.
+  // Thread-safe.
+  static Writer ResetUserIfGenerationMatches(AuthData* auth_data,
+                                             const UserData& user_data,
+                                             uint64_t expected_generation);
+
   // Deletes the currently signed-in user and clears UserInfos. Optionally,
   // provide out_previous_user to save the previous user's state before it's
   // overwritten.
+  // Optionally, provide out_generation to receive the updated
+  // AuthImpl::user_state_generation.
   //
   // If there is no currently signed-in user, this is a no-op.
   //
   // Thread-safe.
   static void ClearUser(AuthData* auth_data,
-                        UserData* out_previous_user = nullptr);
+                        UserData* out_previous_user = nullptr,
+                        uint64_t* out_generation = nullptr);
 
   // Returns a read-only view of the currently signed-in user, if any. Be
   // careful to check Reader.IsValid() before accessing!
