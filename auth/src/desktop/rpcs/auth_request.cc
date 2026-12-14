@@ -16,6 +16,8 @@
 
 #include <assert.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -25,12 +27,17 @@
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/future.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/semaphore.h"
 #include "auth/src/desktop/auth_desktop.h"
 #include "auth/src/include/firebase/auth.h"
 #include "firebase/log.h"
 
 namespace {
-const int kAppCheckTokenTimeoutMs = 10000;
+constexpr int kAppCheckTokenTimeoutMs = 10000;
+constexpr int64_t kAuthConnectTimeoutMs = 10000;
+constexpr int64_t kAuthTimeoutMs = 30000;
+constexpr int64_t kAuthLowSpeedLimitBytesPerSec = 1;
+constexpr int64_t kAuthLowSpeedTimeSeconds = 15;
 }  // namespace
 
 namespace firebase {
@@ -40,8 +47,19 @@ namespace auth {
 const char* kHeaderFirebaseLocale = "X-Firebase-Locale";
 
 AuthRequest::AuthRequest(::firebase::App& app, const char* schema,
-                         bool deliver_heartbeat)
-    : RequestJson(schema), app(app) {
+                         bool deliver_heartbeat, AuthData* auth_data)
+    : RequestJson(schema), app(app), auth_data_(auth_data) {
+  options_.connect_timeout_ms = kAuthConnectTimeoutMs;
+  options_.timeout_ms = kAuthTimeoutMs;
+  options_.low_speed_limit_bytes_per_sec = kAuthLowSpeedLimitBytesPerSec;
+  options_.low_speed_time_seconds = kAuthLowSpeedTimeSeconds;
+
+  AuthImpl* auth_impl = (auth_data_ && auth_data_->auth_impl)
+                            ? static_cast<AuthImpl*>(auth_data_->auth_impl)
+                            : nullptr;
+  if (auth_impl && auth_impl->IsShuttingDown()) {
+    return;
+  }
   if (deliver_heartbeat) {
     std::shared_ptr<heartbeat::HeartbeatController> heartbeat_controller =
         app.GetHeartbeatController();
@@ -64,10 +82,38 @@ AuthRequest::AuthRequest(::firebase::App& app, const char* schema,
         registry->CallFunction(::firebase::internal::FnAppCheckGetTokenAsync,
                                &app, nullptr, &app_check_future);
     if (succeeded && app_check_future.status() != kFutureStatusInvalid) {
-      const std::string* token =
-          app_check_future.Await(kAppCheckTokenTimeoutMs);
-      if (token && app_check_future.error() == 0 && !token->empty()) {
-        add_header("X-Firebase-AppCheck", token->c_str());
+      if (auth_impl != nullptr) {
+        auto wakeup_sem = std::make_shared<Semaphore>(0);
+        bool registered = false;
+        {
+          MutexLock lock(auth_impl->active_request_mutex_);
+          if (!auth_impl->IsShuttingDown()) {
+            auth_impl->active_app_check_wakeups_.push_back(wakeup_sem);
+            registered = true;
+          }
+        }
+        if (registered) {
+          auto callback_handle = app_check_future.AddOnCompletion(
+              [wakeup_sem](const Future<std::string>&) { wakeup_sem->Post(); });
+          wakeup_sem->TimedWait(kAppCheckTokenTimeoutMs);
+          app_check_future.RemoveOnCompletion(callback_handle);
+          {
+            MutexLock lock(auth_impl->active_request_mutex_);
+            auto& wakeups = auth_impl->active_app_check_wakeups_;
+            wakeups.erase(
+                std::remove(wakeups.begin(), wakeups.end(), wakeup_sem),
+                wakeups.end());
+          }
+        }
+      } else {
+        app_check_future.Await(kAppCheckTokenTimeoutMs);
+      }
+      if ((!auth_impl || !auth_impl->IsShuttingDown()) &&
+          app_check_future.status() == kFutureStatusComplete &&
+          app_check_future.error() == 0 &&
+          app_check_future.result() != nullptr &&
+          !app_check_future.result()->empty()) {
+        add_header("X-Firebase-AppCheck", app_check_future.result()->c_str());
       }
     }
   }
@@ -77,10 +123,15 @@ std::string AuthRequest::GetUrl(const char* server_url) {
   if (server_url == nullptr) {
     return "";
   }
-  Auth* auth_ptr = Auth::GetAuth(&app);
-  std::string assigned_emulator_url =
-      static_cast<AuthImpl*>(auth_ptr->auth_data_->auth_impl)
-          ->assigned_emulator_url;
+  std::string assigned_emulator_url;
+  if (auth_data_ != nullptr && auth_data_->auth_impl != nullptr) {
+    assigned_emulator_url = GetEmulatorUrl(*auth_data_);
+  } else {
+    Auth* auth_ptr = Auth::FindAuth(&app);
+    if (auth_ptr != nullptr && auth_ptr->auth_data_ != nullptr) {
+      assigned_emulator_url = GetEmulatorUrl(*auth_ptr->auth_data_);
+    }
+  }
 
   if (assigned_emulator_url.empty()) {
     std::string url(kHttps);

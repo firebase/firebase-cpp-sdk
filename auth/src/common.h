@@ -39,6 +39,18 @@ void InitPlatformAuth(AuthData* auth_data);
 // Platform-specific method to destroy the wrapped Auth class.
 void DestroyPlatformAuth(AuthData* auth_data);
 
+// Registers any platform-specific FunctionRegistry hooks once Auth is visible
+// in the global App-to-Auth map.
+void RegisterPlatformAuthFunctions(AuthData* auth_data);
+
+// Unregisters any platform-specific FunctionRegistry hooks while Auth is being
+// detached from the global App-to-Auth map.
+void UnregisterPlatformAuthFunctions(AuthData* auth_data);
+
+// Cancels in-flight platform auth work (e.g. network requests, App Check waits,
+// and background refreshers) so pending futures drain promptly during teardown.
+void CancelPlatformAuth(AuthData* auth_data);
+
 // Platform-specific method that causes a heartbeat to be logged.
 // See go/firebase-platform-logging-design for more information.
 void LogHeartbeat(Auth* auth);

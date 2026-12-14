@@ -119,9 +119,6 @@ if(WIN32)
     # Enable SCHANNEL for Windows
     -DUSE_SCHANNEL
     -DUSE_WINDOWS_SSPI
-    # Force synchronous DNS
-    # (async DNS does not work with SCHANNEL).
-    -DUSE_SYNC_DNS
   )
 elseif(APPLE)
   # MacOS does not have any unique definitions.

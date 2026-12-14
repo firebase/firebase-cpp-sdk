@@ -519,6 +519,10 @@ if(DESKTOP)
   set(CURL_DISABLE_TFTP ON)
   set(CURL_DISABLE_WEBSOCKETS OFF)
 
+  # Explicitly enable libcurl's threaded DNS resolver across Windows, macOS,
+  # and Linux so DNS resolution is non-blocking and honors connect timeouts.
+  set(ENABLE_THREADED_RESOLVER ON)
+
   # Skip building curl's test suite and example binaries.
   set(BUILD_TESTING OFF)
   set(BUILD_EXAMPLES OFF)

@@ -18,8 +18,10 @@
 #include <firebase/auth.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,13 +112,22 @@ class UserDataPersist : public firebase::auth::AuthStateListener {
 
   void OnAuthStateChanged(Auth* auth) override;
 
-  Future<void> SaveUserData(AuthData* auth_data);
+  // Marks that the next OnAuthStateChanged() triggered by initial local cache
+  // restoration should skip rewriting the unchanged cached user back to disk.
+  void SuppressNextSaveForInitialLoad() {
+    suppress_next_save_for_initial_load_.store(true, std::memory_order_release);
+  }
+
+  Future<void> SaveUserData(
+      AuthData* auth_data,
+      std::optional<uint64_t> expected_session_gen = std::nullopt);
   Future<std::string> LoadUserData(AuthData* auth_data);
   Future<void> DeleteUserData(AuthData* auth_data);
 
  private:
   std::unique_ptr<firebase::app::secure::UserSecureManager>
       user_secure_manager_;
+  std::atomic<bool> suppress_next_save_for_initial_load_{false};
 };
 
 }  // namespace auth

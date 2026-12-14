@@ -116,6 +116,27 @@ if(MSVC)
   )
 endif()
 
+firebase_cpp_cc_test(firebase_app_rest_transport_curl_timeout_test
+  SOURCES
+    transport_curl_timeout_test.cc
+  INCLUDES
+    ${CURL_SOURCE_DIR}/include
+  DEPENDS
+    firebase_rest_lib
+    libcurl
+)
+if(WIN32)
+  target_compile_definitions(firebase_app_rest_transport_curl_timeout_test
+    PRIVATE
+      -DWIN32_LEAN_AND_MEAN
+      -DCURL_STATICLIB=1
+  )
+  target_link_libraries(firebase_app_rest_transport_curl_timeout_test
+    PRIVATE
+      ws2_32
+  )
+endif()
+
 firebase_cpp_cc_test(firebase_app_rest_www_form_url_encoded_test
   SOURCES
     www_form_url_encoded_test.cc

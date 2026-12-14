@@ -15,6 +15,7 @@
 #ifndef FIREBASE_AUTH_SRC_DESKTOP_AUTH_UTIL_H_
 #define FIREBASE_AUTH_SRC_DESKTOP_AUTH_UTIL_H_
 
+#include <algorithm>
 #include <cassert>
 #include <memory>
 #include <vector>
@@ -76,6 +77,11 @@ Future<ResultT> CallAsync(
 template <typename T>
 T GetResponse(const rest::Request& request);
 
+// Sends the given request on the network, registering the transport with
+// `auth_data` so CancelPlatformAuth() can abort it immediately on teardown.
+template <typename T>
+T GetResponse(AuthData* auth_data, const rest::Request& request);
+
 // Implementation
 
 template <typename ResultT, typename RequestT>
@@ -106,6 +112,35 @@ template <typename T>
 inline T GetResponse(const rest::Request& request) {
   T response;
   firebase::rest::CreateTransport()->Perform(request, &response);
+  return response;
+}
+
+template <typename T>
+inline T GetResponse(AuthData* auth_data, const rest::Request& request) {
+  T response;
+  if (!auth_data || !auth_data->auth_impl) {
+    firebase::rest::CreateTransport()->Perform(request, &response);
+    return response;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  auto transport = firebase::rest::CreateTransport();
+  {
+    MutexLock lock(auth_impl->active_request_mutex_);
+    if (auth_impl->IsShuttingDown()) {
+      response.set_status(rest::util::HttpNoContent);
+      response.MarkFailed();
+      return response;
+    }
+    auth_impl->active_transports_.push_back(transport.get());
+  }
+  transport->Perform(request, &response);
+  {
+    MutexLock lock(auth_impl->active_request_mutex_);
+    auto& transports = auth_impl->active_transports_;
+    transports.erase(
+        std::remove(transports.begin(), transports.end(), transport.get()),
+        transports.end());
+  }
   return response;
 }
 

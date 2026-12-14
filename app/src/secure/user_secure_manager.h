@@ -21,6 +21,7 @@
 #include <string>
 
 #include "app/src/include/firebase/future.h"
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/safe_reference.h"
 #include "app/src/secure/user_secure_data_handle.h"
@@ -65,10 +66,17 @@ class UserSecureManager {
   static void BinaryToAscii(const std::string& original, std::string* encoded);
 
  private:
+  struct ScheduledOperation {
+    scheduler::RequestHandle request_handle;
+    uint64_t op_id = 0;
+  };
+
   // Cancel already scheduled tasks in destruction.
   void CancelScheduledTasks();
 
-  void CancelOperation(SecureOperationType operation_type);
+  // Cancels a previously scheduled operation outside operation_handles_mutex_
+  // and erases its pending FutureHandle if cancellation succeeded.
+  void FinishCancelOperation(const ScheduledOperation& op);
 
   std::unique_ptr<UserSecureInternal> user_secure_;
   ReferenceCountedFutureImpl future_api_;
@@ -81,9 +89,16 @@ class UserSecureManager {
   static scheduler::Scheduler* s_scheduler_;
   static int32_t s_scheduler_ref_count_;
 
-  // map from operation type to scheduled request handle. Make sure only one
-  // request exist in scheduler for each type.
-  std::map<SecureOperationType, scheduler::RequestHandle> operation_handles_;
+  // Guards operation_handles_, next_op_id_, and pending_*_handles_.
+  // Never held across RequestHandle::Cancel() to avoid lock-order inversion
+  // with Scheduler::TriggerCallback().
+  Mutex operation_handles_mutex_;
+  uint64_t next_op_id_ = 0;
+  // Map from operation type to scheduled request handle so only one pending
+  // request exists in the scheduler for each type.
+  std::map<SecureOperationType, ScheduledOperation> operation_handles_;
+  std::map<uint64_t, SafeFutureHandle<std::string>> pending_string_handles_;
+  std::map<uint64_t, SafeFutureHandle<void>> pending_void_handles_;
 
   // Safe reference to this.  Set in constructor and cleared in destructor
   // Should be safe to be copied in any thread because the std::shared_ptr never

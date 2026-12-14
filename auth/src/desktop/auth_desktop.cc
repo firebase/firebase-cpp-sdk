@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <utility>
@@ -61,6 +63,9 @@ namespace auth {
 
 namespace {
 
+std::atomic<int> g_min_retry_backoff_override_ms{0};
+std::atomic<int> g_max_retry_backoff_override_ms{0};
+
 template <typename ResultT>
 Future<ResultT> DoSignInWithCredential(Promise<ResultT> promise,
                                        AuthData* const auth_data,
@@ -87,6 +92,39 @@ Future<ResultT> DoSignInWithCredential(Promise<ResultT> promise,
 }
 
 }  // namespace
+
+int ComputeRefreshWaitMs(std::time_t expiration_date, std::time_t now_sec) {
+  if (expiration_date <= now_sec) {
+    return 0;
+  }
+  const uint64_t delta_sec =
+      static_cast<uint64_t>(expiration_date) - static_cast<uint64_t>(now_sec);
+  if (delta_sec <= static_cast<uint64_t>(kTokenRefreshLeadSeconds)) {
+    return 0;
+  }
+  constexpr uint64_t kMaxWaitSeconds =
+      static_cast<uint64_t>(kMsPerTokenRefresh) /
+      static_cast<uint64_t>(internal::kMillisecondsPerSecond);
+  const uint64_t wait_sec =
+      std::min<uint64_t>(delta_sec - kTokenRefreshLeadSeconds, kMaxWaitSeconds);
+  return static_cast<int>(wait_sec * internal::kMillisecondsPerSecond);
+}
+
+std::string GetEmulatorUrl(const AuthData& auth_data) {
+  if (!auth_data.auth_impl) {
+    return "";
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data.auth_impl);
+  MutexLock lock(auth_impl->emulator_url_mutex_);
+  return auth_impl->assigned_emulator_url;
+}
+
+void SetTokenRefreshBackoffForTesting(int min_delay_ms, int max_delay_ms) {
+  g_min_retry_backoff_override_ms.store(min_delay_ms,
+                                        std::memory_order_release);
+  g_max_retry_backoff_override_ms.store(max_delay_ms,
+                                        std::memory_order_release);
+}
 
 void* CreatePlatformAuth(App* const app) {
   FIREBASE_ASSERT_RETURN(nullptr, app);
@@ -119,27 +157,10 @@ void LogHeartbeat(Auth* const auth) {
   }
 }
 
-IdTokenRefreshListener::IdTokenRefreshListener() : token_timestamp_(0) {}
-
-IdTokenRefreshListener::~IdTokenRefreshListener() {}
-
 void IdTokenRefreshListener::OnIdTokenChanged(Auth* auth) {
-  if (auth->current_user().is_valid()) {
-    {
-      MutexLock lock(mutex_);
-      token_timestamp_ = internal::GetTimestampEpoch();
-    }
+  if (auth && auth->auth_data_) {
     ResetTokenRefreshCounter(auth->auth_data_);
   }
-}
-
-uint64_t IdTokenRefreshListener::GetTokenTimestamp() {
-  uint64_t token_timestamp;
-  {
-    MutexLock lock(mutex_);
-    token_timestamp = token_timestamp_;
-  }
-  return token_timestamp;
 }
 
 // This is the static version of GetAuthToken, with a function signature
@@ -278,62 +299,108 @@ bool Auth::RemoveAuthStateListenerForRegistry(App* app, void* callback,
 
 void Auth::InitPlatformAuth(AuthData* const auth_data) {
   firebase::rest::InitTransportCurl();
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthGetCurrentToken, Auth::GetAuthTokenForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthGetCurrentUserUid, Auth::GetCurrentUserUidForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthStartTokenListener,
-      Auth::StartTokenRefreshThreadForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthStopTokenListener,
-      Auth::StopTokenRefreshThreadForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthGetTokenAsync, Auth::GetAuthTokenAsyncForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthAddAuthStateListener,
-      Auth::AddAuthStateListenerForRegistry);
-  auth_data->app->function_registry()->RegisterFunction(
-      internal::FnAuthRemoveAuthStateListener,
-      Auth::RemoveAuthStateListenerForRegistry);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  auth_impl->register_functions_ = [](App* app) {
+    auto* registry = app->function_registry();
+    if (!registry) {
+      return;
+    }
+    registry->RegisterFunction(internal::FnAuthGetCurrentToken,
+                               Auth::GetAuthTokenForRegistry);
+    registry->RegisterFunction(internal::FnAuthGetCurrentUserUid,
+                               Auth::GetCurrentUserUidForRegistry);
+    registry->RegisterFunction(internal::FnAuthStartTokenListener,
+                               Auth::StartTokenRefreshThreadForRegistry);
+    registry->RegisterFunction(internal::FnAuthStopTokenListener,
+                               Auth::StopTokenRefreshThreadForRegistry);
+    registry->RegisterFunction(internal::FnAuthGetTokenAsync,
+                               Auth::GetAuthTokenAsyncForRegistry);
+    registry->RegisterFunction(internal::FnAuthAddAuthStateListener,
+                               Auth::AddAuthStateListenerForRegistry);
+    registry->RegisterFunction(internal::FnAuthRemoveAuthStateListener,
+                               Auth::RemoveAuthStateListenerForRegistry);
+  };
 
-  // Load existing UserData
-  InitializeUserDataPersist(auth_data);
-
+  // Register internal listeners before starting asynchronous persistence load
+  // so completion callbacks never race with listener installation.
   InitializeTokenRefresher(auth_data);
 
   InitializeFunctionRegistryListener(auth_data);
+
+  // Load existing UserData last.
+  InitializeUserDataPersist(auth_data);
+}
+
+void RegisterPlatformAuthFunctions(AuthData* auth_data) {
+  if (!auth_data || !auth_data->app || !auth_data->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl->register_functions_) {
+    auth_impl->register_functions_(auth_data->app);
+  }
+}
+
+void UnregisterPlatformAuthFunctions(AuthData* auth_data) {
+  if (!auth_data || !auth_data->app) {
+    return;
+  }
+  auto* registry = auth_data->app->function_registry();
+  if (!registry) {
+    return;
+  }
+  registry->UnregisterFunction(internal::FnAuthRemoveAuthStateListener);
+  registry->UnregisterFunction(internal::FnAuthAddAuthStateListener);
+  registry->UnregisterFunction(internal::FnAuthGetCurrentToken);
+  registry->UnregisterFunction(internal::FnAuthGetCurrentUserUid);
+  registry->UnregisterFunction(internal::FnAuthStartTokenListener);
+  registry->UnregisterFunction(internal::FnAuthStopTokenListener);
+  registry->UnregisterFunction(internal::FnAuthGetTokenAsync);
+}
+
+void CancelPlatformAuth(AuthData* auth_data) {
+  if (!auth_data || !auth_data->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  auth_impl->token_refresh_thread.RequestShutdown();
+  {
+    MutexLock lock(auth_impl->active_request_mutex_);
+    auth_impl->shutting_down_.store(true, std::memory_order_release);
+    for (rest::Transport* transport : auth_impl->active_transports_) {
+      if (transport) {
+        transport->Cancel();
+      }
+    }
+    for (const std::shared_ptr<Semaphore>& wakeup :
+         auth_impl->active_app_check_wakeups_) {
+      if (wakeup) {
+        wakeup->Post();
+      }
+    }
+  }
 }
 
 void Auth::DestroyPlatformAuth(AuthData* const auth_data) {
   FIREBASE_ASSERT_RETURN_VOID(auth_data);
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  auth_impl->scheduler_.CancelAllAndShutdownWorkerThread();
-  // Unregister from the function registry.
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthRemoveAuthStateListener);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthAddAuthStateListener);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthGetCurrentToken);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthGetCurrentUserUid);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthStartTokenListener);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthStopTokenListener);
-  auth_data->app->function_registry()->UnregisterFunction(
-      internal::FnAuthGetTokenAsync);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
 
-  DestroyFunctionRegistryListener(auth_data);
-
+  // Join workers in strict dependency order:
+  // IdTokenRefreshThread -> local_event_scheduler_ -> scheduler_.
   DestroyTokenRefresher(auth_data);
+  auth_impl->local_event_scheduler_.CancelAllAndShutdownWorkerThread();
+  auth_impl->scheduler_.CancelAllAndShutdownWorkerThread();
 
   DestroyUserDataPersist(auth_data);
+  DestroyFunctionRegistryListener(auth_data);
+
+  // Clear remaining user listeners while zero background threads exist and
+  // auth_impl is still valid.
+  auth_data->ClearListeners();
 
   UserView::ClearUser(auth_data);
 
-  delete static_cast<AuthImpl*>(auth_data->auth_impl);
+  delete auth_impl;
   auth_data->auth_impl = nullptr;
   firebase::rest::CleanupTransportCurl();
 }
@@ -461,8 +528,8 @@ Future<Auth::FetchProvidersResult> Auth::FetchProvidersForEmail(
 
   const auto callback =
       [](AuthDataHandle<FetchProvidersResult, RequestT>* handle) {
-        const auto response =
-            GetResponse<CreateAuthUriResponse>(*handle->request);
+        const auto response = GetResponse<CreateAuthUriResponse>(
+            handle->auth_data, *handle->request);
         if (response.IsSuccessful()) {
           FetchProvidersResult result;
           result.providers = response.providers();
@@ -493,8 +560,8 @@ Future<void> Auth::SendPasswordResetEmail(const char* email) {
       *auth_data_->app, GetApiKey(*auth_data_), email, language_code);
 
   const auto callback = [](AuthDataHandle<void, RequestT>* handle) {
-    const auto response =
-        GetResponse<GetOobConfirmationCodeResponse>(*handle->request);
+    const auto response = GetResponse<GetOobConfirmationCodeResponse>(
+        handle->auth_data, *handle->request);
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
@@ -575,9 +642,12 @@ void Auth::UseAppLanguage() {
 }
 
 void Auth::UseEmulator(std::string host, uint32_t port) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
-  auth_impl->assigned_emulator_url = "";
-  auth_impl->assigned_emulator_url.append(host);
+  if (!auth_data_ || !auth_data_->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+  MutexLock lock(auth_impl->emulator_url_mutex_);
+  auth_impl->assigned_emulator_url = host;
   auth_impl->assigned_emulator_url.append(":");
   auth_impl->assigned_emulator_url.append(std::to_string(port));
   LogInfo("Using Auth Emulator: %s", auth_impl->assigned_emulator_url.c_str());
@@ -601,27 +671,39 @@ void InitializeFunctionRegistryListener(AuthData* auth_data) {
 }
 
 void DestroyFunctionRegistryListener(AuthData* auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  auth_data->auth->RemoveAuthStateListener(auth_impl->internal_listeners.get());
-  auth_impl->internal_listeners.reset(nullptr);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl->internal_listeners) {
+    auth_data->auth->RemoveAuthStateListener(
+        auth_impl->internal_listeners.get());
+    auth_impl->internal_listeners.reset();
+  }
 }
 
 void EnableTokenAutoRefresh(AuthData* auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (!auth_data || !auth_data->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
   auth_impl->token_refresh_thread.EnableAuthRefresh();
 }
 
 void DisableTokenAutoRefresh(AuthData* auth_data) {
+  if (!auth_data || !auth_data->auth_impl) {
+    return;
+  }
   // We don't actually directly stop the thread here - we just decrease the ref
   // count and it the thread will remove itself next time it fires, if it is
   // no longer needed.
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
   auth_impl->token_refresh_thread.DisableAuthRefresh();
 }
 
 // Called automatically whenever anyone refreshes the auth token.
 void ResetTokenRefreshCounter(AuthData* auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (!auth_data || !auth_data->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
   auth_impl->token_refresh_thread.WakeThread();
 }
 
@@ -636,8 +718,12 @@ void InitializeUserDataPersist(AuthData* auth_data) {
 }
 
 void DestroyUserDataPersist(AuthData* auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  auth_data->auth->RemoveAuthStateListener(auth_impl->user_data_persist.get());
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl->user_data_persist) {
+    auth_data->auth->RemoveAuthStateListener(
+        auth_impl->user_data_persist.get());
+    auth_impl->user_data_persist.reset();
+  }
 }
 
 void LoadFinishTriggerListeners(AuthData* auth_data) {
@@ -654,138 +740,185 @@ void LoadFinishTriggerListeners(AuthData* auth_data) {
   NotifyIdTokenListeners(auth_data);
 }
 
-void IdTokenRefreshThread::WakeThread() { wakeup_sem_.Post(); }
+void IdTokenRefreshThread::WakeThread() {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    wakeup_requested_ = true;
+  }
+  cv_.notify_one();
+}
 
 IdTokenRefreshThread::IdTokenRefreshThread()
-    : ref_count_(0), is_shutting_down_(false), wakeup_sem_(0) {}
+    : ref_count_(0),
+      is_shutting_down_(false),
+      wakeup_requested_(false),
+      auth(nullptr) {}
 
 // Called once, at startup.
 // Should only be used by the Auth object, on construction.
 void IdTokenRefreshThread::Initialize(AuthData* auth_data) {
-  MutexLock lock(ref_count_mutex_);
-  set_is_shutting_down(false);
-  auth = auth_data->auth;
-  IdTokenListener* listener = &token_refresh_listener_;
-  auth->AddIdTokenListener(listener);
-  ref_count_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    is_shutting_down_ = false;
+    ref_count_ = 0;
+    wakeup_requested_ = false;
+    auth = auth_data->auth;
+  }
+  // Release state_mutex_ before AddIdTokenListener() to preserve the
+  // listeners_mutex -> state_mutex_ rank order.
+  auth->AddIdTokenListener(&token_refresh_listener_);
+  // Offset the EnableTokenAutoRefresh() increment performed by
+  // AddIdTokenListener() so the internal listener alone does not enable
+  // background polling.
+  DisableAuthRefresh();
 
   thread_ = firebase::Thread(
       [](IdTokenRefreshThread* refresh_thread) {
-        Auth* auth = refresh_thread->auth;
-        ExponentialBackoff backoff;
+        Auth* auth_ptr = refresh_thread->auth;
+        const int min_override =
+            g_min_retry_backoff_override_ms.load(std::memory_order_acquire);
+        const int max_override =
+            g_max_retry_backoff_override_ms.load(std::memory_order_acquire);
+        const int min_backoff_ms =
+            (min_override > 0) ? min_override : kMinRetryBackoffMs;
+        const int max_backoff_ms =
+            (max_override > 0) ? max_override : kMaxRetryBackoffMs;
+        ExponentialBackoff backoff(min_backoff_ms, max_backoff_ms);
 
         while (!refresh_thread->is_shutting_down()) {
-          // Note:  Make sure to always make future_impl.mutex the innermost
-          // lock, to prevent deadlocks!
-          refresh_thread->ref_count_mutex_.Acquire();
-          auth->auth_data_->future_impl.mutex().Acquire();
-          if (auth->auth_data_->user_impl && refresh_thread->ref_count_ > 0) {
-            // The internal identifier kInternalFn_GetTokenForRefresher,
-            // ensures that we won't mess with the LastResult for the
-            // user-facing one.
+          // Maintain lock order: state_mutex_ -> future_impl.mutex().
+          std::unique_lock<std::mutex> state_lock(refresh_thread->state_mutex_);
+          if (refresh_thread->is_shutting_down_) {
+            break;
+          }
+          refresh_thread->wakeup_requested_ = false;
+          auth_ptr->auth_data_->future_impl.mutex().Acquire();
+          if (auth_ptr->auth_data_->user_impl != nullptr &&
+              refresh_thread->ref_count_ > 0) {
+            const std::time_t expiration_date =
+                static_cast<UserView*>(auth_ptr->auth_data_->user_impl)
+                    ->user_data()
+                    .access_token_expiration_date;
+            const int wait_ms =
+                ComputeRefreshWaitMs(expiration_date, std::time(nullptr));
 
-            uint64_t ms_since_last_refresh =
-                internal::GetTimestampEpoch() -
-                refresh_thread->token_refresh_listener_.GetTokenTimestamp();
-
-            if (ms_since_last_refresh >= kMsPerTokenRefresh) {
+            if (wait_ms == 0) {
+              // Use force_refresh == false so this coalesces with startup
+              // Phase 2 or concurrent GetToken(false) calls.
               Future<std::string> future =
-                  refresh_thread->auth->auth_data_->current_user
-                      .GetTokenInternal(true, kInternalFn_GetTokenForRefresher);
-              auth->auth_data_->future_impl.mutex().Release();
-              refresh_thread->ref_count_mutex_.Release();
+                  auth_ptr->auth_data_->current_user.GetTokenInternal(
+                      /*force_refresh=*/false,
+                      kInternalFn_GetTokenForRefresher);
+              auth_ptr->auth_data_->future_impl.mutex().Release();
+              state_lock.unlock();
 
-              Semaphore future_sem(0);
-              future.OnCompletion(
-                  [](const firebase::Future<std::string>& result, void* data) {
-                    Semaphore* sem = static_cast<Semaphore*>(data);
-                    sem->Post();
-                  },
-                  &future_sem);
-              // We need to wait for this future to finish because otherwise
-              // something might force the thread to shut down before the future
-              // is completed.
-              future_sem.Wait();
+              if (future.status() != kFutureStatusInvalid) {
+                auto future_sem = std::make_shared<Semaphore>(0);
+                future.OnCompletion(
+                    [future_sem](
+                        const firebase::Future<std::string>& /*result*/) {
+                      future_sem->Post();
+                    });
+                future_sem->Wait();
 
-              if (future.error() != 0) {
-                // Token refresh failed (e.g. network outage). Wait with
-                // exponential backoff to prevent tight retry loops and avoid
-                // overloading backend servers upon reconnect. Matches Android
-                // DefaultTokenRefresher (30s initial, doubling up to 16m max).
-                if (!refresh_thread->is_shutting_down()) {
-                  refresh_thread->wakeup_sem_.TimedWait(backoff.NextDelayMs());
+                if (future.error() != 0) {
+                  const int delay_ms = backoff.NextDelayMs();
+                  std::unique_lock<std::mutex> wait_lock(
+                      refresh_thread->state_mutex_);
+                  if (!refresh_thread->is_shutting_down_) {
+                    refresh_thread->wakeup_requested_ = false;
+                    refresh_thread->cv_.wait_for(
+                        wait_lock, std::chrono::milliseconds(delay_ms),
+                        [refresh_thread]() {
+                          return refresh_thread->is_shutting_down_ ||
+                                 refresh_thread->wakeup_requested_;
+                        });
+                  }
+                  continue;
                 }
-                continue;
-              } else {
-                // Refresh succeeded! Reset backoff to minimum interval.
                 backoff.Reset();
+                std::time_t refreshed_expiration = 0;
+                const bool has_user = UserView::TryRead(
+                    auth_ptr->auth_data_, [&](const UserView::Reader& user) {
+                      refreshed_expiration = user->access_token_expiration_date;
+                    });
+                if (has_user && ComputeRefreshWaitMs(refreshed_expiration,
+                                                     std::time(nullptr)) == 0) {
+                  std::unique_lock<std::mutex> wait_lock(
+                      refresh_thread->state_mutex_);
+                  if (!refresh_thread->is_shutting_down_) {
+                    refresh_thread->wakeup_requested_ = false;
+                    refresh_thread->cv_.wait_for(
+                        wait_lock, std::chrono::milliseconds(min_backoff_ms),
+                        [refresh_thread]() {
+                          return refresh_thread->is_shutting_down_ ||
+                                 refresh_thread->wakeup_requested_;
+                        });
+                  }
+                }
               }
             } else {
-              auth->auth_data_->future_impl.mutex().Release();
-              refresh_thread->ref_count_mutex_.Release();
+              auth_ptr->auth_data_->future_impl.mutex().Release();
+              refresh_thread->cv_.wait_for(
+                  state_lock, std::chrono::milliseconds(wait_ms),
+                  [refresh_thread]() {
+                    return refresh_thread->is_shutting_down_ ||
+                           refresh_thread->wakeup_requested_;
+                  });
             }
-
-            // Now that we've got a token, wait until it needs to be refreshed.
-            while (!refresh_thread->is_shutting_down()) {
-              {
-                MutexLock lock(refresh_thread->ref_count_mutex_);
-                if (refresh_thread->ref_count_ <= 0) break;
-              }
-
-              ms_since_last_refresh =
-                  internal::GetTimestampEpoch() -
-                  refresh_thread->token_refresh_listener_.GetTokenTimestamp();
-
-              // If the timed-wait returns true, then it means we were
-              // interrupted early - either it's time to shut down, or we
-              // got a new token and should restart the clock.
-              if (!refresh_thread->wakeup_sem_.TimedWait(
-                      kMsPerTokenRefresh - ms_since_last_refresh)) {
-                break;
-              }
-            }
-
           } else {
-            auth->auth_data_->future_impl.mutex().Release();
-            refresh_thread->ref_count_mutex_.Release();
+            auth_ptr->auth_data_->future_impl.mutex().Release();
 
-            // No user, so we just wait for something to wake up the thread.
-            if (!refresh_thread->is_shutting_down()) {
-              refresh_thread->wakeup_sem_.Wait();
-            }
+            // No user or no active listeners, wait for a wakeup.
+            refresh_thread->cv_.wait(state_lock, [refresh_thread]() {
+              return refresh_thread->is_shutting_down_ ||
+                     refresh_thread->wakeup_requested_;
+            });
           }
         }
       },
       this);
 }
 
+void IdTokenRefreshThread::RequestShutdown() {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    is_shutting_down_ = true;
+    wakeup_requested_ = true;
+  }
+  cv_.notify_all();
+}
+
 // Only called by the system, when it's time to shut down the thread.
 // Should only be used by the Auth object, on destruction.
 void IdTokenRefreshThread::Destroy() {
-  assert(!is_shutting_down());
-  set_is_shutting_down(true);
-  auth->RemoveIdTokenListener(&token_refresh_listener_);
+  RequestShutdown();
+  if (auth) {
+    auth->RemoveIdTokenListener(&token_refresh_listener_);
+  }
 
-  // All thread pauses are done via timed-wait semaphores, so this will
-  // wake the thread up, whatever it's doing.
-  wakeup_sem_.Post();
-
-  assert(thread_.Joinable());
-  thread_.Join();
+  if (thread_.Joinable()) {
+    thread_.Join();
+  }
 }
 
 void IdTokenRefreshThread::EnableAuthRefresh() {
+  bool should_notify = false;
   {
-    MutexLock lock(ref_count_mutex_);
+    std::lock_guard<std::mutex> lock(state_mutex_);
     ref_count_++;
+    if (ref_count_ == 1) {
+      wakeup_requested_ = true;
+      should_notify = true;
+    }
   }
-  // Need to force a wakeup so the thread can check if it needs to refresh the
-  // auth token now.
-  wakeup_sem_.Post();
+  if (should_notify) {
+    cv_.notify_one();
+  }
 }
 
 void IdTokenRefreshThread::DisableAuthRefresh() {
-  MutexLock lock(ref_count_mutex_);
+  std::lock_guard<std::mutex> lock(state_mutex_);
   ref_count_--;
 }
 

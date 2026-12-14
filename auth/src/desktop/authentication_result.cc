@@ -16,6 +16,7 @@
 
 #include <vector>
 
+#include "auth/src/desktop/auth_desktop.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/user_view.h"
 
@@ -78,6 +79,36 @@ void AuthenticationResult::SignOut(AuthData* const auth_data) {
   UserData previous_user;
   UserView::ClearUser(auth_data, &previous_user);
 
+  if (!previous_user.uid.empty()) {
+    NotifyAuthStateListeners(auth_data);
+  }
+  if (!previous_user.id_token.empty()) {
+    NotifyIdTokenListeners(auth_data);
+  }
+}
+
+void AuthenticationResult::SignOutIfSessionMatches(
+    AuthData* const auth_data, uint64_t expected_generation) {
+  FIREBASE_ASSERT_RETURN_VOID(auth_data);
+  UserData previous_user;
+  bool cleared = false;
+  {
+    MutexLock lock(auth_data->future_impl.mutex());
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+    if (auth_impl &&
+        auth_impl->user_session_generation == expected_generation &&
+        auth_data->user_impl != nullptr) {
+      UserView::ClearUser(auth_data, &previous_user);
+      cleared = true;
+    }
+  }
+  if (!cleared) {
+    return;
+  }
+  MutexLock destructing_lock(auth_data->destructing_mutex);
+  if (auth_data->destructing) {
+    return;
+  }
   if (!previous_user.uid.empty()) {
     NotifyAuthStateListeners(auth_data);
   }

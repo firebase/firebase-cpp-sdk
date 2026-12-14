@@ -17,6 +17,7 @@
 #ifndef FIREBASE_APP_REST_TRANSPORT_CURL_H_
 #define FIREBASE_APP_REST_TRANSPORT_CURL_H_
 
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -42,8 +43,11 @@ class TransportCurl : public Transport {
   TransportCurl();
   ~TransportCurl() override;
 
-  TransportCurl(const TransportCurl& transport);
-  TransportCurl& operator=(const TransportCurl& transport);
+  TransportCurl(const TransportCurl&) = delete;
+  TransportCurl& operator=(const TransportCurl&) = delete;
+
+  void Cancel() override;
+  bool is_canceled() const { return canceled_.load(std::memory_order_acquire); }
 
   // Sets whether this transport operation will be performed asynchronously.
   // This should only be modified when an operation on this transport is not
@@ -53,7 +57,7 @@ class TransportCurl : public Transport {
   // async all the time. Since some code currently relies on operations being
   // synchronous this defaults to false and must be manually turned on.
   void set_is_async(bool is_async) { is_async_ = is_async; }
-  bool is_async() { return is_async_; }
+  bool is_async() const { return is_async_; }
 
   // Perform a HTTP request and put result in response.
   // This function does not actually perform the transfer, but rather informs
@@ -74,6 +78,7 @@ class TransportCurl : public Transport {
  private:
   friend class ControllerCurl;
   friend class BackgroundTransportCurl;
+  friend class CurlThread;
 
   // Used by the ControllerCurl to cancel a running transfer.
   void CancelRequest(Response* response);
@@ -92,6 +97,9 @@ class TransportCurl : public Transport {
 
   // Whether this request should be made asynchronously.
   bool is_async_;
+
+  // Set when Cancel() has been requested on this transport instance.
+  std::atomic<bool> canceled_{false};
 
   // Guards running_transfers.
   Mutex running_transfers_mutex_;

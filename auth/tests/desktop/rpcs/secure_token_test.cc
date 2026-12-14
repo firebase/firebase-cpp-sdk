@@ -17,6 +17,7 @@
 #include "app/rest/transport_builder.h"
 #include "app/src/include/firebase/app.h"
 #include "app/tests/include/firebase/app_for_testing.h"
+#include "auth/src/desktop/rpcs/get_account_info_request.h"
 #include "auth/src/desktop/rpcs/secure_token_request.h"
 #include "auth/src/desktop/rpcs/secure_token_response.h"
 #include "auth/src/include/firebase/auth.h"
@@ -49,6 +50,21 @@ TEST(SecureTokenTest, TestSetRefreshRequestWithEmulator) {
   EXPECT_EQ(
       "http://localhost:9099/securetoken.googleapis.com/v1/token?key=APIKEY",
       request.options().url);
+}
+
+TEST(SecureTokenTest, AuthRequestEnforcesBoundedTimeoutDefaults) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  SecureTokenRequest secure_token_request(*app, "APIKEY", "token123");
+  EXPECT_EQ(secure_token_request.options().connect_timeout_ms, 10000);
+  EXPECT_EQ(secure_token_request.options().timeout_ms, 30000);
+  EXPECT_EQ(secure_token_request.options().low_speed_limit_bytes_per_sec, 1);
+  EXPECT_EQ(secure_token_request.options().low_speed_time_seconds, 15);
+
+  GetAccountInfoRequest account_info_request(*app, "APIKEY", "idtoken123");
+  EXPECT_EQ(account_info_request.options().connect_timeout_ms, 10000);
+  EXPECT_EQ(account_info_request.options().timeout_ms, 30000);
+  EXPECT_EQ(account_info_request.options().low_speed_limit_bytes_per_sec, 1);
+  EXPECT_EQ(account_info_request.options().low_speed_time_seconds, 15);
 }
 
 // Test SecureTokenResponse

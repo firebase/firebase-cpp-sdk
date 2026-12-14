@@ -20,16 +20,18 @@
 namespace firebase {
 namespace auth {
 
-GetAccountInfoResult GetAccountInfo(const GetAccountInfoRequest& request) {
-  auto response = GetResponse<GetAccountInfoResponse>(request);
+GetAccountInfoResult GetAccountInfo(AuthData* const auth_data,
+                                    const GetAccountInfoRequest& request) {
+  auto response = GetResponse<GetAccountInfoResponse>(auth_data, request);
   return GetAccountInfoResult::FromResponse(response);
 }
 
-GetAccountInfoResult GetAccountInfo(const AuthData& auth_data,
+GetAccountInfoResult GetAccountInfo(AuthData* const auth_data,
                                     const std::string& access_token) {
-  const GetAccountInfoRequest request(*auth_data.app, GetApiKey(auth_data),
-                                      access_token.c_str());
-  return GetAccountInfo(request);
+  FIREBASE_ASSERT_RETURN(GetAccountInfoResult(kAuthErrorFailure), auth_data);
+  const GetAccountInfoRequest request(*auth_data->app, GetApiKey(*auth_data),
+                                      access_token.c_str(), auth_data);
+  return GetAccountInfo(auth_data, request);
 }
 
 }  // namespace auth

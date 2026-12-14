@@ -16,6 +16,7 @@
 #define FIREBASE_AUTH_SRC_DESKTOP_AUTHENTICATION_RESULT_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "app/rest/util.h"
@@ -57,6 +58,12 @@ class AuthenticationResult {
   // in. Updates to AuthData are done in a thread-safe manner.
   // Listeners will be notified if a user has been previously signed in.
   static void SignOut(AuthData* auth_data);
+
+  // Atomically signs out the current user only if AuthImpl's
+  // user_session_generation still matches `expected_generation`, preventing
+  // stale revocation responses from clearing a newer session.
+  static void SignOutIfSessionMatches(AuthData* auth_data,
+                                      uint64_t expected_generation);
 
   // Whether the sign in operation was successful.
   bool IsValid() const { return error_ == kAuthErrorNone; }

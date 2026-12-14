@@ -14,11 +14,14 @@
 
 #include "auth/src/desktop/user_desktop.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "app/rest/transport_builder.h"
 #include "app/rest/util.h"
@@ -64,6 +67,8 @@ using firebase::callback::NewCallback;
 
 namespace {
 
+std::atomic<UserSecureInternalFactory> g_user_secure_internal_factory{nullptr};
+
 // Error message reported by GetIdTokenResult when the ID token returned by the
 // backend cannot be decoded as a JWT.
 const char kIdTokenResultParseErrorMessage[] =
@@ -99,6 +104,15 @@ void SignOutIfUserNoLongerValid(Auth* const auth, const AuthError error_code) {
   }
 }
 
+void TriggerSaveUserFlow(
+    AuthData* const auth_data,
+    std::optional<uint64_t> expected_session_gen = std::nullopt) {
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl != nullptr && auth_impl->user_data_persist != nullptr) {
+    auth_impl->user_data_persist->SaveUserData(auth_data, expected_session_gen);
+  }
+}
+
 // Checks whether the given user has a non-expired ID token.
 // If current token is still good for at least 5 minutes, we re-use it.
 GetTokenResult GetTokenIfFresh(const UserView::Reader& user,
@@ -108,7 +122,8 @@ GetTokenResult GetTokenIfFresh(const UserView::Reader& user,
   }
 
   if (user.IsValid() && !user->id_token.empty() &&
-      user->access_token_expiration_date > std::time(nullptr) + 5 * 60) {
+      user->access_token_expiration_date >
+          std::time(nullptr) + kTokenRefreshLeadSeconds) {
     return GetTokenResult(user->id_token);
   }
   return GetTokenResult(kAuthErrorFailure);
@@ -123,47 +138,90 @@ GetTokenResult GetTokenIfFresh(const UserView::Reader& user,
 //
 // Note: this is a blocking call! The caller is supposed to call this function
 // on the appropriate thread.
-GetTokenResult EnsureFreshToken(AuthData* const auth_data,
-                                const bool force_refresh,
-                                const bool notify_listener) {
+GetTokenResult EnsureFreshToken(
+    AuthData* const auth_data, const bool force_refresh,
+    const bool notify_listener,
+    std::optional<uint64_t> required_session_gen = std::nullopt) {
   FIREBASE_ASSERT_RETURN(GetTokenResult(kAuthErrorFailure), auth_data);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
 
   GetTokenResult old_token(kAuthErrorFailure);
   std::string refresh_token;
+  uint64_t expected_generation = 0;
+  bool generation_mismatch = false;
   const bool is_user_logged_in =
       UserView::TryRead(auth_data, [&](const UserView::Reader& user) {
+        expected_generation =
+            auth_impl ? auth_impl->user_session_generation : 0;
+        if (required_session_gen.has_value() &&
+            expected_generation != *required_session_gen) {
+          generation_mismatch = true;
+          return;
+        }
         old_token = GetTokenIfFresh(user, force_refresh);
         refresh_token = user->refresh_token;
       });
 
-  if (!is_user_logged_in) {
+  if (!is_user_logged_in || generation_mismatch) {
     return GetTokenResult(kAuthErrorNoSignedInUser);
   }
   if (old_token.IsValid()) {
     return GetTokenResult(old_token.token());
   }
+  if (auth_impl && auth_impl->IsShuttingDown()) {
+    return GetTokenResult(kAuthErrorCancelled);
+  }
 
   const SecureTokenRequest request(*auth_data->app, GetApiKey(*auth_data),
-                                   refresh_token.c_str());
-  auto response = GetResponse<SecureTokenResponse>(request);
+                                   refresh_token.c_str(), auth_data);
+  auto response = GetResponse<SecureTokenResponse>(auth_data, request);
   if (!response.IsSuccessful()) {
-    SignOutIfUserNoLongerValid(auth_data->auth, response.error_code());
-    return GetTokenResult(response.error_code());
+    const AuthError error = response.error_code();
+    if (error == kAuthErrorCancelled) {
+      return GetTokenResult(error);
+    }
+    if (error == kAuthErrorUserNotFound ||
+        error == kAuthErrorUserTokenExpired ||
+        error == kAuthErrorUserDisabled) {
+      AuthenticationResult::SignOutIfSessionMatches(auth_data,
+                                                    expected_generation);
+    }
+    return GetTokenResult(error);
   }
 
-  bool has_token_changed = false;
+  bool has_id_token_changed = false;
+  bool refresh_token_changed = false;
+  bool expiration_changed = false;
   const auto token_update = TokenUpdate(response);
-  if (token_update.HasUpdate()) {
+  {
     UserView::Writer writer = UserView::GetWriter(auth_data);
-    if (writer.IsValid()) {
-      has_token_changed =
-          UpdateUserTokensIfChanged(writer, TokenUpdate(response));
-    } else {
+    if (!writer.IsValid() || (auth_impl && auth_impl->user_session_generation !=
+                                               expected_generation)) {
       return GetTokenResult(kAuthErrorNoSignedInUser);
     }
+    if (token_update.HasUpdate()) {
+      refresh_token_changed =
+          !token_update.refresh_token.empty() &&
+          token_update.refresh_token != writer->refresh_token;
+      expiration_changed =
+          !token_update.id_token.empty() &&
+          token_update.expiration_date != writer->access_token_expiration_date;
+      has_id_token_changed = UpdateUserTokensIfChanged(writer, token_update);
+      if (!has_id_token_changed && expiration_changed) {
+        writer->access_token_expiration_date = token_update.expiration_date;
+      }
+    }
   }
-  if (has_token_changed && notify_listener) {
-    NotifyIdTokenListeners(auth_data);
+  {
+    MutexLock destructing_lock(auth_data->destructing_mutex);
+    if (!auth_data->destructing) {
+      if (has_id_token_changed || refresh_token_changed || expiration_changed) {
+        TriggerSaveUserFlow(auth_data, expected_generation);
+      }
+      if (has_id_token_changed && notify_listener) {
+        NotifyIdTokenListeners(auth_data);
+      }
+    }
   }
 
   return GetTokenResult(response.id_token());
@@ -172,6 +230,99 @@ GetTokenResult EnsureFreshToken(AuthData* const auth_data,
 GetTokenResult EnsureFreshToken(AuthData* const auth_data,
                                 const bool force_refresh) {
   return EnsureFreshToken(auth_data, force_refresh, true);
+}
+
+void CompleteTokenRefreshWaiter(TokenRefreshWaiter* waiter,
+                                const GetTokenResult& result) {
+  if (waiter->string_promise.has_value()) {
+    if (!result.IsValid()) {
+      FailPromise(&(*waiter->string_promise), result.error());
+    } else {
+      waiter->string_promise->CompleteWithResult(result.token());
+    }
+  }
+  if (waiter->id_token_result_promise.has_value()) {
+    if (!result.IsValid()) {
+      FailPromise(&(*waiter->id_token_result_promise), result.error());
+      return;
+    }
+    IdTokenResult id_token_result;
+    if (!ParseIdToken(result.token(), &id_token_result)) {
+      LogWarning("GetIdTokenResult: Failed to parse refreshed ID token.");
+      waiter->id_token_result_promise->Fail(kAuthErrorFailure,
+                                            kIdTokenResultParseErrorMessage);
+      return;
+    }
+    waiter->id_token_result_promise->CompleteWithResult(id_token_result);
+  }
+}
+
+void RunCoalescedTokenRefresh(AuthData* auth_data,
+                              uint64_t expected_generation) {
+  FIREBASE_ASSERT_RETURN_VOID(auth_data && auth_data->auth_impl);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  const GetTokenResult result =
+      EnsureFreshToken(auth_data, /*force_refresh=*/false,
+                       /*notify_listener=*/true, expected_generation);
+
+  std::vector<TokenRefreshWaiter> waiters;
+  {
+    MutexLock lock(auth_impl->token_refresh_mutex_);
+    waiters = std::move(auth_impl->in_flight_token_refresh_.waiters);
+    auth_impl->in_flight_token_refresh_.waiters.clear();
+    auth_impl->in_flight_token_refresh_.active = false;
+    auth_impl->in_flight_token_refresh_.session_generation = 0;
+  }
+
+  for (TokenRefreshWaiter& waiter : waiters) {
+    CompleteTokenRefreshWaiter(&waiter, result);
+  }
+}
+
+void ScheduleBackgroundTokenRefresh(AuthData* auth_data, uint64_t session_gen) {
+  FIREBASE_ASSERT_RETURN_VOID(auth_data && auth_data->auth_impl);
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  {
+    MutexLock lock(auth_impl->token_refresh_mutex_);
+    if (auth_impl->in_flight_token_refresh_.active) {
+      return;
+    }
+    auth_impl->in_flight_token_refresh_.active = true;
+    auth_impl->in_flight_token_refresh_.session_generation = session_gen;
+  }
+  auth_impl->scheduler_.Schedule([auth_data, session_gen]() {
+    RunCoalescedTokenRefresh(auth_data, session_gen);
+  });
+}
+
+template <bool kForceRefresh>
+void GetTokenCallback(
+    AuthDataHandle<std::string, rest::Request>* const handle) {
+  const GetTokenResult result =
+      EnsureFreshToken(handle->auth_data, kForceRefresh);
+  if (!result.IsValid()) {
+    FailPromise(&handle->promise, result.error());
+    return;
+  }
+  handle->promise.CompleteWithResult(result.token());
+}
+
+template <bool kForceRefresh>
+void GetIdTokenResultCallback(
+    AuthDataHandle<IdTokenResult, rest::Request>* const handle) {
+  const GetTokenResult result =
+      EnsureFreshToken(handle->auth_data, kForceRefresh);
+  if (!result.IsValid()) {
+    FailPromise(&handle->promise, result.error());
+    return;
+  }
+  IdTokenResult id_token_result;
+  if (!ParseIdToken(result.token(), &id_token_result)) {
+    LogWarning("GetIdTokenResult: Failed to parse refreshed ID token.");
+    handle->promise.Fail(kAuthErrorFailure, kIdTokenResultParseErrorMessage);
+    return;
+  }
+  handle->promise.CompleteWithResult(id_token_result);
 }
 
 // Checks whether there is a currently logged in user. If no user is signed in,
@@ -243,18 +394,12 @@ void CompleteSetAccountInfoPromise(Promise<AuthResult>* const promise,
   promise->CompleteWithResult(result);
 }
 
-void TriggerSaveUserFlow(AuthData* const auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  if (auth_impl != nullptr) {
-    auth_impl->user_data_persist->SaveUserData(auth_data);
-  }
-}
-
 template <typename ResponseT, typename ResultT>
 void PerformSignUpFlow(AuthDataHandle<ResultT, SignUpRequest>* const handle) {
   FIREBASE_ASSERT_RETURN_VOID(handle && handle->request);
 
-  const auto response = GetResponse<ResponseT>(*handle->request);
+  const auto response =
+      GetResponse<ResponseT>(handle->auth_data, *handle->request);
   const AuthenticationResult auth_response =
       CompleteSignInFlow(handle->auth_data, response);
 
@@ -273,7 +418,8 @@ void PerformSignUpFlow(AuthDataHandle<ResultT, SignUpRequest>* const handle) {
 template <typename ResultT>
 void PerformSetAccountInfoFlow(
     AuthDataHandle<ResultT, SetAccountInfoRequest>* const handle) {
-  const auto response = GetResponse<SetAccountInfoResponse>(*handle->request);
+  const auto response =
+      GetResponse<SetAccountInfoResponse>(handle->auth_data, *handle->request);
   const auto account_info = SetAccountInfoResult::FromResponse(response);
 
   if (account_info.IsValid()) {
@@ -366,8 +512,8 @@ Future<ResultT> DoLinkCredential(Promise<ResultT> promise,
       [](AuthDataHandle<ResultT, VerifyAssertionRequest>* const handle) {
         FIREBASE_ASSERT_RETURN_VOID(handle && handle->request);
 
-        const auto response =
-            GetResponse<VerifyAssertionResponse>(*handle->request);
+        const auto response = GetResponse<VerifyAssertionResponse>(
+            handle->auth_data, *handle->request);
         const AuthenticationResult authentication_result =
             CompleteSignInFlow(handle->auth_data, response);
 
@@ -388,7 +534,8 @@ Future<ResultT> DoLinkCredential(Promise<ResultT> promise,
 // failed).
 template <typename ResponseT, typename FutureResultT, typename RequestT>
 void PerformReauthFlow(AuthDataHandle<FutureResultT, RequestT>* const handle) {
-  const auto response = GetResponse<ResponseT>(*handle->request);
+  const auto response =
+      GetResponse<ResponseT>(handle->auth_data, *handle->request);
   const AuthenticationResult authentication_result =
       CompleteSignInFlow(handle->auth_data, response);
   if (!authentication_result.IsValid()) {
@@ -449,8 +596,17 @@ Future<ResultT> DoReauthenticate(Promise<ResultT> promise,
 
 }  // namespace
 
+void SetUserSecureInternalFactoryForTesting(UserSecureInternalFactory factory) {
+  g_user_secure_internal_factory.store(factory, std::memory_order_release);
+}
+
 UserDataPersist::UserDataPersist(const char* app_id) {
-  user_secure_manager_ = std::make_unique<UserSecureManager>("auth", app_id);
+  if (auto factory =
+          g_user_secure_internal_factory.load(std::memory_order_acquire)) {
+    user_secure_manager_ = std::make_unique<UserSecureManager>(factory(app_id));
+  } else {
+    user_secure_manager_ = std::make_unique<UserSecureManager>("auth", app_id);
+  }
 }
 
 UserDataPersist::UserDataPersist(
@@ -459,31 +615,42 @@ UserDataPersist::UserDataPersist(
 
 void UserDataPersist::OnAuthStateChanged(Auth* auth) {  // NOLINT
   if (auth->current_user().is_valid()) {
+    if (suppress_next_save_for_initial_load_.exchange(
+            false, std::memory_order_acq_rel)) {
+      return;
+    }
     SaveUserData(auth->auth_data_);
   } else {
+    suppress_next_save_for_initial_load_.store(false,
+                                               std::memory_order_release);
     DeleteUserData(auth->auth_data_);
   }
 }
 
-void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
+bool AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
   // This function will change the persistent_cache_load_pending, which is
   // a critical flag to decide listener trigger event, so lock listener_mutex
   // to protect it.
   if (future.error() == firebase::app::secure::kNoEntry) {
     LogDebug(future.error_message());
-    return;
+    return false;
+  }
+  if (future.error() != 0 || future.result() == nullptr) {
+    LogWarning("Auth: Error loading persistent user data (%d).",
+               future.error());
+    return false;
   }
 
   std::string loaded_string = *(future.result());
   if (loaded_string.length() == 0) {
-    return;
+    return false;
   }
 
   // Decode to flatbuffer
   std::string decoded;
   if (!UserSecureManager::AsciiToBinary(loaded_string, &decoded)) {
     LogWarning("Auth: Error decoding persistent user data.");
-    return;
+    return false;
   }
 
   // Verify the Flatbuffer is valid.
@@ -491,13 +658,13 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
       reinterpret_cast<const uint8_t*>(decoded.c_str()), decoded.length());
   if (!VerifyUserDataDesktopBuffer(verifier)) {
     LogWarning("Auth: Error verifying persistent user data.");
-    return;
+    return false;
   }
 
   auto userData = GetUserDataDesktop(decoded.c_str());
   if (userData == nullptr) {
     LogWarning("Auth: Error reading persistent user data.");
-    return;
+    return false;
   }
 
   UserData loaded_user;
@@ -539,28 +706,44 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
 
   auto writer = UserView::ResetUser(auth_data, loaded_user);
   writer.ResetUserInfos(loaded_provider_data);
+  return true;
 }
 
 void HandleLoadedData(const Future<std::string>& future, void* auth_data) {
-  auto cast_auth_data = static_cast<AuthData*>(auth_data);
+  auto* cast_auth_data = static_cast<AuthData*>(auth_data);
   MutexLock destructing_lock(cast_auth_data->destructing_mutex);
   if (cast_auth_data->destructing) {
     // If auth is destructing, abort.
     return;
   }
-  AssignLoadedData(future, cast_auth_data);
-  auto scheduler_callback = NewCallback(
-      [](AuthData* callback_auth_data) {
-        // Don't trigger token listeners if token get refreshed, since
-        // it will get triggered inside LoadFinishTriggerListeners anyways.
-        const GetTokenResult get_token_result =
-            EnsureFreshToken(callback_auth_data, false, false);
-        LoadFinishTriggerListeners(callback_auth_data);
-      },
-      cast_auth_data);
 
-  auto auth_impl = static_cast<AuthImpl*>(cast_auth_data->auth_impl);
-  auth_impl->scheduler_.Schedule(scheduler_callback);
+  const bool restored_user = AssignLoadedData(future, cast_auth_data);
+  auto* auth_impl = static_cast<AuthImpl*>(cast_auth_data->auth_impl);
+  auth_impl->local_event_scheduler_.Schedule([cast_auth_data, restored_user]() {
+    auto* impl = static_cast<AuthImpl*>(cast_auth_data->auth_impl);
+    if (restored_user && impl->user_data_persist) {
+      impl->user_data_persist->SuppressNextSaveForInitialLoad();
+    }
+    LoadFinishTriggerListeners(cast_auth_data);
+
+    {
+      MutexLock lock(cast_auth_data->destructing_mutex);
+      if (cast_auth_data->destructing) {
+        return;
+      }
+    }
+
+    bool needs_background_refresh = false;
+    uint64_t session_gen = 0;
+    UserView::TryRead(cast_auth_data, [&](const UserView::Reader& user) {
+      needs_background_refresh =
+          !GetTokenIfFresh(user, /*force_refresh=*/false).IsValid();
+      session_gen = impl->user_session_generation;
+    });
+    if (needs_background_refresh) {
+      ScheduleBackgroundTokenRefresh(cast_auth_data, session_gen);
+    }
+  });
 }
 
 Future<std::string> UserDataPersist::LoadUserData(AuthData* auth_data) {
@@ -574,13 +757,23 @@ Future<std::string> UserDataPersist::LoadUserData(AuthData* auth_data) {
   return future;
 }
 
-Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
+Future<void> UserDataPersist::SaveUserData(
+    AuthData* auth_data, std::optional<uint64_t> expected_session_gen) {
   if (auth_data == nullptr) {
     return Future<void>();
   }
 
+  // Holds AuthData::future_impl.mutex() across validation, serialization, and
+  // FIFO scheduling onto UserSecureManager::s_scheduler_, serializing against
+  // concurrent SignOut() (which clears UserView under future_impl.mutex()
+  // before calling DeleteUserData()).
   const auto user = UserView::GetReader(auth_data);
   if (!user.IsValid()) {
+    return Future<void>();
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (expected_session_gen.has_value() && auth_impl != nullptr &&
+      auth_impl->user_session_generation != *expected_session_gen) {
     return Future<void>();
   }
 
@@ -672,36 +865,60 @@ Future<std::string> User::GetTokenInternal(const bool force_refresh,
   }
 
   GetTokenResult current_token(kAuthErrorFailure);
+  uint64_t session_gen = 0;
   const bool is_user_logged_in =
       UserView::TryRead(auth_data_, [&](const UserView::Reader& user) {
         current_token = GetTokenIfFresh(user, force_refresh);
+        auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+        if (auth_impl) {
+          session_gen = auth_impl->user_session_generation;
+        }
       });
 
   if (!is_user_logged_in) {
-    auto future = promise.future();
-    future.Release();
-    return future;
+    return promise.InvalidateLastResult();
   }
   if (current_token.IsValid()) {
     promise.CompleteWithResult(current_token.token());
     return promise.future();
   }
 
-  const auto callback =
-      [](AuthDataHandle<std::string, rest::Request>* const handle) {
-        const GetTokenResult get_token_result =
-            EnsureFreshToken(handle->auth_data, true);
-        if (!get_token_result.IsValid()) {
-          FailPromise(&handle->promise, get_token_result.error());
-          return;
+  if (!force_refresh) {
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+    if (auth_impl) {
+      bool should_schedule = false;
+      bool coalesced = false;
+      {
+        MutexLock lock(auth_impl->token_refresh_mutex_);
+        if (!auth_impl->in_flight_token_refresh_.active) {
+          auth_impl->in_flight_token_refresh_.active = true;
+          auth_impl->in_flight_token_refresh_.session_generation = session_gen;
+          auth_impl->in_flight_token_refresh_.waiters.push_back(
+              TokenRefreshWaiter{promise, std::nullopt});
+          should_schedule = true;
+          coalesced = true;
+        } else if (auth_impl->in_flight_token_refresh_.session_generation ==
+                   session_gen) {
+          auth_impl->in_flight_token_refresh_.waiters.push_back(
+              TokenRefreshWaiter{promise, std::nullopt});
+          coalesced = true;
         }
-
-        handle->promise.CompleteWithResult(get_token_result.token());
-      };
+      }
+      if (should_schedule) {
+        auth_impl->scheduler_.Schedule([auth_data = auth_data_, session_gen]() {
+          RunCoalescedTokenRefresh(auth_data, session_gen);
+        });
+      }
+      if (coalesced) {
+        return promise.future();
+      }
+    }
+  }
 
   // Note: request is deliberately null because EnsureFreshToken will create it.
-  return CallAsync(auth_data_, promise, std::unique_ptr<rest::Request>(),
-                   callback);
+  return CallAsync(
+      auth_data_, promise, std::unique_ptr<rest::Request>(),
+      force_refresh ? GetTokenCallback<true> : GetTokenCallback<false>);
 }
 
 Future<IdTokenResult> User::GetIdTokenResult(const bool force_refresh) {
@@ -715,15 +932,18 @@ Future<IdTokenResult> User::GetIdTokenResult(const bool force_refresh) {
   }
 
   GetTokenResult current_token(kAuthErrorFailure);
+  uint64_t session_gen = 0;
   const bool is_user_logged_in =
       UserView::TryRead(auth_data_, [&](const UserView::Reader& user) {
         current_token = GetTokenIfFresh(user, force_refresh);
+        auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+        if (auth_impl) {
+          session_gen = auth_impl->user_session_generation;
+        }
       });
 
   if (!is_user_logged_in) {
-    auto future = promise.future();
-    future.Release();
-    return future;
+    return promise.InvalidateLastResult();
   }
   if (current_token.IsValid()) {
     IdTokenResult id_token_result;
@@ -736,28 +956,42 @@ Future<IdTokenResult> User::GetIdTokenResult(const bool force_refresh) {
     return promise.future();
   }
 
-  const auto callback =
-      [](AuthDataHandle<IdTokenResult, rest::Request>* const handle) {
-        const GetTokenResult get_token_result =
-            EnsureFreshToken(handle->auth_data, true);
-        if (!get_token_result.IsValid()) {
-          FailPromise(&handle->promise, get_token_result.error());
-          return;
+  if (!force_refresh) {
+    auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+    if (auth_impl) {
+      bool should_schedule = false;
+      bool coalesced = false;
+      {
+        MutexLock lock(auth_impl->token_refresh_mutex_);
+        if (!auth_impl->in_flight_token_refresh_.active) {
+          auth_impl->in_flight_token_refresh_.active = true;
+          auth_impl->in_flight_token_refresh_.session_generation = session_gen;
+          auth_impl->in_flight_token_refresh_.waiters.push_back(
+              TokenRefreshWaiter{std::nullopt, promise});
+          should_schedule = true;
+          coalesced = true;
+        } else if (auth_impl->in_flight_token_refresh_.session_generation ==
+                   session_gen) {
+          auth_impl->in_flight_token_refresh_.waiters.push_back(
+              TokenRefreshWaiter{std::nullopt, promise});
+          coalesced = true;
         }
-
-        IdTokenResult id_token_result;
-        if (!ParseIdToken(get_token_result.token(), &id_token_result)) {
-          LogWarning("GetIdTokenResult: Failed to parse refreshed ID token.");
-          handle->promise.Fail(kAuthErrorFailure,
-                               kIdTokenResultParseErrorMessage);
-          return;
-        }
-        handle->promise.CompleteWithResult(id_token_result);
-      };
+      }
+      if (should_schedule) {
+        auth_impl->scheduler_.Schedule([auth_data = auth_data_, session_gen]() {
+          RunCoalescedTokenRefresh(auth_data, session_gen);
+        });
+      }
+      if (coalesced) {
+        return promise.future();
+      }
+    }
+  }
 
   // Note: request is deliberately null because EnsureFreshToken will create it.
   return CallAsync(auth_data_, promise, std::unique_ptr<rest::Request>(),
-                   callback);
+                   force_refresh ? GetIdTokenResultCallback<true>
+                                 : GetIdTokenResultCallback<false>);
 }
 
 Future<void> User::Delete() {
@@ -776,7 +1010,8 @@ Future<void> User::Delete() {
       new RequestT(*auth_data_->app, GetApiKey(*auth_data_)));
 
   const auto callback = [](AuthDataHandle<void, RequestT>* const handle) {
-    const auto response = GetResponse<DeleteAccountResponse>(*handle->request);
+    const auto response =
+        GetResponse<DeleteAccountResponse>(handle->auth_data, *handle->request);
     if (response.IsSuccessful()) {
       handle->auth_data->auth->SignOut();
       handle->promise.Complete();
@@ -810,8 +1045,8 @@ Future<void> User::SendEmailVerification() {
       *auth_data_->app, GetApiKey(*auth_data_), language_code);
 
   const auto callback = [](AuthDataHandle<void, RequestT>* const handle) {
-    const auto response =
-        GetResponse<GetOobConfirmationCodeResponse>(*handle->request);
+    const auto response = GetResponse<GetOobConfirmationCodeResponse>(
+        handle->auth_data, *handle->request);
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
@@ -845,8 +1080,8 @@ Future<void> User::SendEmailVerificationBeforeUpdatingEmail(const char* email) {
           *auth_data_->app, GetApiKey(*auth_data_), email, language_code);
 
   const auto callback = [](AuthDataHandle<void, RequestT>* const handle) {
-    const auto response =
-        GetResponse<GetOobConfirmationCodeResponse>(*handle->request);
+    const auto response = GetResponse<GetOobConfirmationCodeResponse>(
+        handle->auth_data, *handle->request);
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
@@ -878,11 +1113,12 @@ Future<void> User::Reload() {
 
   typedef GetAccountInfoRequest RequestT;
   auto request = std::unique_ptr<RequestT>(
-      new RequestT(*auth_data_->app, GetApiKey(*auth_data_),
-                   id_token.c_str()));  // NOLINT
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), id_token.c_str(),
+                   auth_data_));  // NOLINT
 
   const auto callback = [](AuthDataHandle<void, RequestT>* const handle) {
-    const GetAccountInfoResult account_info = GetAccountInfo(*handle->request);
+    const GetAccountInfoResult account_info =
+        GetAccountInfo(handle->auth_data, *handle->request);
     // No listeners will be notified: UID couldn't have changed, because we
     // are reloading the same user. Token couldn't have changed, because
     // GetAccountInfoResponse doesn't contain any tokens.

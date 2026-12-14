@@ -25,9 +25,11 @@
 #include "app/src/embedded_file.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "app/src/util_android.h"
 #include "auth/auth_resources.h"
 #include "auth/src/android/common_android.h"
+#include "auth/src/common.h"
 
 namespace firebase {
 namespace auth {
@@ -119,6 +121,10 @@ METHOD_LOOKUP_DEFINITION(
     JNI_ID_TOKEN_LISTENER_CALLBACK_METHODS)
 
 static int g_initialized_count = 0;
+static Mutex& AndroidInitMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
 static const char* kErrorEmptyEmailPassword =
     "Empty email or password are not allowed.";
 
@@ -233,28 +239,31 @@ void* CreatePlatformAuth(App* app) {
   JNIEnv* env = app->GetJNIEnv();
   jobject activity = app->activity();
 
-  // Cache the JNI method ids so we only have to look them up by name once.
-  if (!g_initialized_count) {
-    if (!util::Initialize(env, activity)) return nullptr;
+  {
+    MutexLock lock(AndroidInitMutex());
+    // Cache the JNI method ids so we only have to look them up by name once.
+    if (!g_initialized_count) {
+      if (!util::Initialize(env, activity)) return nullptr;
 
-    // Cache embedded files and load embedded classes.
-    const std::vector<internal::EmbeddedFile> embedded_files =
-        util::CacheEmbeddedFiles(env, activity,
-                                 internal::EmbeddedFile::ToVector(
-                                     firebase_auth::auth_resources_filename,
-                                     firebase_auth::auth_resources_data,
-                                     firebase_auth::auth_resources_size));
+      // Cache embedded files and load embedded classes.
+      const std::vector<internal::EmbeddedFile> embedded_files =
+          util::CacheEmbeddedFiles(env, activity,
+                                   internal::EmbeddedFile::ToVector(
+                                       firebase_auth::auth_resources_filename,
+                                       firebase_auth::auth_resources_data,
+                                       firebase_auth::auth_resources_size));
 
-    if (!(CacheAuthMethodIds(env, activity, embedded_files) &&
-          CacheUserMethodIds(env, activity) &&
-          CacheCredentialMethodIds(env, activity, embedded_files) &&
-          CacheCommonMethodIds(env, activity))) {
-      ReleaseClasses(env);
-      util::Terminate(env);
-      return nullptr;
+      if (!(CacheAuthMethodIds(env, activity, embedded_files) &&
+            CacheUserMethodIds(env, activity) &&
+            CacheCredentialMethodIds(env, activity, embedded_files) &&
+            CacheCommonMethodIds(env, activity))) {
+        ReleaseClasses(env);
+        util::Terminate(env);
+        return nullptr;
+      }
     }
+    g_initialized_count++;
   }
-  g_initialized_count++;
 
   // Create the FirebaseAuth class in Java.
   jobject platform_app = app->GetPlatformApp();
@@ -338,11 +347,14 @@ void Auth::DestroyPlatformAuth(AuthData* auth_data) {
   SetImplFromLocalRef(env, nullptr, &auth_data->user_impl);
   SetImplFromLocalRef(env, nullptr, &auth_data->auth_impl);
 
-  FIREBASE_ASSERT(g_initialized_count);
-  g_initialized_count--;
-  if (g_initialized_count == 0) {
-    ReleaseClasses(env);
-    util::Terminate(env);
+  {
+    MutexLock lock(AndroidInitMutex());
+    FIREBASE_ASSERT(g_initialized_count);
+    g_initialized_count--;
+    if (g_initialized_count == 0) {
+      ReleaseClasses(env);
+      util::Terminate(env);
+    }
   }
 }
 
@@ -677,6 +689,9 @@ void EnableTokenAutoRefresh(AuthData* auth_data) {}
 void DisableTokenAutoRefresh(AuthData* auth_data) {}
 void InitializeTokenRefresher(AuthData* auth_data) {}
 void DestroyTokenRefresher(AuthData* auth_data) {}
+void RegisterPlatformAuthFunctions(AuthData* auth_data) {}
+void UnregisterPlatformAuthFunctions(AuthData* auth_data) {}
+void CancelPlatformAuth(AuthData* auth_data) {}
 
 }  // namespace auth
 }  // namespace firebase

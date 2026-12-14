@@ -26,8 +26,9 @@ namespace auth {
 
 SecureTokenRequest::SecureTokenRequest(::firebase::App& app,
                                        const char* api_key,
-                                       const char* refresh_token)
-    : AuthRequest(app, request_resource_data, true) {
+                                       const char* refresh_token,
+                                       AuthData* auth_data)
+    : AuthRequest(app, request_resource_data, true, auth_data) {
   FIREBASE_ASSERT_RETURN_VOID(api_key);
 
   const char api_host[] = "securetoken.googleapis.com/v1/token?key=";

@@ -14,9 +14,11 @@
 
 #include "remote_config/src/desktop/rest.h"
 
+#include <algorithm>
 #include <chrono>  // NOLINT
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -121,6 +123,17 @@ void RemoteConfigREST::SetupRestRequest(
   rc_request_.add_header(kContentTypeHeaderName, kJSONContentTypeValue);
   rc_request_.add_header(kAcceptHeaderName, kJSONContentTypeValue);
   rc_request_.options().timeout_ms = fetch_timeout_in_milliseconds;
+  if (fetch_timeout_in_milliseconds > 0) {
+    const uint64_t clamped_timeout =
+        (std::min)(fetch_timeout_in_milliseconds,
+                   static_cast<uint64_t>(
+                       (std::numeric_limits<int64_t>::max)()));
+    rc_request_.options().connect_timeout_ms =
+        static_cast<int64_t>(clamped_timeout);
+  } else {
+    rc_request_.options().connect_timeout_ms =
+        rest::RequestOptions::kDefaultConnectTimeoutMs;
+  }
 
   rc_request_.SetAppId(app_gmp_project_id_);
   rc_request_.SetAppInstanceId(

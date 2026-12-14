@@ -18,6 +18,9 @@
 #define FIREBASE_AUTH_SRC_DATA_H_
 
 #include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include "app/src/include/firebase/internal/mutex.h"
@@ -71,6 +74,27 @@ enum AuthApiFunction {
 /// Delete all the user_infos in auth_data and reset the length to zero.
 void ClearUserInfos(AuthData* auth_data);
 
+// Ref-counted teardown barrier used to serialize concurrent ~Auth() and ~App()
+// teardowns without holding *g_auths_mutex or CleanupNotifier::mutex_.
+struct AuthTeardownState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+
+  void WaitUntilDone() {
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [this]() { return done; });
+  }
+
+  void SignalDone() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      done = true;
+    }
+    cv.notify_all();
+  }
+};
+
 /// The pimpl data for the Auth and User classes.
 /// The same pimpl is referred to by both classes, since the two implementations
 /// are tightly linked (there can only be one User per Auth).
@@ -86,7 +110,10 @@ struct AuthData {
         id_token_listener_impl(nullptr),
         expect_id_token_listener_callback(false),
         persistent_cache_load_pending(true),
-        destructing(false) {}
+        destructing(false),
+        deleting(false),
+        teardown_state(std::make_shared<AuthTeardownState>()),
+        detach_listeners_fn(nullptr) {}
 
   ~AuthData() {
     ClearUserInfos(this);
@@ -104,11 +131,28 @@ struct AuthData {
   }
 
   void ClearListeners() {
+    if (detach_listeners_fn) {
+      detach_listeners_fn(this);
+      return;
+    }
+    MutexLock lock(listeners_mutex);
     while (!listeners.empty()) {
-      auth->RemoveAuthStateListener(listeners.back());
+      const size_t before = listeners.size();
+      if (auth) {
+        auth->RemoveAuthStateListener(listeners.back());
+      }
+      if (listeners.size() == before) {
+        listeners.pop_back();
+      }
     }
     while (!id_token_listeners.empty()) {
-      auth->RemoveIdTokenListener(id_token_listeners.back());
+      const size_t before = id_token_listeners.size();
+      if (auth) {
+        auth->RemoveIdTokenListener(id_token_listeners.back());
+      }
+      if (id_token_listeners.size() == before) {
+        id_token_listeners.pop_back();
+      }
     }
   }
 
@@ -181,6 +225,17 @@ struct AuthData {
 
   // Mutex protecting destructing
   Mutex destructing_mutex;
+
+  // Guarded by *g_auths_mutex; true once DeleteInternal() begins teardown.
+  bool deleting;
+
+  // Barrier signaled after DeleteInternal() finishes deleting this AuthData.
+  std::shared_ptr<AuthTeardownState> teardown_state;
+
+  // Populated by Auth::Auth() so ClearListeners() can detach remaining
+  // listeners directly against this AuthData without reading auth->auth_data_
+  // (which is already nulled before ~AuthData() runs).
+  void (*detach_listeners_fn)(AuthData*);
 
   // Sets if the Id Token Listener is expecting a callback.
   // Used to workaround an issue where the Id Token is not reset with a new one,

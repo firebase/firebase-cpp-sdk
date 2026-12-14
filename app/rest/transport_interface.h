@@ -54,6 +54,11 @@ class Transport {
     PerformInternal(request, response, controller_out);
   }
 
+  // Cancels any queued or in-flight transfer on this transport and prevents
+  // future Perform() calls on this instance from starting network I/O.
+  // Safe to call concurrently from another thread.
+  virtual void Cancel() {}
+
  private:
   virtual void PerformInternal(
       Request* request, Response* response,

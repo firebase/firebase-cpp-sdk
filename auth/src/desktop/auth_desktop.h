@@ -16,17 +16,25 @@
 #define FIREBASE_AUTH_SRC_DESKTOP_AUTH_DESKTOP_H_
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "app/rest/request.h"
+#include "app/rest/transport_interface.h"
 #include "app/src/scheduler.h"
 #include "app/src/semaphore.h"
 #include "app/src/thread.h"
 #include "app/src/time.h"
 #include "auth/src/data.h"
+#include "auth/src/desktop/promise.h"
 #include "auth/src/desktop/user_desktop.h"
 #include "auth/src/include/firebase/auth.h"
 #include "auth/src/include/firebase/auth/credential.h"
@@ -34,22 +42,30 @@
 namespace firebase {
 namespace auth {
 
-// Token listener used by the IdTokenRefreshThread object. Listens for ID token
-// changes and records the timestamp of the last refresh so the thread knows
-// when to schedule the next refresh. All functions are thread-safe and locked
-// with the mutex.
+// Lead window before ID token expiration during which tokens are treated as
+// stale and refreshed proactively.
+inline constexpr int64_t kTokenRefreshLeadSeconds = 5 * 60;
+
+struct TokenRefreshWaiter {
+  // Exactly one promise is populated per waiter.
+  std::optional<Promise<std::string>> string_promise;
+  std::optional<Promise<IdTokenResult>> id_token_result_promise;
+};
+
+struct InFlightTokenRefresh {
+  bool active = false;
+  uint64_t session_generation = 0;
+  std::vector<TokenRefreshWaiter> waiters;
+};
+
+// Stateless wakeup listener used by IdTokenRefreshThread. Wakes the refresh
+// thread on token changes so it can recompute wait duration from UserView.
 class IdTokenRefreshListener : public IdTokenListener {
  public:
-  IdTokenRefreshListener();
-  ~IdTokenRefreshListener();
+  IdTokenRefreshListener() = default;
+  ~IdTokenRefreshListener() override = default;
 
   void OnIdTokenChanged(Auth* auth) override;
-  uint64_t GetTokenTimestamp();
-
- private:
-  // Guards all members of this class.
-  Mutex mutex_;
-  uint64_t token_timestamp_;
 };
 
 // This class handles the full lifecycle of the token refresh thread.  It
@@ -61,6 +77,7 @@ class IdTokenRefreshThread {
   IdTokenRefreshThread();
 
   void Initialize(AuthData* auth_data);
+  void RequestShutdown();
   void Destroy();
   void EnableAuthRefresh();
   void DisableAuthRefresh();
@@ -68,29 +85,26 @@ class IdTokenRefreshThread {
 
   // Thread-safe getter, for checking if it's time to shut down.
   bool is_shutting_down() {
-    bool result;
-    {
-      MutexLock lock(ref_count_mutex_);
-      result = is_shutting_down_;
-    }
-    return result;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return is_shutting_down_;
   }
 
   // Thread-safe setter.
   void set_is_shutting_down(bool value) {
-    MutexLock lock(ref_count_mutex_);
+    std::lock_guard<std::mutex> lock(state_mutex_);
     is_shutting_down_ = value;
   }
 
  private:
   int ref_count_;
   bool is_shutting_down_;
+  bool wakeup_requested_;
 
-  // Mutex used by the refresher thread when updating refcounts.
-  Mutex ref_count_mutex_;
-
-  // Semaphore used for waking up the thread, when it is asleep.
-  Semaphore wakeup_sem_;
+  // Guards ref_count_, is_shutting_down_, and wakeup_requested_.
+  // Using a condition variable + coalesced boolean flag prevents stale
+  // counting-semaphore permits from bypassing exponential retry backoff.
+  std::mutex state_mutex_;
+  std::condition_variable cv_;
 
   IdTokenRefreshListener token_refresh_listener_;
 
@@ -158,6 +172,15 @@ struct AuthImpl {
   // listeners are called before any user-supplied ones.
   std::unique_ptr<FunctionRegistryAuthStateListener> internal_listeners;
 
+  // Populated in Auth::InitPlatformAuth() and invoked by
+  // RegisterPlatformAuthFunctions() only after Auths()[app] = auth is
+  // published under *g_auths_mutex.
+  void (*register_functions_)(App*) = nullptr;
+
+  // Dedicated per-Auth scheduler for local startup cache restoration events
+  // (zero network I/O and decoupled from UserSecureManager::s_scheduler_).
+  scheduler::Scheduler local_event_scheduler_;
+
   // Serializes all REST call from this object.
   scheduler::Scheduler scheduler_;
 
@@ -168,7 +191,27 @@ struct AuthImpl {
   // language by calling SetLanguageCode.
   std::string language_code;
 
+  // Guarded by emulator_url_mutex_.
+  Mutex emulator_url_mutex_;
   std::string assigned_emulator_url;
+
+  // Monotonic counter incremented under AuthData::future_impl.mutex() on every
+  // UserView::ResetUser() and UserView::ClearUser() transition.
+  uint64_t user_session_generation = 0;
+
+  // Leaf lock protecting single-flight non-forced token refresh coalescing.
+  Mutex token_refresh_mutex_;
+  InFlightTokenRefresh in_flight_token_refresh_;
+
+  // Tracks in-flight REST transports and App Check waits for teardown cancel.
+  Mutex active_request_mutex_;
+  std::atomic<bool> shutting_down_{false};
+  std::vector<rest::Transport*> active_transports_;
+  std::vector<std::shared_ptr<Semaphore>> active_app_check_wakeups_;
+
+  bool IsShuttingDown() const {
+    return shutting_down_.load(std::memory_order_acquire);
+  }
 };
 
 // Constant, describing how often we automatically fetch a new auth token.
@@ -220,9 +263,26 @@ class ExponentialBackoff {
   int current_delay_ms_;
 };
 
+// Computes bounded wait time in milliseconds until the next token refresh based
+// on epoch expiration timestamp, clamped to kMsPerTokenRefresh.
+int ComputeRefreshWaitMs(std::time_t expiration_date, std::time_t now_sec);
+
+// Thread-safe accessor for AuthImpl::assigned_emulator_url.
+std::string GetEmulatorUrl(const AuthData& auth_data);
+
 void InitializeUserDataPersist(AuthData* auth_data);
 void DestroyUserDataPersist(AuthData* auth_data);
 void LoadFinishTriggerListeners(AuthData* auth_data);
+
+// Internal test seams (backed by trivial atomics; zero exit-time destructors).
+using UserSecureInternalFactory =
+    std::unique_ptr<firebase::app::secure::UserSecureInternal> (*)(
+        const char* app_id);
+void SetUserSecureInternalFactoryForTesting(UserSecureInternalFactory factory);
+
+// Overrides IdTokenRefreshThread retry backoff bounds in tests when > 0
+// (pass 0, 0 to restore production defaults).
+void SetTokenRefreshBackoffForTesting(int min_delay_ms, int max_delay_ms);
 
 }  // namespace auth
 }  // namespace firebase

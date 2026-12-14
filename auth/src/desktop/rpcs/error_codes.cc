@@ -183,6 +183,7 @@ static const struct ErrorCodeToDescription {
      "The requested provider ID is invalid. You must enable this provider in "
      "the console."},
     {kAuthErrorFailure, "An internal error has occurred."},
+    {kAuthErrorCancelled, "The operation was cancelled."},
     {kAuthErrorMissingClientIdentifier,
      "This request is missing a reCAPTCHA token."},
     {kAuthErrorMissingMultiFactorSession,

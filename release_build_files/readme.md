@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Unblocked `Auth::current_user()` from network token
+      refresh during startup persistence restore so cached users load
+      immediately offline, coalesced concurrent non-forced token refreshes,
+      and enforced bounded connect, low-speed stall, and total transfer
+      timeouts with immediate teardown cancellation.
+      ([#1649](https://github.com/firebase/firebase-cpp-sdk/issues/1649))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

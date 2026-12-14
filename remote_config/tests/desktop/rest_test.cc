@@ -161,6 +161,9 @@ TEST_F(RemoteConfigRESTTest, SetupRESTRequest) {
 
   EXPECT_EQ(request_options.url, server_url);
   EXPECT_EQ(request_options.method, kHTTPMethodPost);
+  EXPECT_EQ(request_options.timeout_ms, kDefaultTimeoutInMilliseconds);
+  EXPECT_EQ(request_options.connect_timeout_ms,
+            static_cast<int64_t>(kDefaultTimeoutInMilliseconds));
 
   EXPECT_NE(request_options.header.find(kContentTypeHeaderName),
             request_options.header.end());
@@ -185,6 +188,12 @@ TEST_F(RemoteConfigRESTTest, SetupRESTRequest) {
 
   std::string locale = firebase::internal::GetLocale();
   EXPECT_EQ(rest.rc_request_.application_data_->languageCode, locale);
+
+  // Reusing the same RemoteConfigREST with timeout 0 resets connect_timeout_ms.
+  rest.SetupRestRequest(*app_, 0);
+  EXPECT_EQ(rest.rc_request_.options().timeout_ms, 0u);
+  EXPECT_EQ(rest.rc_request_.options().connect_timeout_ms,
+            firebase::rest::RequestOptions::kDefaultConnectTimeoutMs);
 
   // TODO(cynthiajiang) Set Country code and verify installations id and token.
   // TODO(cynthiajiang) verify installations id and token.

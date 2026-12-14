@@ -32,6 +32,7 @@
 #include "app/src/log.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/util_ios.h"
+#include "auth/src/common.h"
 #include "auth/src/ios/common_ios.h"
 
 // Wraps AuthData with an Obj-C object so that it's possible to remove
@@ -610,6 +611,9 @@ void EnableTokenAutoRefresh(AuthData *auth_data) {}
 void DisableTokenAutoRefresh(AuthData *auth_data) {}
 void InitializeTokenRefresher(AuthData *auth_data) {}
 void DestroyTokenRefresher(AuthData *auth_data) {}
+void RegisterPlatformAuthFunctions(AuthData *auth_data) {}
+void UnregisterPlatformAuthFunctions(AuthData *auth_data) {}
+void CancelPlatformAuth(AuthData *auth_data) {}
 
 }  // namespace auth
 }  // namespace firebase

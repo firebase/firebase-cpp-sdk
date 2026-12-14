@@ -14,6 +14,8 @@
 
 #include "auth/src/desktop/user_view.h"
 
+#include "auth/src/desktop/auth_desktop.h"
+
 namespace firebase {
 namespace auth {
 
@@ -64,6 +66,9 @@ UserView::Writer UserView::ResetUser(AuthData* const auth_data,
     delete user;
   }
   auth_data->user_impl = new UserView(user_data);
+  if (auth_data->auth_impl != nullptr) {
+    ++static_cast<AuthImpl*>(auth_data->auth_impl)->user_session_generation;
+  }
 
   // Ownership of mutex is transferred to Writer, which will take care to
   // release it in the destructor.
@@ -84,6 +89,9 @@ void UserView::ClearUser(AuthData* const auth_data,
     delete user;
   }
   auth_data->user_impl = nullptr;
+  if (auth_data->auth_impl != nullptr) {
+    ++static_cast<AuthImpl*>(auth_data->auth_impl)->user_session_generation;
+  }
 
   DoResetUserInfos(auth_data, std::vector<UserInfoImpl>());
 }

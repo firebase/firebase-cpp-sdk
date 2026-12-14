@@ -16,6 +16,12 @@
 
 #include "app/src/cleanup_notifier.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -127,7 +133,9 @@ TEST_F(CleanupNotifierTest, TestDoesNotCrashWhenYouUnregisterInvalidObject) {
 
 TEST_F(CleanupNotifierTest, TestDoesNotCrashIfCallingZeroCallbacks) {
   Object obj(0);
-  { CleanupNotifier cleanup; }
+  {
+    CleanupNotifier cleanup;
+  }
   {
     CleanupNotifier cleanup;
     cleanup.CleanupAll();
@@ -395,7 +403,9 @@ TEST_F(TypedCleanupNotifierTest,
 
 TEST_F(TypedCleanupNotifierTest, TestDoesNotCrashIfCallingZeroCallbacks) {
   TypedObject obj(0);
-  { TypedCleanupNotifier<TypedObject> cleanup; }
+  {
+    TypedCleanupNotifier<TypedObject> cleanup;
+  }
   {
     TypedCleanupNotifier<TypedObject> cleanup;
     cleanup.CleanupAll();
@@ -412,6 +422,100 @@ TEST_F(TypedCleanupNotifierTest,
     cleanup2.RegisterObject(&obj, TypedObject::IncrementCounter);
   }
   EXPECT_EQ(obj.counter, 2);
+}
+
+TEST_F(CleanupNotifierTest,
+       UnregisterObjectWaitsForActiveCallbackOnOtherThread) {
+  struct SyncState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool callback_started = false;
+    bool allow_finish = false;
+    std::atomic<bool> callback_finished{false};
+  } state;
+
+  CleanupNotifier cleanup;
+  cleanup.RegisterObject(&state, [](void* raw) {
+    auto* s = reinterpret_cast<SyncState*>(raw);
+    {
+      std::lock_guard<std::mutex> lock(s->mutex);
+      s->callback_started = true;
+    }
+    s->cv.notify_all();
+    {
+      std::unique_lock<std::mutex> lock(s->mutex);
+      s->cv.wait(lock, [s]() { return s->allow_finish; });
+    }
+    s->callback_finished.store(true, std::memory_order_release);
+  });
+
+  std::thread cleanup_thread([&]() { cleanup.CleanupAll(); });
+  {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(3),
+                                  [&]() { return state.callback_started; }));
+  }
+
+  std::atomic<bool> unregister_finished{false};
+  std::thread unregister_thread([&]() {
+    cleanup.UnregisterObject(&state);
+    // UnregisterObject() must not return until the active callback completes.
+    EXPECT_TRUE(state.callback_finished.load(std::memory_order_acquire));
+    unregister_finished.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(unregister_finished.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.allow_finish = true;
+  }
+  state.cv.notify_all();
+
+  unregister_thread.join();
+  cleanup_thread.join();
+  EXPECT_TRUE(unregister_finished.load(std::memory_order_acquire));
+}
+
+TEST_F(CleanupNotifierTest, UnregisterObjectNoWaitDoesNotBlockActiveCallback) {
+  struct SyncState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool callback_started = false;
+    bool allow_finish = false;
+  } state;
+  int queued_obj = 0;
+
+  CleanupNotifier cleanup;
+  cleanup.RegisterObject(&queued_obj, [](void*) {});
+  EXPECT_TRUE(cleanup.UnregisterObjectNoWait(&queued_obj));
+  EXPECT_FALSE(cleanup.UnregisterObjectNoWait(&queued_obj));
+
+  cleanup.RegisterObject(&state, [](void* raw) {
+    auto* s = reinterpret_cast<SyncState*>(raw);
+    {
+      std::lock_guard<std::mutex> lock(s->mutex);
+      s->callback_started = true;
+    }
+    s->cv.notify_all();
+    std::unique_lock<std::mutex> lock(s->mutex);
+    s->cv.wait(lock, [s]() { return s->allow_finish; });
+  });
+
+  std::thread cleanup_thread([&]() { cleanup.CleanupAll(); });
+  {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(3),
+                                  [&]() { return state.callback_started; }));
+  }
+  EXPECT_FALSE(cleanup.UnregisterObjectNoWait(&state));
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.allow_finish = true;
+  }
+  state.cv.notify_all();
+  cleanup_thread.join();
 }
 
 }  // namespace testing

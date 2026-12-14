@@ -23,7 +23,14 @@ AuthError AuthResponse::error_code() const {
   if (IsSuccessful()) {
     return kAuthErrorNone;
   }
-  if (!application_data_->error) {
+  if (!body_completed() && status() == rest::util::HttpNoContent &&
+      sdk_error_code() == 0) {
+    return kAuthErrorCancelled;
+  }
+  if (status() == rest::util::HttpRequestTimeout || sdk_error_code() != 0) {
+    return kAuthErrorNetworkRequestFailed;
+  }
+  if (!application_data_ || !application_data_->error) {
     return kAuthErrorFailure;
   }
 
@@ -34,7 +41,7 @@ AuthError AuthResponse::error_code() const {
 }
 
 bool AuthResponse::IsSuccessful() const {
-  return status() == rest::util::HttpSuccess;
+  return status() == rest::util::HttpSuccess && sdk_error_code() == 0;
 }
 
 }  // namespace auth

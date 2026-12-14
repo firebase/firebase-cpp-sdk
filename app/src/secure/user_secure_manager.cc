@@ -73,9 +73,14 @@ UserSecureManager::UserSecureManager(
 
 UserSecureManager::~UserSecureManager() {
   CancelScheduledTasks();
-  // Clear safe reference immediately so that scheduled callback can skip
-  // executing code which requires reference to this.
+  // Clear safe reference so all active callbacks finish and release any local
+  // SafeFutureHandle before future_api_ is destroyed.
   safe_this_.ClearReference();
+  {
+    MutexLock lock(operation_handles_mutex_);
+    pending_string_handles_.clear();
+    pending_void_handles_.clear();
+  }
   DestroyScheduler();
 }
 
@@ -84,35 +89,58 @@ Future<std::string> UserSecureManager::LoadUserData(
   const auto future_handle =
       future_api_.SafeAlloc<std::string>(kUserSecureFnLoad);
 
-  auto data_handle = std::make_shared<UserSecureDataHandle<std::string>>(
-      app_name, "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<std::string>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          std::string result = internal->LoadUserData(handle->app_name);
+  uint64_t op_id = 0;
+  ScheduledOperation previous_op;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    op_id = ++next_op_id_;
+    pending_string_handles_.emplace(op_id, future_handle);
+    auto it = operation_handles_.find(kLoadUserData);
+    if (it != operation_handles_.end()) {
+      previous_op = it->second;
+      operation_handles_.erase(it);
+    }
+    auto callback = NewCallback(
+        [](ThisRef ref, uint64_t id, std::string name) {
+          ThisRefLock ref_lock(&ref);
+          UserSecureManager* self = ref_lock.GetReference();
+          if (self == nullptr) {
+            return;
+          }
+          SafeFutureHandle<std::string> handle;
+          bool has_handle = false;
+          {
+            MutexLock handle_lock(self->operation_handles_mutex_);
+            auto handle_it = self->pending_string_handles_.find(id);
+            if (handle_it != self->pending_string_handles_.end()) {
+              handle = handle_it->second;
+              self->pending_string_handles_.erase(handle_it);
+              has_handle = true;
+            }
+          }
+          if (!has_handle) {
+            return;
+          }
+          FIREBASE_ASSERT(self->user_secure_);
+          std::string result = self->user_secure_->LoadUserData(name);
           std::string empty_str("");
           if (result.empty()) {
             std::string message(
-                "Failed to read user data for app (" + handle->app_name +
+                "Failed to read user data for app (" + name +
                 ").  This could happen if the current user doesn't have access "
                 "to the keystore, the keystore has been corrupted or the app "
                 "intentionally deleted the stored data.");
-            handle->future_api->CompleteWithResult(
-                handle->future_handle, kNoEntry, message.c_str(), empty_str);
+            self->future_api_.CompleteWithResult(handle, kNoEntry,
+                                                 message.c_str(), empty_str);
           } else {
-            handle->future_api->CompleteWithResult(handle->future_handle,
-                                                   kSuccess, "", result);
+            self->future_api_.CompleteWithResult(handle, kSuccess, "", result);
           }
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kLoadUserData);
-  operation_handles_[kLoadUserData] = s_scheduler_->Schedule(callback);
+        },
+        safe_this_, op_id, app_name);
+    operation_handles_[kLoadUserData] =
+        ScheduledOperation{s_scheduler_->Schedule(callback), op_id};
+  }
+  FinishCancelOperation(previous_op);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -120,69 +148,141 @@ Future<void> UserSecureManager::SaveUserData(const std::string& app_name,
                                              const std::string& user_data) {
   const auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnSave);
 
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      app_name, user_data, &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->SaveUserData(handle->app_name, handle->user_data);
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kSaveUserData);
-  operation_handles_[kSaveUserData] = s_scheduler_->Schedule(callback);
+  uint64_t op_id = 0;
+  ScheduledOperation previous_op;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    op_id = ++next_op_id_;
+    pending_void_handles_.emplace(op_id, future_handle);
+    auto it = operation_handles_.find(kSaveUserData);
+    if (it != operation_handles_.end()) {
+      previous_op = it->second;
+      operation_handles_.erase(it);
+    }
+    auto callback = NewCallback(
+        [](ThisRef ref, uint64_t id, std::string name, std::string data) {
+          ThisRefLock ref_lock(&ref);
+          UserSecureManager* self = ref_lock.GetReference();
+          if (self == nullptr) {
+            return;
+          }
+          SafeFutureHandle<void> handle;
+          bool has_handle = false;
+          {
+            MutexLock handle_lock(self->operation_handles_mutex_);
+            auto handle_it = self->pending_void_handles_.find(id);
+            if (handle_it != self->pending_void_handles_.end()) {
+              handle = handle_it->second;
+              self->pending_void_handles_.erase(handle_it);
+              has_handle = true;
+            }
+          }
+          if (!has_handle) {
+            return;
+          }
+          FIREBASE_ASSERT(self->user_secure_);
+          self->user_secure_->SaveUserData(name, data);
+          self->future_api_.Complete(handle, kSuccess);
+        },
+        safe_this_, op_id, app_name, user_data);
+    operation_handles_[kSaveUserData] =
+        ScheduledOperation{s_scheduler_->Schedule(callback), op_id};
+  }
+  FinishCancelOperation(previous_op);
   return MakeFuture(&future_api_, future_handle);
 }
 
 Future<void> UserSecureManager::DeleteUserData(const std::string& app_name) {
   const auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnDelete);
 
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      app_name, "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->DeleteUserData(handle->app_name);
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kDeleteUserData);
-  operation_handles_[kDeleteUserData] = s_scheduler_->Schedule(callback);
+  uint64_t op_id = 0;
+  ScheduledOperation previous_op;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    op_id = ++next_op_id_;
+    pending_void_handles_.emplace(op_id, future_handle);
+    auto it = operation_handles_.find(kDeleteUserData);
+    if (it != operation_handles_.end()) {
+      previous_op = it->second;
+      operation_handles_.erase(it);
+    }
+    auto callback = NewCallback(
+        [](ThisRef ref, uint64_t id, std::string name) {
+          ThisRefLock ref_lock(&ref);
+          UserSecureManager* self = ref_lock.GetReference();
+          if (self == nullptr) {
+            return;
+          }
+          SafeFutureHandle<void> handle;
+          bool has_handle = false;
+          {
+            MutexLock handle_lock(self->operation_handles_mutex_);
+            auto handle_it = self->pending_void_handles_.find(id);
+            if (handle_it != self->pending_void_handles_.end()) {
+              handle = handle_it->second;
+              self->pending_void_handles_.erase(handle_it);
+              has_handle = true;
+            }
+          }
+          if (!has_handle) {
+            return;
+          }
+          FIREBASE_ASSERT(self->user_secure_);
+          self->user_secure_->DeleteUserData(name);
+          self->future_api_.Complete(handle, kSuccess);
+        },
+        safe_this_, op_id, app_name);
+    operation_handles_[kDeleteUserData] =
+        ScheduledOperation{s_scheduler_->Schedule(callback), op_id};
+  }
+  FinishCancelOperation(previous_op);
   return MakeFuture(&future_api_, future_handle);
 }
 
 Future<void> UserSecureManager::DeleteAllData() {
   auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnDeleteAll);
 
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      "", "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->DeleteAllData();
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kDeleteAllData);
-  operation_handles_[kDeleteAllData] = s_scheduler_->Schedule(callback);
+  uint64_t op_id = 0;
+  ScheduledOperation previous_op;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    op_id = ++next_op_id_;
+    pending_void_handles_.emplace(op_id, future_handle);
+    auto it = operation_handles_.find(kDeleteAllData);
+    if (it != operation_handles_.end()) {
+      previous_op = it->second;
+      operation_handles_.erase(it);
+    }
+    auto callback = NewCallback(
+        [](ThisRef ref, uint64_t id) {
+          ThisRefLock ref_lock(&ref);
+          UserSecureManager* self = ref_lock.GetReference();
+          if (self == nullptr) {
+            return;
+          }
+          SafeFutureHandle<void> handle;
+          bool has_handle = false;
+          {
+            MutexLock handle_lock(self->operation_handles_mutex_);
+            auto handle_it = self->pending_void_handles_.find(id);
+            if (handle_it != self->pending_void_handles_.end()) {
+              handle = handle_it->second;
+              self->pending_void_handles_.erase(handle_it);
+              has_handle = true;
+            }
+          }
+          if (!has_handle) {
+            return;
+          }
+          FIREBASE_ASSERT(self->user_secure_);
+          self->user_secure_->DeleteAllData();
+          self->future_api_.Complete(handle, kSuccess);
+        },
+        safe_this_, op_id);
+    operation_handles_[kDeleteAllData] =
+        ScheduledOperation{s_scheduler_->Schedule(callback), op_id};
+  }
+  FinishCancelOperation(previous_op);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -282,19 +382,25 @@ void UserSecureManager::BinaryToAscii(const std::string& original,
 }
 
 void UserSecureManager::CancelScheduledTasks() {
-  for (auto it = operation_handles_.begin(); it != operation_handles_.end();
-       ++it) {
-    it->second.Cancel();
+  std::map<SecureOperationType, ScheduledOperation> to_cancel;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    to_cancel.swap(operation_handles_);
   }
-  operation_handles_.clear();
+  for (auto& entry : to_cancel) {
+    entry.second.request_handle.Cancel();
+  }
 }
 
-void UserSecureManager::CancelOperation(SecureOperationType operation_type) {
-  // Cancel and remove existing handle.
-  auto it = operation_handles_.find(operation_type);
-  if (it != operation_handles_.end()) {
-    it->second.Cancel();
-    operation_handles_.erase(it);
+void UserSecureManager::FinishCancelOperation(const ScheduledOperation& op) {
+  if (!op.request_handle.IsValid()) {
+    return;
+  }
+  scheduler::RequestHandle handle = op.request_handle;
+  if (handle.Cancel()) {
+    MutexLock lock(operation_handles_mutex_);
+    pending_string_handles_.erase(op.op_id);
+    pending_void_handles_.erase(op.op_id);
   }
 }
 

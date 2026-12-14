@@ -29,7 +29,7 @@ class SecureTokenRequest : public AuthRequest {
  public:
   // Set request by using refresh token.
   SecureTokenRequest(::firebase::App& app, const char* api_key,
-                     const char* refresh_token);
+                     const char* refresh_token, AuthData* auth_data = nullptr);
 };
 
 }  // namespace auth

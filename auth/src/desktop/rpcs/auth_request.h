@@ -27,6 +27,8 @@
 namespace firebase {
 namespace auth {
 
+struct AuthData;
+
 // Key name for header when sending language code data.
 extern const char* kHeaderFirebaseLocale;
 
@@ -45,17 +47,19 @@ class AuthRequest
  public:
   // App is a non-const parameter because this constructor might modify App's
   // internal HeartbeatController by logging or fetching heartbeats.
-  AuthRequest(::firebase::App& app, const char* schema, bool deliver_heartbeat);
+  AuthRequest(::firebase::App& app, const char* schema, bool deliver_heartbeat,
+              AuthData* auth_data = nullptr);
 
   AuthRequest(::firebase::App& app, const unsigned char* schema,
-              bool deliver_heartbeat)
+              bool deliver_heartbeat, AuthData* auth_data = nullptr)
       : AuthRequest(app, reinterpret_cast<const char*>(schema),
-                    deliver_heartbeat) {}
+                    deliver_heartbeat, auth_data) {}
 
   std::string GetUrl(const char* server_url = kServerURL);
 
  private:
   ::firebase::App& app;
+  AuthData* auth_data_;
 };
 
 }  // namespace auth

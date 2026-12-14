@@ -36,9 +36,10 @@ namespace auth {
 //
 // Note: this is a blocking call! It's the caller's responsibility to make sure
 // it's invoked on the appropriate thread.
-GetAccountInfoResult GetAccountInfo(const AuthData& auth_data,
+GetAccountInfoResult GetAccountInfo(AuthData* auth_data,
                                     const std::string& access_token);
-GetAccountInfoResult GetAccountInfo(const GetAccountInfoRequest& request);
+GetAccountInfoResult GetAccountInfo(AuthData* auth_data,
+                                    const GetAccountInfoRequest& request);
 
 // Makes a network call to one of the sign-in endpoints (e.g., verifyPassword or
 // verifyAssertion), and completes the promise contained within the given
@@ -71,7 +72,7 @@ inline AuthenticationResult CompleteSignInFlow(AuthData* const auth_data,
   }
 
   const GetAccountInfoResult user_account_info =
-      GetAccountInfo(*auth_data, auth_result.id_token());
+      GetAccountInfo(auth_data, auth_result.id_token());
   if (!user_account_info.IsValid()) {
     return AuthenticationResult(user_account_info.error());
   }
@@ -91,7 +92,7 @@ inline AuthenticationResult CompleteAuthenticedUserSignInFlow(
   }
 
   const GetAccountInfoResult user_account_info =
-      GetAccountInfo(*auth_data, auth_result.id_token());
+      GetAccountInfo(auth_data, auth_result.id_token());
   if (!user_account_info.IsValid()) {
     return AuthenticationResult(user_account_info.error());
   }
@@ -105,7 +106,8 @@ inline void PerformSignInFlow(
     AuthDataHandle<FutureResultT, RequestT>* const handle) {
   FIREBASE_ASSERT_RETURN_VOID(handle && handle->request);
 
-  const auto response = GetResponse<ResponseT>(*handle->request);
+  const auto response =
+      GetResponse<ResponseT>(handle->auth_data, *handle->request);
   const AuthenticationResult auth_response =
       CompleteSignInFlow(handle->auth_data, response);
 

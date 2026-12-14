@@ -16,10 +16,14 @@
 
 #include "app/rest/transport_curl.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
+#include <vector>
 
 #include "app/rest/controller_curl.h"
 #include "app/rest/curl/curl_handles.h"
@@ -43,8 +47,6 @@
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "ws2_32.lib")
 #endif  // defined(_MSC_VER)
-#else
-#include <sys/select.h>
 #endif  // FIREBASE_PLATFORM_WINDOWS
 
 namespace firebase {
@@ -228,29 +230,35 @@ class CurlThread {
   // Shut down the request processing thread.
   ~CurlThread();
 
+  // Enqueues a perform action atomically if the thread is not quitting and
+  // `canceled` is false. Returns false without enqueuing otherwise.
+  bool SchedulePerformIfNotCanceled(const TransportCurlActionData& action_data,
+                                    const std::atomic<bool>* canceled);
+
   // Schedule an action on the ProcessRequests thread.
   void ScheduleAction(const TransportCurlActionData& action_data);
 
+  // Marks `canceled` true under mutex_, enqueues cancellations for any active
+  // transfers belonging to `transport_curl`, and wakes the curl thread.
+  void CancelTransport(TransportCurl* transport_curl,
+                       std::atomic<bool>* canceled);
+
   // Cancel a request or flush scheduled matching requests.
-  int CancelRequest(TransportCurl* transport_curl, Response* response,
-                    CURL* curl);
+  void CancelRequest(TransportCurl* transport_curl, Response* response,
+                     CURL* curl);
+
+  // Marks an unstarted canceled Perform action as failed outside mutex_.
+  static void FailCanceledPerform(const TransportCurlActionData& action);
 
  private:
-  // Pull the next request from the queue, optionally blocking if the queue
-  // semaphore has no remaining grants.  Returns true if an action was returned,
-  // false otherwise.
-  bool GetNextAction(TransportCurlActionData* data,
-                     int64_t wait_for_milliseconds);
+  void Wakeup();
+  bool TryPopAction(TransportCurlActionData* data);
+  bool QueueIsEmpty();
 
-  // Add a request to the set of running requests.
-  void AddTransfer(BackgroundTransportCurl* transport);
   // Remove a response from the set of running responses.
   // Returns a transport if the response is found in the set of running
   // requests.
   BackgroundTransportCurl* RemoveTransfer(Response* response);
-
-  // Cancel all outstanding requests.
-  void CancelAllTransfers();
 
   Mutex* mutex() { return &mutex_; }
 
@@ -262,23 +270,33 @@ class CurlThread {
   static void ProcessRequests(void* thread);
 
  private:
-  flatbuffers::unique_ptr<Thread> background_thread_;
-  // Guards mutation of action_data_queue_, responses_ and
+  // Multi handle declared before background_thread_ so it is initialized prior
+  // to thread start and destroyed only after background_thread_ is joined.
+  curl::UniqueMulti curl_multi_;
+  // Guards mutation of action_data_queue_, quitting_, transport_by_response_,
   // controller_ pointers in BackgroundTransportCurl instances.
   Mutex mutex_;
-  // When signalled the thread will pull the next item from action_data.
-  // Should be signalled for each item added to the action_data queue.
-  // This is also signalled
-  Semaphore action_data_signal_;
+  bool quitting_;
+  std::atomic<bool> wakeup_failed_;
   std::deque<TransportCurlActionData> action_data_queue_;
   // Transports for in progress requests for each response.  This allows all
   // requests to be canceled when this object is cleaned up.
   std::map<Response*, BackgroundTransportCurl*> transport_by_response_;
-  // Polling interval while requests are in progress.
-  static const int64_t kPollIntervalMilliseconds;
+  flatbuffers::unique_ptr<Thread> background_thread_;
 };
 
 namespace {
+
+constexpr int kIdlePollTimeoutMs = 60000;
+constexpr int kWakeupFallbackPollMs = 50;
+constexpr int kPollFailureBackoffMs = 100;
+
+long ClampToCurlLong(int64_t value) {  // NOLINT
+  if (value <= 0) return 0L;
+  constexpr int64_t kMaxLong =
+      static_cast<int64_t>(std::numeric_limits<long>::max());  // NOLINT
+  return static_cast<long>(std::min(value, kMaxLong));         // NOLINT
+}
 
 // Called when curl has received the header from the server.
 size_t CurlHeaderCallback(char* buffer, size_t size, size_t nitems,
@@ -473,8 +491,20 @@ bool BackgroundTransportCurl::PerformBackground(Request* request) {
           "set http body read callback");
   CheckOk(curl_easy_setopt(curl_, CURLOPT_READDATA, request),
           "set http body read callback data");
-  CheckOk(curl_easy_setopt(curl_, CURLOPT_TIMEOUT_MS, options.timeout_ms),
+  CheckOk(curl_easy_setopt(curl_, CURLOPT_NOSIGNAL, 1L), "set http nosignal");
+  CheckOk(curl_easy_setopt(curl_, CURLOPT_TIMEOUT_MS,
+                           ClampToCurlLong(options.timeout_ms)),
           "set http timeout milliseconds");
+  CheckOk(curl_easy_setopt(curl_, CURLOPT_CONNECTTIMEOUT_MS,
+                           ClampToCurlLong(options.connect_timeout_ms)),
+          "set http connect timeout milliseconds");
+  CheckOk(
+      curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_LIMIT,
+                       ClampToCurlLong(options.low_speed_limit_bytes_per_sec)),
+      "set http low speed limit");
+  CheckOk(curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_TIME,
+                           ClampToCurlLong(options.low_speed_time_seconds)),
+          "set http low speed time");
 
   // Force HTTP/1.1 even when linked against a libcurl build that defaults to
   // HTTP/2 (e.g., system libcurl or internal builds with nghttp2 enabled):
@@ -578,7 +608,12 @@ bool BackgroundTransportCurl::PerformBackground(Request* request) {
 
   if (err_code_ == CURLE_OK) {
     // Add the easy handle to the multi handle to prepare operation.
-    return curl_multi_add_handle(curl_multi_, curl_) == CURLM_OK;
+    if (curl_multi_add_handle(curl_multi_, curl_) == CURLM_OK) {
+      return true;
+    }
+    response_->set_sdk_error_code(CURLE_FAILED_INIT);
+    set_canceled(true);
+    return false;
   } else {
     // If any error happens during the setup, we do not perform http request and
     // return immediately instead.
@@ -599,10 +634,27 @@ TransportCurl::~TransportCurl() {
   util::DestroyCurlPtr(curl_);
 }
 
-// Default polling interval while requests are in progress.
-const int64_t CurlThread::kPollIntervalMilliseconds = 33;  // ~30Hz
+// static
+void CurlThread::FailCanceledPerform(const TransportCurlActionData& action) {
+  if (action.controller) {
+    action.controller->set_transferring(false);
+  }
+  action.response->set_status(rest::util::HttpNoContent);
+  if (action.transport->is_async()) {
+    action.transport->SignalTransferComplete();
+    action.request->MarkFailed();
+    action.response->MarkFailed();
+  } else {
+    action.request->MarkFailed();
+    action.response->MarkFailed();
+    action.transport->SignalTransferComplete();
+  }
+}
 
-CurlThread::CurlThread() : action_data_signal_(0) {
+CurlThread::CurlThread()
+    : curl_multi_(curl_multi_init()), quitting_(false), wakeup_failed_(false) {
+  FIREBASE_ASSERT_MESSAGE(curl_multi_ != nullptr,
+                          "curl multi handle failed to initialize");
   // Normally we would use make_new() here, but this is not a std::unique_ptr
   // and make_new() isn't supported by all targets we build for
   // NOLINTNEXTLINE
@@ -610,76 +662,120 @@ CurlThread::CurlThread() : action_data_signal_(0) {
 }
 
 CurlThread::~CurlThread() {
-  CancelAllTransfers();
-  ScheduleAction(TransportCurlActionData::Quit());
+  {
+    MutexLock lock(mutex_);
+    quitting_ = true;
+    action_data_queue_.push_back(TransportCurlActionData::Quit());
+  }
+  Wakeup();
   background_thread_->Join();
 }
 
+void CurlThread::Wakeup() {
+  CURLMcode code = curl_multi_wakeup(curl_multi_.get());
+  if (code != CURLM_OK) {
+    wakeup_failed_.store(true, std::memory_order_release);
+    LogWarning("curl_multi_wakeup failed with error code (%d)", code);
+  }
+}
+
+bool CurlThread::SchedulePerformIfNotCanceled(
+    const TransportCurlActionData& action_data,
+    const std::atomic<bool>* canceled) {
+  {
+    MutexLock lock(mutex_);
+    if (quitting_ || canceled->load(std::memory_order_acquire)) {
+      return false;
+    }
+    action_data_queue_.push_back(action_data);
+  }
+  Wakeup();
+  return true;
+}
+
 void CurlThread::ScheduleAction(const TransportCurlActionData& action_data) {
-  MutexLock lock(mutex_);
-  action_data_queue_.push_back(action_data);
-  action_data_signal_.Post();
+  {
+    MutexLock lock(mutex_);
+    action_data_queue_.push_back(action_data);
+  }
+  Wakeup();
 }
 
-int CurlThread::CancelRequest(TransportCurl* transport_curl, Response* response,
-                              CURL* curl) {
-  int removed_from_queue = 0;
-  MutexLock lock(mutex_);
-  // Remove any actions that are queued for this transfer before scheduling
-  // the cancellation.
-  auto it = action_data_queue_.begin();
-  while (it != action_data_queue_.end()) {
-    if (!(it->transport == transport_curl && it->response == response &&
-          it->curl == curl)) {
-      it++;
-      continue;
-    }
-    switch (it->action) {
-      case kRequestedActionPerform:
-        removed_from_queue++;
-        FIREBASE_CASE_FALLTHROUGH;
-      case kRequestedActionPause:
-        FIREBASE_CASE_FALLTHROUGH;
-      case kRequestedActionCancel:
-        FIREBASE_CASE_FALLTHROUGH;
-      case kRequestedActionResume:
-        action_data_queue_.erase(it);
-        it = action_data_queue_.begin();
-        break;
-      default:
-        it++;
-        break;
+void CurlThread::CancelTransport(TransportCurl* transport_curl,
+                                 std::atomic<bool>* canceled) {
+  {
+    MutexLock lock(mutex_);
+    canceled->store(true, std::memory_order_release);
+    for (auto it = transport_by_response_.begin();
+         it != transport_by_response_.end(); ++it) {
+      BackgroundTransportCurl* transport = it->second;
+      if (transport->transport_curl() == transport_curl) {
+        action_data_queue_.push_back(TransportCurlActionData::Cancel(
+            transport_curl, it->first, transport->curl()));
+      }
     }
   }
-  // Make sure the transfer is currently running.
-  bool transferring = false;
-  for (auto it = transport_by_response_.begin();
-       it != transport_by_response_.end(); ++it) {
-    BackgroundTransportCurl* transport = it->second;
-    if (it->first == response &&
-        transport->transport_curl() == transport_curl &&
-        transport->curl() == curl) {
-      transferring = true;
-    }
-  }
-  if (transferring) {
-    ScheduleAction(
-        TransportCurlActionData::Cancel(transport_curl, response, curl));
-  }
-  return removed_from_queue;
+  Wakeup();
 }
 
-bool CurlThread::GetNextAction(TransportCurlActionData* data,
-                               int64_t wait_for_milliseconds) {
-  if (wait_for_milliseconds) {
-    if (wait_for_milliseconds > 0) {
-      action_data_signal_.TimedWait(wait_for_milliseconds);
-    } else {
-      action_data_signal_.Wait();
+void CurlThread::CancelRequest(TransportCurl* transport_curl,
+                               Response* response, CURL* curl) {
+  std::vector<TransportCurlActionData> removed_performs;
+  bool should_wakeup = false;
+  {
+    MutexLock lock(mutex_);
+    // Remove any actions that are queued for this transfer before scheduling
+    // the cancellation.
+    auto it = action_data_queue_.begin();
+    while (it != action_data_queue_.end()) {
+      if (!(it->transport == transport_curl && it->response == response &&
+            it->curl == curl)) {
+        ++it;
+        continue;
+      }
+      switch (it->action) {
+        case kRequestedActionPerform:
+          removed_performs.push_back(*it);
+          FIREBASE_CASE_FALLTHROUGH;
+        case kRequestedActionPause:
+          FIREBASE_CASE_FALLTHROUGH;
+        case kRequestedActionCancel:
+          FIREBASE_CASE_FALLTHROUGH;
+        case kRequestedActionResume:
+          it = action_data_queue_.erase(it);
+          break;
+        default:
+          ++it;
+          break;
+      }
     }
-  } else {
-    action_data_signal_.TryWait();
+    // Make sure the transfer is currently running.
+    bool transferring = false;
+    for (auto map_it = transport_by_response_.begin();
+         map_it != transport_by_response_.end(); ++map_it) {
+      BackgroundTransportCurl* transport = map_it->second;
+      if (map_it->first == response &&
+          transport->transport_curl() == transport_curl &&
+          transport->curl() == curl) {
+        transferring = true;
+        break;
+      }
+    }
+    if (transferring) {
+      action_data_queue_.push_back(
+          TransportCurlActionData::Cancel(transport_curl, response, curl));
+      should_wakeup = true;
+    }
   }
+  if (should_wakeup) {
+    Wakeup();
+  }
+  for (const TransportCurlActionData& action : removed_performs) {
+    FailCanceledPerform(action);
+  }
+}
+
+bool CurlThread::TryPopAction(TransportCurlActionData* data) {
   MutexLock lock(mutex_);
   if (action_data_queue_.empty()) {
     return false;
@@ -690,10 +786,9 @@ bool CurlThread::GetNextAction(TransportCurlActionData* data,
   return true;
 }
 
-void CurlThread::AddTransfer(BackgroundTransportCurl* transport) {
+bool CurlThread::QueueIsEmpty() {
   MutexLock lock(mutex_);
-  assert(transport->response());
-  transport_by_response_[transport->response()] = transport;
+  return action_data_queue_.empty();
 }
 
 BackgroundTransportCurl* CurlThread::RemoveTransfer(Response* response) {
@@ -705,92 +800,44 @@ BackgroundTransportCurl* CurlThread::RemoveTransfer(Response* response) {
   return transport;
 }
 
-void CurlThread::CancelAllTransfers() {
-  MutexLock lock(mutex_);
-  for (auto it = transport_by_response_.begin();
-       it != transport_by_response_.end(); ++it) {
-    BackgroundTransportCurl* transport = it->second;
-    CancelRequest(transport->transport_curl(), transport->response(),
-                  transport->curl());
-  }
-}
-
 // The libcurl multi interface, which allows for multiple asynchronous
 // transfers, requires polling to determine when transfers are complete so
 // that the response may be marked completed. The polling and callbacks occur
 // in this thread which is started when InitTransportCurl is called.
 void CurlThread::ProcessRequests() {
-  // Set up multi handle.
-  CURLM* curl_multi = curl_multi_init();
-  FIREBASE_ASSERT_MESSAGE(curl_multi != nullptr,
-                          "curl multi handle failed to initialize");
-
-  int previous_running_handles = 0;
   int expected_running_handles = 0;
   bool quit = false;
-  // This will not quit until all transfers either complete or are canceled.
-  while (!(quit && expected_running_handles == 0)) {
-    int64_t polling_interval = kPollIntervalMilliseconds;
-    if (quit || previous_running_handles != expected_running_handles) {
-      // If we're quitting or the number of transfers has changed, don't wait.
-      polling_interval = 0;
-    } else if (expected_running_handles == 0) {
-      // If no transfers are active wait indefinitely.
-      polling_interval = -1;
-    } else {
-      // Curl defines the timeout argument as a long which can be a different
-      // size per platform so we disable the lint warning about this.
-      long timeout_ms = 0;  // NOLINT
-      CURLMcode curl_code = curl_multi_timeout(curl_multi, &timeout_ms);
-      if (curl_code == CURLM_OK) {
-        if (timeout_ms < 0) timeout_ms = kPollIntervalMilliseconds;
-
-        // Convert timeout in milliseconds to timeval.
-        struct timeval timeout;
-        timeout.tv_sec = timeout_ms / 1000;
-        timeout.tv_usec = (timeout_ms % 1000) * 1000;
-
-        // Wait for curl's file descriptors to signal that data is available.
-        fd_set fdread;
-        fd_set fdwrite;
-        fd_set fdexcep;
-        int maxfd = -1;
-        FD_ZERO(&fdread);
-        FD_ZERO(&fdwrite);
-        FD_ZERO(&fdexcep);
-        curl_code =
-            curl_multi_fdset(curl_multi, &fdread, &fdwrite, &fdexcep, &maxfd);
-        if (curl_code == CURLM_OK && maxfd != -1) {
-          polling_interval = 0;
-          // TODO(smiles): This should probably also be woken up when items are
-          // added to the queue.  If a long delay occurs due to exponential
-          // backoff this will hang other transfers for the delay period.
-          select(maxfd + 1, &fdread, &fdwrite, &fdexcep, &timeout);
-        }
-      }
-    }
-
-    // Consume new transfer requests.
+  // This will not quit until all transfers complete or are canceled and the
+  // queue has been drained.
+  while (!(quit && expected_running_handles == 0 && QueueIsEmpty())) {
+    // Consume queued transfer requests without blocking.
     TransportCurlActionData action_data;
-    while (GetNextAction(&action_data, polling_interval)) {
-      polling_interval = 0;
+    while (TryPopAction(&action_data)) {
       // Act on the data.
       switch (action_data.action) {
         case kRequestedActionPerform: {
-          BackgroundTransportCurl* transport;
+          BackgroundTransportCurl* transport = nullptr;
           {
             MutexLock lock(mutex_);
-            transport = new BackgroundTransportCurl(
-                curl_multi, action_data.curl, action_data.request,
-                action_data.response, &mutex_, action_data.controller,
-                action_data.transport,
-                [](BackgroundTransportCurl* background_transport, void* data) {
-                  reinterpret_cast<CurlThread*>(data)->RemoveTransfer(
-                      background_transport->response());
-                },
-                this);
+            if (!quit && !quitting_ && !action_data.transport->is_canceled()) {
+              transport = new BackgroundTransportCurl(
+                  curl_multi_.get(), action_data.curl, action_data.request,
+                  action_data.response, &mutex_, action_data.controller,
+                  action_data.transport,
+                  [](BackgroundTransportCurl* background_transport,
+                     void* data) {
+                    reinterpret_cast<CurlThread*>(data)->RemoveTransfer(
+                        background_transport->response());
+                  },
+                  this);
+              assert(transport->response());
+              transport_by_response_[transport->response()] = transport;
+            }
           }
-          AddTransfer(transport);
+          if (!transport) {
+            FailCanceledPerform(action_data);
+            break;
+          }
           if (transport->PerformBackground(action_data.request)) {
             expected_running_handles++;
           } else {
@@ -826,6 +873,21 @@ void CurlThread::ProcessRequests() {
         }
         case kRequestedActionQuit: {
           quit = true;
+          std::vector<BackgroundTransportCurl*> to_cancel;
+          {
+            MutexLock lock(mutex_);
+            quitting_ = true;
+            to_cancel.reserve(transport_by_response_.size());
+            for (auto& entry : transport_by_response_) {
+              to_cancel.push_back(entry.second);
+            }
+            transport_by_response_.clear();
+          }
+          for (BackgroundTransportCurl* transport : to_cancel) {
+            transport->set_canceled(true);
+            delete transport;
+            expected_running_handles--;
+          }
           break;
         }
       }
@@ -879,47 +941,74 @@ void CurlThread::ProcessRequests() {
       }
     }
 
-    int running_handles;
-    curl_multi_perform(curl_multi, &running_handles);
+    if (expected_running_handles > 0) {
+      int running_handles = 0;
+      curl_multi_perform(curl_multi_.get(), &running_handles);
 
-    if (expected_running_handles != running_handles) {
-      // Some transfers completed.
-      int message_count;
-      CURLMsg* message;
-      while ((message = curl_multi_info_read(curl_multi, &message_count))) {
-        switch (message->msg) {
-          case CURLMSG_DONE: {
-            CURL* handle = message->easy_handle;
+      if (expected_running_handles != running_handles) {
+        // Some transfers completed.
+        int message_count = 0;
+        CURLMsg* message = nullptr;
+        while ((message =
+                    curl_multi_info_read(curl_multi_.get(), &message_count))) {
+          switch (message->msg) {
+            case CURLMSG_DONE: {
+              CURL* handle = message->easy_handle;
 
-            // Get the response object and clean up the easy handle.
-            char* char_pointer;
-            curl_easy_getinfo(handle, CURLINFO_PRIVATE, &char_pointer);
-            curl_multi_remove_handle(curl_multi, handle);
-            BackgroundTransportCurl* transport =
-                reinterpret_cast<BackgroundTransportCurl*>(char_pointer);
+              // Get the response object and clean up the easy handle.
+              char* char_pointer = nullptr;
+              curl_easy_getinfo(handle, CURLINFO_PRIVATE, &char_pointer);
+              curl_multi_remove_handle(curl_multi_.get(), handle);
+              BackgroundTransportCurl* transport =
+                  reinterpret_cast<BackgroundTransportCurl*>(char_pointer);
 
-            // Determine if the request timed out.
-            if (message->data.result == CURLE_OPERATION_TIMEDOUT) {
-              transport->set_timed_out(true);
+              if (message->data.result != CURLE_OK) {
+                transport->response()->set_sdk_error_code(message->data.result);
+              }
+              // Determine if the request timed out.
+              if (message->data.result == CURLE_OPERATION_TIMEDOUT) {
+                transport->set_timed_out(true);
+              }
+
+              // Mark the response complete.
+              delete transport;
+              expected_running_handles--;
+              break;
             }
-
-            // Mark the response complete.
-            delete transport;
-            expected_running_handles--;
-            break;
-          }
-          default: {
-            // Should never happen.
-            assert(0);
+            default: {
+              // Should never happen.
+              assert(0);
+            }
           }
         }
       }
     }
-    previous_running_handles = expected_running_handles;
-  }
 
-  // Clean up multi handle before returning.
-  curl_multi_cleanup(curl_multi);
+    if (quit && expected_running_handles == 0) {
+      continue;
+    }
+    if (!QueueIsEmpty()) {
+      continue;
+    }
+
+    int poll_timeout_ms = kIdlePollTimeoutMs;
+    if (wakeup_failed_.load(std::memory_order_acquire)) {
+      poll_timeout_ms = kWakeupFallbackPollMs;
+    } else if (expected_running_handles > 0) {
+      long curl_timeout_ms = -1;  // NOLINT
+      if (curl_multi_timeout(curl_multi_.get(), &curl_timeout_ms) == CURLM_OK &&
+          curl_timeout_ms >= 0) {
+        poll_timeout_ms = static_cast<int>(
+            std::min<long>(curl_timeout_ms, kIdlePollTimeoutMs));  // NOLINT
+      }
+    }
+    CURLMcode poll_code = curl_multi_poll(curl_multi_.get(), nullptr, 0,
+                                          poll_timeout_ms, nullptr);
+    if (poll_code != CURLM_OK) {
+      LogWarning("curl_multi_poll failed with error code (%d)", poll_code);
+      internal::Sleep(kPollFailureBackoffMs);
+    }
+  }
 }
 
 void CurlThread::ProcessRequests(void* thread) {
@@ -938,16 +1027,20 @@ void TransportCurl::PerformInternal(
                                response)
           : nullptr;
   if (controller) controller->set_transferring(true);
-  {
-    MutexLock lock(running_transfers_mutex_);
-    running_transfers_++;
-  }
-  g_curl_thread->ScheduleAction(TransportCurlActionData::Perform(
-      this, request, response, reinterpret_cast<CURL*>(curl_), controller));
   if (controller_out) {
     // Normally we would use make_new() here, but this is not a std::unique_ptr
     // and make_new() isn't supported by all targets we build for
     controller_out->reset(controller);  // NOLINT
+  }
+  {
+    MutexLock lock(running_transfers_mutex_);
+    running_transfers_++;
+  }
+  TransportCurlActionData action_data = TransportCurlActionData::Perform(
+      this, request, response, reinterpret_cast<CURL*>(curl_), controller);
+  if (!g_curl_thread->SchedulePerformIfNotCanceled(action_data, &canceled_)) {
+    CurlThread::FailCanceledPerform(action_data);
+    return;
   }
 
   // TODO(b/67899466): Remove this once we transition to exclusively
@@ -955,10 +1048,16 @@ void TransportCurl::PerformInternal(
   if (!is_async_) WaitForAllTransfersToComplete();
 }
 
+void TransportCurl::Cancel() {
+  if (g_curl_thread) {
+    g_curl_thread->CancelTransport(this, &canceled_);
+  } else {
+    canceled_.store(true, std::memory_order_release);
+  }
+}
+
 void TransportCurl::CancelRequest(Response* response) {
-  int removed_from_queue = g_curl_thread->CancelRequest(
-      this, response, reinterpret_cast<CURL*>(curl_));
-  while (removed_from_queue--) SignalTransferComplete();
+  g_curl_thread->CancelRequest(this, response, reinterpret_cast<CURL*>(curl_));
 }
 
 void TransportCurl::PauseRequest(Response* response) {

@@ -24,16 +24,18 @@ namespace firebase {
 namespace auth {
 
 GetAccountInfoRequest::GetAccountInfoRequest(::firebase::App& app,
-                                             const char* const api_key)
-    : AuthRequest(app, request_resource_data, true) {
+                                             const char* const api_key,
+                                             AuthData* auth_data)
+    : AuthRequest(app, request_resource_data, true, auth_data) {
   SetUrl(api_key);
   UpdatePostFields();
 }
 
 GetAccountInfoRequest::GetAccountInfoRequest(::firebase::App& app,
                                              const char* const api_key,
-                                             const char* const id_token)
-    : AuthRequest(app, request_resource_data, true) {
+                                             const char* const id_token,
+                                             AuthData* auth_data)
+    : AuthRequest(app, request_resource_data, true, auth_data) {
   SetUrl(api_key);
   SetIdToken(id_token);
   UpdatePostFields();
