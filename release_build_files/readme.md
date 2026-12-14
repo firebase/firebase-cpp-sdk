@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Messaging (Android): Fixed release-build assertion aborts and unchecked
+      file I/O in local message storage handling (`LoadFile`, `ConsumeEvents`,
+      storage file setup/cleanup, and `inotify` setup) when the storage file
+      cannot be opened, read, or watched
+      ([#1573](https://github.com/firebase/firebase-cpp-sdk/issues/1573)).
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

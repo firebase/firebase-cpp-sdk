@@ -15,8 +15,127 @@
 #ifndef FIREBASE_MESSAGING_SRC_ANDROID_CPP_MESSAGING_INTERNAL_H_
 #define FIREBASE_MESSAGING_SRC_ANDROID_CPP_MESSAGING_INTERNAL_H_
 
+#include <stdio.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "app/src/log.h"
+
 namespace firebase {
 namespace messaging {
+
+namespace internal {
+
+inline constexpr size_t kMaxLocalStorageFileSize = 16 * 1024 * 1024;
+
+struct FileCloser {
+  void operator()(FILE* file) const {
+    if (file != nullptr) {
+      fclose(file);
+    }
+  }
+};
+
+using ScopedFile = std::unique_ptr<FILE, FileCloser>;
+
+// Loads a regular file into a byte string, logging an error and returning
+// std::nullopt on any I/O failure or if the file exceeds max_size rather than
+// aborting.
+inline std::optional<std::string> LoadFile(
+    const char* name, size_t max_size = kMaxLocalStorageFileSize) {
+  if (name == nullptr) {
+    LogError("Failed to open messaging storage file: path is null.");
+    return std::nullopt;
+  }
+  ScopedFile file(fopen(name, "rb"));
+  if (!file) {
+    LogError("Failed to open messaging storage file '%s' (errno=%d).", name,
+             errno);
+    return std::nullopt;
+  }
+  struct stat file_stat{};
+  if (fstat(fileno(file.get()), &file_stat) != 0) {
+    LogError("Failed to stat messaging storage file '%s' (errno=%d).", name,
+             errno);
+    return std::nullopt;
+  }
+  if (!S_ISREG(file_stat.st_mode)) {
+    LogError("Messaging storage path '%s' is not a regular file.", name);
+    return std::nullopt;
+  }
+  std::string buffer;
+  const size_t effective_max_size = std::min(max_size, buffer.max_size());
+  if (file_stat.st_size < 0) {
+    LogError("Invalid size for messaging storage file '%s'.", name);
+    return std::nullopt;
+  }
+  if (static_cast<uint64_t>(file_stat.st_size) > effective_max_size) {
+    LogError(
+        "Messaging storage file '%s' exceeds maximum size "
+        "(%" PRIu64 " > %zu bytes).",
+        name, static_cast<uint64_t>(file_stat.st_size), effective_max_size);
+    return std::nullopt;
+  }
+  if (fseek(file.get(), 0L, SEEK_END) != 0) {
+    LogError("Failed to seek messaging storage file '%s' (errno=%d).", name,
+             errno);
+    return std::nullopt;
+  }
+  const auto file_size = ftell(file.get());
+  if (file_size < 0) {
+    LogError(
+        "Failed to determine size of messaging storage file '%s' "
+        "(errno=%d).",
+        name, errno);
+    return std::nullopt;
+  }
+  if (static_cast<uint64_t>(file_size) > effective_max_size) {
+    LogError(
+        "Messaging storage file '%s' exceeds maximum size "
+        "(%" PRIu64 " > %zu bytes).",
+        name, static_cast<uint64_t>(file_size), effective_max_size);
+    return std::nullopt;
+  }
+  if (file_size > 0) {
+    if (fseek(file.get(), 0L, SEEK_SET) != 0) {
+      LogError("Failed to rewind messaging storage file '%s' (errno=%d).", name,
+               errno);
+      return std::nullopt;
+    }
+    const size_t expected_size = static_cast<size_t>(file_size);
+    buffer.resize(expected_size);
+    const size_t bytes_read =
+        fread(buffer.data(), 1, expected_size, file.get());
+    if (ferror(file.get()) != 0) {
+      LogError("Failed to read messaging storage file '%s' (errno=%d).", name,
+               errno);
+      return std::nullopt;
+    }
+    if (bytes_read != expected_size) {
+      LogError(
+          "Short read on messaging storage file '%s' "
+          "(read %zu of %zu bytes).",
+          name, bytes_read, expected_size);
+      return std::nullopt;
+    }
+  }
+  if (fclose(file.release()) != 0) {
+    LogError("Failed to close messaging storage file '%s' (errno=%d).", name,
+             errno);
+    return std::nullopt;
+  }
+  return buffer;
+}
+
+}  // namespace internal
 
 // LINT.IfChange
 static const char kLockfile[] = "FIREBASE_CLOUD_MESSAGING_LOCKFILE";
@@ -35,6 +154,9 @@ class FileLocker {
 
   // Release the lock, if it was successfully required.
   ~FileLocker();
+
+  // Returns true if the lock was successfully acquired.
+  bool IsLocked() const { return lock_file_descriptor_ >= 0; }
 
   // Acquires a lock on the lockfile which acts as a mutex between separate
   // processes. We use this to prevent race conditions when writing or consuming

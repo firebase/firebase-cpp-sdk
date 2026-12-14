@@ -15,8 +15,11 @@
 #include "messaging/src/include/firebase/messaging.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/file.h>
@@ -26,6 +29,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -141,13 +145,12 @@ static void HandlePendingSubscriptions();
 
 static void InstallationsGetToken();
 
-// Condition variable / mutex pair used to control MessageProcessingThread()
-// polling.  This allows another thread to interrupt MessageProcessingThread()
-// while it's waiting.
-static pthread_mutex_t g_thread_wait_mutex;
-static pthread_cond_t g_thread_wait_cond;
+// Self-pipe used to wake MessageProcessingThread() during shutdown without
+// depending on filesystem I/O.
+static int g_wakeup_pipe[2] = {-1, -1};
 // The background messaging polling thread.
 static pthread_t g_poll_thread;
+static bool g_poll_thread_started = false;
 
 // Whether the intent message has been fired.
 static bool g_intent_message_fired = false;
@@ -229,10 +232,32 @@ int FileLocker::AcquireLock(const char* lock_filename) {
     g_file_locker_mutex->Acquire();
   }
   mode_t m = umask(0);
-  int fd = open(lock_filename, O_RDWR | O_CREAT, 0666);
+  int fd = -1;
+  do {
+    fd = open(lock_filename, O_RDWR | O_CREAT, 0666);
+  } while (fd < 0 && errno == EINTR);
+  const int open_errno = errno;
   umask(m);
-  if (fd < 0 || flock(fd, LOCK_EX) < 0) {
+  if (fd < 0) {
+    if (g_file_locker_mutex) {
+      g_file_locker_mutex->Release();
+    }
+    LogError("Failed to open messaging lockfile '%s' (errno=%d).",
+             lock_filename, open_errno);
+    return -1;
+  }
+  int lock_result = -1;
+  do {
+    lock_result = flock(fd, LOCK_EX);
+  } while (lock_result < 0 && errno == EINTR);
+  if (lock_result < 0) {
+    const int lock_errno = errno;
     close(fd);
+    if (g_file_locker_mutex) {
+      g_file_locker_mutex->Release();
+    }
+    LogError("Failed to lock messaging lockfile '%s' (errno=%d).",
+             lock_filename, lock_errno);
     return -1;
   }
   return fd;
@@ -255,34 +280,40 @@ class MessageLockFileLocker : private FileLocker {
  public:
   MessageLockFileLocker() : FileLocker(g_lockfile_path->c_str()) {}
   ~MessageLockFileLocker() {}
-};
 
-static bool LoadFile(const char* name, std::string* buf) {
-  FILE* file = fopen(name, "rb");
-  if (file == nullptr) return false;
-  fseek(file, 0L, SEEK_END);
-  buf->resize(static_cast<size_t>(ftell(file)));
-  fseek(file, 0L, SEEK_SET);
-  fread(&(*buf)[0], buf->size(), 1, file);
-  bool success = ferror(file) == 0;
-  success &= fclose(file) == 0;
-  return success;
-}
+  using FileLocker::IsLocked;
+};
 
 static void ConsumeEvents() {
   // Read file contents into a buffer.
-  std::string buffer;
+  std::optional<std::string> buffer;
   {
     MessageLockFileLocker file_lock;
-    FIREBASE_ASSERT_RETURN_VOID(
-        LoadFile(g_local_storage_file_path->c_str(), &buffer));
+    if (!file_lock.IsLocked()) {
+      LogError(
+          "Skipping messaging storage read because lockfile '%s' could not be "
+          "acquired.",
+          g_lockfile_path->c_str());
+      return;
+    }
+    buffer = internal::LoadFile(g_local_storage_file_path->c_str());
+    if (!buffer.has_value()) {
+      return;
+    }
 
     // Clear the file if there was anything in it.
-    if (buffer.size()) {
+    if (!buffer->empty()) {
       // Clear the file by opening then closing without writing to it.
-      FILE* erase_data_file = fopen(g_local_storage_file_path->c_str(), "w");
-      fclose(erase_data_file);
+      internal::ScopedFile erase_data_file(
+          fopen(g_local_storage_file_path->c_str(), "w"));
+      if (!erase_data_file) {
+        LogError("Failed to clear messaging storage file '%s' (errno=%d).",
+                 g_local_storage_file_path->c_str(), errno);
+      }
     }
+  }
+  if (buffer->empty()) {
+    return;
   }
 
   internal::MessageReader reader(
@@ -312,7 +343,7 @@ static void ConsumeEvents() {
         NotifyListenerOnUnregistrationReceived(installationId);
       },
       nullptr);
-  reader.ReadFromBuffer(buffer);
+  reader.ReadFromBuffer(*buffer);
 }
 
 // Return true if Terminate() has been called. This is so that the background
@@ -330,10 +361,9 @@ void NotifyListenerSet(Listener* listener) {
   if (!listener || !g_app) return;
   {
     MessageLockFileLocker file_lock;
-    FILE* storage_file = fopen(g_local_storage_file_path->c_str(), "a");
-    if (storage_file != nullptr) {
-      fclose(storage_file);
-    }
+    if (!file_lock.IsLocked()) return;
+    internal::ScopedFile storage_file(
+        fopen(g_local_storage_file_path->c_str(), "a"));
   }
 }
 
@@ -370,69 +400,176 @@ void ProcessMessages() {
   }
 }
 
+static bool CreateWakeupPipe(int pipe_fds[2]) {
+  pipe_fds[0] = -1;
+  pipe_fds[1] = -1;
+  if (pipe(pipe_fds) != 0) {
+    LogError("Failed to create messaging wakeup pipe (errno=%d).", errno);
+    return false;
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (fcntl(pipe_fds[i], F_SETFD, FD_CLOEXEC) != 0) {
+      LogError("Failed to set FD_CLOEXEC on messaging wakeup pipe (errno=%d).",
+               errno);
+      close(pipe_fds[0]);
+      close(pipe_fds[1]);
+      pipe_fds[0] = -1;
+      pipe_fds[1] = -1;
+      return false;
+    }
+    int flags = fcntl(pipe_fds[i], F_GETFL, 0);
+    if (flags < 0 || fcntl(pipe_fds[i], F_SETFL, flags | O_NONBLOCK) != 0) {
+      LogError("Failed to set O_NONBLOCK on messaging wakeup pipe (errno=%d).",
+               errno);
+      close(pipe_fds[0]);
+      close(pipe_fds[1]);
+      pipe_fds[0] = -1;
+      pipe_fds[1] = -1;
+      return false;
+    }
+  }
+  return true;
+}
+
+static void CloseWakeupPipe() {
+  if (g_wakeup_pipe[0] >= 0) {
+    close(g_wakeup_pipe[0]);
+    g_wakeup_pipe[0] = -1;
+  }
+  if (g_wakeup_pipe[1] >= 0) {
+    close(g_wakeup_pipe[1]);
+    g_wakeup_pipe[1] = -1;
+  }
+}
+
 // Each message that the ListenerService receives from the cloud server is
 // converted to a flatbuffer and stored in a file. This thread listens for
 // changes to that file and when messages are written it relays them to the
 // OnMessage callback.
 static void* MessageProcessingThread(void*) {
-  JavaVM* jvm;
   {
     MutexLock lock(AppMutex());
-    jvm = g_app ? g_app->java_vm() : nullptr;
-    if (jvm == nullptr) return nullptr;
+    if (!g_app || g_app->java_vm() == nullptr) return nullptr;
   }
 
   // Set up inotify.
   int file_descriptor = inotify_init();
-  FIREBASE_ASSERT_RETURN(nullptr, file_descriptor >= 0);
+  if (file_descriptor < 0) {
+    LogError("Failed to initialize inotify for messaging (errno=%d).", errno);
+    return nullptr;
+  }
+  if (fcntl(file_descriptor, F_SETFD, FD_CLOEXEC) != 0) {
+    LogDebug("Failed to set FD_CLOEXEC on messaging inotify fd (errno=%d).",
+             errno);
+  }
+  int inotify_flags = fcntl(file_descriptor, F_GETFL, 0);
+  if (inotify_flags < 0 ||
+      fcntl(file_descriptor, F_SETFL, inotify_flags | O_NONBLOCK) != 0) {
+    LogDebug("Failed to set O_NONBLOCK on messaging inotify fd (errno=%d).",
+             errno);
+  }
   int watch_descriptor = inotify_add_watch(
       file_descriptor, g_local_storage_file_path->c_str(), IN_CLOSE_WRITE);
-  FIREBASE_ASSERT_RETURN(nullptr, watch_descriptor >= 0);
+  if (watch_descriptor < 0) {
+    LogError("Failed to watch messaging storage file '%s' (errno=%d).",
+             g_local_storage_file_path->c_str(), errno);
+    close(file_descriptor);
+    return nullptr;
+  }
   char buf[INOTIFY_EVENT_BUFFER_SIZE]
       __attribute__((aligned(__alignof__(inotify_event))));
 
   // Consume any messages received while this thread wasn't running.
   ProcessMessages();
 
-  while (true) {
-    // Wait for inotify event.
-    ssize_t numRead = read(file_descriptor, buf, sizeof(buf));
-    // If Terminate has been requested, finish the thread.
-    if (TerminateRequested()) {
-      return nullptr;
-    }
-    if (numRead <= 0) {
-      // It's possible to get SIGINT here on some Android versions if the
-      // app was bought to the foreground.
-      LogDebug("Reading message file, errno=%d", errno);
-      ProcessMessages();
-      continue;
-    }
+  struct pollfd fds[2];
+  fds[0].fd = file_descriptor;
+  fds[0].events = POLLIN;
+  fds[1].fd = g_wakeup_pipe[0];
+  fds[1].events = POLLIN;
 
-    // Respond to inotify event.
-    const inotify_event* event;
-    for (int i = 0; i < numRead; i += sizeof(inotify_event) + event->len) {
-      event = reinterpret_cast<inotify_event*>(&buf[i]);
-      ProcessMessages();
+  while (!TerminateRequested()) {
+    fds[0].revents = 0;
+    fds[1].revents = 0;
+    int poll_result = poll(fds, 2, -1);
+    if (TerminateRequested()) {
+      break;
+    }
+    if (poll_result < 0) {
+      if (errno == EINTR) {
+        // It's possible to get a signal here on some Android versions if the
+        // app was brought to the foreground.
+        LogDebug("Polling message file interrupted (errno=%d).", errno);
+        ProcessMessages();
+        continue;
+      }
+      LogError("Failed to poll messaging file descriptors (errno=%d).", errno);
+      break;
+    }
+    if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+      char wake_buf[16];
+      while (read(g_wakeup_pipe[0], wake_buf, sizeof(wake_buf)) > 0) {
+      }
+      if (TerminateRequested() ||
+          (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        break;
+      }
+    }
+    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      LogError("Messaging inotify descriptor entered error state (revents=%d).",
+               fds[0].revents);
+      break;
+    }
+    if (fds[0].revents & POLLIN) {
+      // Read pending inotify event(s).
+      ssize_t num_read = read(file_descriptor, buf, sizeof(buf));
+      if (TerminateRequested()) {
+        break;
+      }
+      if (num_read < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          LogDebug("Reading message file, errno=%d", errno);
+          ProcessMessages();
+        }
+        continue;
+      }
+      if (num_read == 0) {
+        continue;
+      }
+
+      // Respond to inotify event.
+      const size_t total_read = static_cast<size_t>(num_read);
+      for (size_t i = 0; i + sizeof(inotify_event) <= total_read;) {
+        if (TerminateRequested()) {
+          break;
+        }
+        const auto* event = reinterpret_cast<const inotify_event*>(&buf[i]);
+        ProcessMessages();
+        i += sizeof(inotify_event) + event->len;
+      }
     }
   }
-  jvm->DetachCurrentThread();
+  close(file_descriptor);
   return nullptr;
 }
 
 // Wake up the thread, wait for it to complete and clean up resources.
 static void TerminateMessageProcessingThread() {
-  {
-    MessageLockFileLocker file_lock;
-    FILE* storage_file = fopen(g_local_storage_file_path->c_str(), "a");
-    FIREBASE_ASSERT_RETURN_VOID(storage_file != nullptr);
-    fclose(storage_file);
+  if (g_poll_thread_started) {
+    if (g_wakeup_pipe[1] >= 0) {
+      const char wake_byte = 1;
+      ssize_t written = -1;
+      do {
+        written = write(g_wakeup_pipe[1], &wake_byte, sizeof(wake_byte));
+      } while (written < 0 && errno == EINTR);
+      if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        LogError("Failed to write to messaging wakeup pipe (errno=%d).", errno);
+      }
+    }
+    pthread_join(g_poll_thread, nullptr);
+    g_poll_thread_started = false;
   }
-
-  pthread_cond_signal(&g_thread_wait_cond);
-  pthread_join(g_poll_thread, nullptr);
-  pthread_mutex_destroy(&g_thread_wait_mutex);
-  pthread_cond_destroy(&g_thread_wait_cond);
+  CloseWakeupPipe();
 }
 
 static bool StringStartsWith(const char* s, const char* prefix) {
@@ -631,9 +768,14 @@ InitResult Initialize(const ::firebase::App& app, Listener* listener,
       new std::string(local_storage_dir + "/" + kStorageFile);
 
   // Ensure storage file exists.
-  FILE* storage_file = fopen(g_local_storage_file_path->c_str(), "a");
-  FIREBASE_ASSERT(storage_file != nullptr);
-  fclose(storage_file);
+  {
+    internal::ScopedFile storage_file(
+        fopen(g_local_storage_file_path->c_str(), "a"));
+    if (!storage_file) {
+      LogError("Failed to open messaging storage file '%s' (errno=%d).",
+               g_local_storage_file_path->c_str(), errno);
+    }
+  }
 
   // Get / create the Firebase Cloud Messaging singleton.
   jobject firebase_messaging_instance = env->CallStaticObjectMethod(
@@ -650,11 +792,17 @@ InitResult Initialize(const ::firebase::App& app, Listener* listener,
   env->DeleteLocalRef(firebase_messaging_instance);
 
   // Kick off polling thread.
-  g_thread_wait_mutex = PTHREAD_MUTEX_INITIALIZER;
-  g_thread_wait_cond = PTHREAD_COND_INITIALIZER;
-  int result =
-      pthread_create(&g_poll_thread, nullptr, MessageProcessingThread, nullptr);
-  FIREBASE_ASSERT(result == 0);
+  g_poll_thread_started = false;
+  if (CreateWakeupPipe(g_wakeup_pipe)) {
+    int result = pthread_create(&g_poll_thread, nullptr,
+                                MessageProcessingThread, nullptr);
+    if (result == 0) {
+      g_poll_thread_started = true;
+    } else {
+      LogError("Failed to start messaging processing thread (err=%d).", result);
+      CloseWakeupPipe();
+    }
+  }
 
   FutureData::Create();
 

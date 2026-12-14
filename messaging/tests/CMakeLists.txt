@@ -84,3 +84,13 @@ firebase_cpp_cc_test(
   DEPENDS
     firebase_messaging
 )
+
+if(UNIX)
+  firebase_cpp_cc_test(
+    firebase_messaging_load_file_test
+    SOURCES
+      android/cpp/load_file_test.cc
+    DEPENDS
+      firebase_app
+  )
+endif()
