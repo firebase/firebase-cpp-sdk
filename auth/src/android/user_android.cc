@@ -18,6 +18,7 @@
 
 #include <cstring>
 
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/time.h"
 #include "auth/src/android/common_android.h"
 
@@ -196,37 +197,42 @@ User& User::operator=(const User& user) {
 
 User::~User() { auth_data_ = nullptr; }
 
-bool User::is_valid() const { return ValidUser(auth_data_); }
+bool User::is_valid() const {
+  if (auth_data_ == nullptr) {
+    return false;
+  }
+  MutexLock lock(auth_data_->user_impl_mutex);
+  return auth_data_->user_impl != nullptr;
+}
 
 std::string User::uid() const {
-  return ValidUser(auth_data_) ? GetUID(auth_data_, UserImpl(auth_data_)) : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetUID(auth_data_, user_ref.get()) : "";
 }
 
 std::string User::email() const {
-  return ValidUser(auth_data_) ? GetEmail(auth_data_, UserImpl(auth_data_))
-                               : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetEmail(auth_data_, user_ref.get()) : "";
 }
 
 std::string User::display_name() const {
-  return ValidUser(auth_data_)
-             ? GetDisplayName(auth_data_, UserImpl(auth_data_))
-             : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetDisplayName(auth_data_, user_ref.get()) : "";
 }
 
 std::string User::phone_number() const {
-  return ValidUser(auth_data_)
-             ? GetPhoneNumber(auth_data_, UserImpl(auth_data_))
-             : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetPhoneNumber(auth_data_, user_ref.get()) : "";
 }
 
 std::string User::photo_url() const {
-  return ValidUser(auth_data_) ? GetPhotoUrl(auth_data_, UserImpl(auth_data_))
-                               : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetPhotoUrl(auth_data_, user_ref.get()) : "";
 }
 
 std::string User::provider_id() const {
-  return ValidUser(auth_data_) ? GetProviderId(auth_data_, UserImpl(auth_data_))
-                               : "";
+  ScopedUserLocalRef user_ref(auth_data_);
+  return user_ref ? GetProviderId(auth_data_, user_ref.get()) : "";
 }
 
 class AndroidWrappedUserInfo : public UserInfoInterface {
@@ -301,16 +307,17 @@ void ReadTokenResult(jobject result, FutureCallbackData<std::string>* d,
 }
 
 Future<std::string> User::GetToken(bool force_refresh) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<std::string>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<std::string>(kUserFn_GetToken);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   auth_data_->SetExpectIdTokenListenerCallback(force_refresh);
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kToken), force_refresh);
+      user_ref.get(), user::GetMethodId(user::kToken), force_refresh);
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     RegisterCallback(pending_result, handle, auth_data_, ReadTokenResult);
@@ -376,17 +383,18 @@ void ReadIdTokenResult(jobject result, FutureCallbackData<IdTokenResult>* d,
 }
 
 Future<IdTokenResult> User::GetIdTokenResult(bool force_refresh) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<IdTokenResult>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle =
       futures.SafeAlloc<IdTokenResult>(kUserFn_GetIdTokenResult);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   auth_data_->SetExpectIdTokenListenerCallback(force_refresh);
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kToken), force_refresh);
+      user_ref.get(), user::GetMethodId(user::kToken), force_refresh);
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     RegisterCallback(pending_result, handle, auth_data_, ReadIdTokenResult);
@@ -400,53 +408,59 @@ Future<IdTokenResult> User::GetIdTokenResult(bool force_refresh) {
 
 std::vector<UserInfoInterface> User::provider_data() const {
   std::vector<UserInfoInterface> provider_data;
-  if (ValidUser(auth_data_)) {
-    JNIEnv* env = Env(auth_data_);
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (user_ref) {
+    JNIEnv* env = user_ref.env();
 
     // getProviderData returns `List<? extends UserInfo>`
     const jobject list = env->CallObjectMethod(
-        UserImpl(auth_data_), user::GetMethodId(user::kProviderData));
-    assert(env->ExceptionCheck() == false);
+        user_ref.get(), user::GetMethodId(user::kProviderData));
+    if (util::CheckAndClearJniExceptions(env) || list == nullptr) {
+      return provider_data;
+    }
 
     // Copy the list into auth_data_->user_infos.
-    if (list != nullptr) {
-      const int num_providers =
-          env->CallIntMethod(list, util::list::GetMethodId(util::list::kSize));
-      assert(env->ExceptionCheck() == false);
-      provider_data.reserve(num_providers);
-      for (int i = 0; i < num_providers; ++i) {
-        jobject j_user_info = env->CallObjectMethod(
-            list, util::list::GetMethodId(util::list::kGet), i);
-        assert(env->ExceptionCheck() == false);
-        // AndroidWrappedUserInfo handles the reference clean up for us.
-        AndroidWrappedUserInfo android_user_info(auth_data_, j_user_info);
-        UserInfoInterface user_info;
-        user_info.uid_ = android_user_info.uid();
-        user_info.email_ = android_user_info.email();
-        user_info.display_name_ = android_user_info.display_name();
-        user_info.photo_url_ = android_user_info.photo_url();
-        user_info.provider_id_ = android_user_info.provider_id();
-        user_info.phone_number_ = android_user_info.phone_number();
-        provider_data.push_back(user_info);
-      }
+    const int num_providers =
+        env->CallIntMethod(list, util::list::GetMethodId(util::list::kSize));
+    if (util::CheckAndClearJniExceptions(env)) {
       env->DeleteLocalRef(list);
+      return provider_data;
     }
+    provider_data.reserve(num_providers);
+    for (int i = 0; i < num_providers; ++i) {
+      jobject j_user_info = env->CallObjectMethod(
+          list, util::list::GetMethodId(util::list::kGet), i);
+      if (util::CheckAndClearJniExceptions(env) || j_user_info == nullptr) {
+        continue;
+      }
+      // AndroidWrappedUserInfo handles the reference clean up for us.
+      AndroidWrappedUserInfo android_user_info(auth_data_, j_user_info);
+      UserInfoInterface user_info;
+      user_info.uid_ = android_user_info.uid();
+      user_info.email_ = android_user_info.email();
+      user_info.display_name_ = android_user_info.display_name();
+      user_info.photo_url_ = android_user_info.photo_url();
+      user_info.provider_id_ = android_user_info.provider_id();
+      user_info.phone_number_ = android_user_info.phone_number();
+      provider_data.push_back(user_info);
+    }
+    env->DeleteLocalRef(list);
   }
   return provider_data;
 }
 
 Future<void> User::UpdatePassword(const char* password) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_UpdatePassword);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jstring j_password = env->NewStringUTF(password);
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kUpdatePassword),
-      j_password);
+      user_ref.get(), user::GetMethodId(user::kUpdatePassword), j_password);
   env->DeleteLocalRef(j_password);
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -457,12 +471,13 @@ Future<void> User::UpdatePassword(const char* password) {
 }
 
 Future<void> User::UpdateUserProfile(const UserProfile& profile) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_UpdateUserProfile);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   AuthError error = kAuthErrorNone;
   std::string exception_error_message;
@@ -516,14 +531,13 @@ Future<void> User::UpdateUserProfile(const UserProfile& profile) {
   if (error == kAuthErrorNone) {
     // Call FirebaseUser.updateProfile.
     jobject pending_result = env->CallObjectMethod(
-        UserImpl(auth_data_), user::GetMethodId(user::kUpdateUserProfile),
+        user_ref.get(), user::GetMethodId(user::kUpdateUserProfile),
         j_user_profile_request);
 
     if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
       RegisterCallback(pending_result, handle, auth_data_, nullptr);
       env->DeleteLocalRef(pending_result);
     }
-    return MakeFuture(&futures, handle);
   } else {
     futures.Complete(handle, error, exception_error_message.c_str());
   }
@@ -535,15 +549,16 @@ Future<void> User::UpdateUserProfile(const UserProfile& profile) {
 }
 
 Future<AuthResult> User::LinkWithCredential(const Credential& credential) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<AuthResult>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<AuthResult>(kUserFn_LinkWithCredential);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kLinkWithCredential),
+      user_ref.get(), user::GetMethodId(user::kLinkWithCredential),
       CredentialFromImpl(credential.impl_));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -560,16 +575,17 @@ Future<AuthResult> User::LinkWithProvider(
 }
 
 Future<AuthResult> User::Unlink(const char* provider) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<AuthResult>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<AuthResult>(kUserFn_Unlink);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jstring j_provider = env->NewStringUTF(provider);
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kUnlink), j_provider);
+      user_ref.get(), user::GetMethodId(user::kUnlink), j_provider);
   env->DeleteLocalRef(j_provider);
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -581,19 +597,20 @@ Future<AuthResult> User::Unlink(const char* provider) {
 
 Future<User> User::UpdatePhoneNumberCredential(
     const PhoneAuthCredential& credential) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<User>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle =
       futures.SafeAlloc<User>(kUserFn_UpdatePhoneNumberCredential);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject j_credential = CredentialFromImpl(credential.impl_);
   if (env->IsInstanceOf(j_credential, phonecredential::GetClass())) {
     jobject pending_result = env->CallObjectMethod(
-        UserImpl(auth_data_),
-        user::GetMethodId(user::kUpdatePhoneNumberCredential), j_credential);
+        user_ref.get(), user::GetMethodId(user::kUpdatePhoneNumberCredential),
+        j_credential);
 
     if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
       RegisterCallback(pending_result, handle, auth_data_,
@@ -608,15 +625,16 @@ Future<User> User::UpdatePhoneNumberCredential(
 }
 
 Future<void> User::Reload() {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_Reload);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
-  jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kReload));
+  jobject pending_result =
+      env->CallObjectMethod(user_ref.get(), user::GetMethodId(user::kReload));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     RegisterCallback(pending_result, handle, auth_data_, nullptr);
@@ -626,15 +644,16 @@ Future<void> User::Reload() {
 }
 
 Future<void> User::Reauthenticate(const Credential& credential) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_Reauthenticate);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kReauthenticate),
+      user_ref.get(), user::GetMethodId(user::kReauthenticate),
       CredentialFromImpl(credential.impl_));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -646,17 +665,17 @@ Future<void> User::Reauthenticate(const Credential& credential) {
 
 Future<AuthResult> User::ReauthenticateAndRetrieveData(
     const Credential& credential) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<AuthResult>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle =
       futures.SafeAlloc<AuthResult>(kUserFn_ReauthenticateAndRetrieveData);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_),
-      user::GetMethodId(user::kReauthenticateAndRetrieveData),
+      user_ref.get(), user::GetMethodId(user::kReauthenticateAndRetrieveData),
       CredentialFromImpl(credential.impl_));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -673,15 +692,16 @@ Future<AuthResult> User::ReauthenticateWithProvider(
 }
 
 Future<void> User::SendEmailVerification() {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_SendEmailVerification);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kSendEmailVerification));
+      user_ref.get(), user::GetMethodId(user::kSendEmailVerification));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     RegisterCallback(pending_result, handle, auth_data_, nullptr);
@@ -691,17 +711,18 @@ Future<void> User::SendEmailVerification() {
 }
 
 Future<void> User::SendEmailVerificationBeforeUpdatingEmail(const char* email) {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle =
       futures.SafeAlloc<void>(kUserFn_SendEmailVerificationBeforeUpdatingEmail);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jstring j_email = env->NewStringUTF(email);
   jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kVerifyBeforeUpdateEmail),
+      user_ref.get(), user::GetMethodId(user::kVerifyBeforeUpdateEmail),
       j_email);
   env->DeleteLocalRef(j_email);
 
@@ -713,15 +734,16 @@ Future<void> User::SendEmailVerificationBeforeUpdatingEmail(const char* email) {
 }
 
 Future<void> User::Delete() {
-  if (!ValidUser(auth_data_)) {
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) {
     return Future<void>();
   }
   ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_Delete);
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
-  jobject pending_result = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kDelete));
+  jobject pending_result =
+      env->CallObjectMethod(user_ref.get(), user::GetMethodId(user::kDelete));
 
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     RegisterCallback(pending_result, handle, auth_data_,
@@ -737,23 +759,30 @@ Future<void> User::Delete() {
 }
 
 UserMetadata User::metadata() const {
-  if (!ValidUser(auth_data_)) return UserMetadata();
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) return UserMetadata();
 
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
 
   jobject userMetadata = env->CallObjectMethod(
-      UserImpl(auth_data_), user::GetMethodId(user::kGetMetadata));
-  util::CheckAndClearJniExceptions(env);
-
-  if (!userMetadata) return UserMetadata();
+      user_ref.get(), user::GetMethodId(user::kGetMetadata));
+  if (util::CheckAndClearJniExceptions(env) || !userMetadata) {
+    return UserMetadata();
+  }
 
   UserMetadata data;
   data.last_sign_in_timestamp = env->CallLongMethod(
       userMetadata, metadata::GetMethodId(metadata::kGetLastSignInTimestamp));
-  assert(env->ExceptionCheck() == false);
+  if (util::CheckAndClearJniExceptions(env)) {
+    env->DeleteLocalRef(userMetadata);
+    return UserMetadata();
+  }
   data.creation_timestamp = env->CallLongMethod(
       userMetadata, metadata::GetMethodId(metadata::kGetCreationTimestamp));
-  assert(env->ExceptionCheck() == false);
+  if (util::CheckAndClearJniExceptions(env)) {
+    env->DeleteLocalRef(userMetadata);
+    return UserMetadata();
+  }
 
   env->DeleteLocalRef(userMetadata);
 
@@ -761,22 +790,28 @@ UserMetadata User::metadata() const {
 }
 
 bool User::is_email_verified() const {
-  if (!ValidUser(auth_data_)) return false;
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) return false;
 
-  JNIEnv* env = Env(auth_data_);
+  JNIEnv* env = user_ref.env();
   bool result = env->CallBooleanMethod(
-      UserImpl(auth_data_), userinfo::GetMethodId(userinfo::kIsEmailVerified));
-  util::CheckAndClearJniExceptions(env);
+      user_ref.get(), userinfo::GetMethodId(userinfo::kIsEmailVerified));
+  if (util::CheckAndClearJniExceptions(env)) {
+    return false;
+  }
   return result;
 }
 
 bool User::is_anonymous() const {
-  if (!ValidUser(auth_data_)) return false;
+  ScopedUserLocalRef user_ref(auth_data_);
+  if (!user_ref) return false;
 
-  JNIEnv* env = Env(auth_data_);
-  bool result = env->CallBooleanMethod(UserImpl(auth_data_),
+  JNIEnv* env = user_ref.env();
+  bool result = env->CallBooleanMethod(user_ref.get(),
                                        user::GetMethodId(user::kIsAnonymous));
-  util::CheckAndClearJniExceptions(env);
+  if (util::CheckAndClearJniExceptions(env)) {
+    return false;
+  }
   return result;
 }
 

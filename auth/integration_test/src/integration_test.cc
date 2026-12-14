@@ -21,6 +21,10 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#if defined(__ANDROID__)
+#include <atomic>
+#include <thread>  // NOLINT
+#endif             // defined(__ANDROID__)
 
 #include "app_framework.h"  // NOLINT
 #include "firebase/app.h"
@@ -717,6 +721,139 @@ TEST_F(FirebaseAuthTest, TestOperationsOnInvalidUser) {
   WaitForCompletionOrInvalidStatus(void_future, "Delete");
   EXPECT_NE(void_future.error(), firebase::auth::kAuthErrorNone);
 }
+
+#if defined(__ANDROID__)
+class ConcurrentAuthStateListener : public firebase::auth::AuthStateListener {
+ public:
+  void OnAuthStateChanged(firebase::auth::Auth* auth) override {
+    firebase::auth::User user = auth->current_user();
+    if (user.is_valid()) {
+      (void)user.uid();
+      (void)user.provider_data();
+    }
+  }
+};
+
+class ConcurrentIdTokenListener : public firebase::auth::IdTokenListener {
+ public:
+  void OnIdTokenChanged(firebase::auth::Auth* auth) override {
+    firebase::auth::User user = auth->current_user();
+    if (user.is_valid()) {
+      (void)user.uid();
+      (void)user.provider_data();
+    }
+  }
+};
+
+TEST_F(FirebaseAuthTest, TestConcurrentUserAccessDuringAuthStateUpdates) {
+  // Verify signed-out LinkWithProvider() and ReauthenticateWithProvider()
+  // return an invalid Future when auth_data_ is null.
+  firebase::auth::FederatedOAuthProviderData provider_data(
+      firebase::auth::GoogleAuthProvider::kProviderId);
+  firebase::auth::FederatedOAuthProvider provider(provider_data);
+  firebase::auth::User signed_out_user = auth_->current_user();
+  EXPECT_FALSE(signed_out_user.is_valid());
+  EXPECT_EQ(signed_out_user.LinkWithProvider(&provider).status(),
+            firebase::kFutureStatusInvalid);
+  EXPECT_EQ(signed_out_user.ReauthenticateWithProvider(&provider).status(),
+            firebase::kFutureStatusInvalid);
+
+  // Register listeners that read User accessors while holding listeners_mutex
+  // to cover lock ordering against GetToken(true) and concurrent User reads.
+  ConcurrentAuthStateListener auth_listener;
+  ConcurrentIdTokenListener token_listener;
+  auth_->AddAuthStateListener(&auth_listener);
+  auth_->AddIdTokenListener(&token_listener);
+
+  SignInAnonymously();
+  firebase::auth::User retained_user = auth_->current_user();
+  ASSERT_TRUE(retained_user.is_valid());
+
+  std::atomic<bool> stop_worker(false);
+  std::atomic<int> worker_iterations(0);
+  std::thread worker([retained_user, &stop_worker, &worker_iterations]() {
+    while (!stop_worker.load(std::memory_order_acquire)) {
+      (void)retained_user.is_valid();
+      (void)retained_user.uid();
+      (void)retained_user.email();
+      (void)retained_user.display_name();
+      (void)retained_user.phone_number();
+      (void)retained_user.photo_url();
+      (void)retained_user.provider_id();
+      (void)retained_user.provider_data();
+      (void)retained_user.metadata();
+      (void)retained_user.is_email_verified();
+      (void)retained_user.is_anonymous();
+      worker_iterations.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  // Ensure the worker thread always stops and joins even on early return.
+  struct WorkerGuard {
+    std::atomic<bool>* stop;
+    std::thread* thread;
+    ~WorkerGuard() {
+      stop->store(true, std::memory_order_release);
+      if (thread->joinable()) {
+        thread->join();
+      }
+    }
+  } worker_guard{&stop_worker, &worker};
+
+  // Wait briefly until the worker is actively exercising User accessors.
+  for (int wait_ms = 0;
+       wait_ms < 2000 && worker_iterations.load(std::memory_order_relaxed) == 0;
+       wait_ms += 10) {
+    ProcessEvents(10);
+  }
+
+  // First race worker reads against GetToken(true) and DeleteUser() using a
+  // single anonymous account (deleted cleanly afterward).
+  WaitForCompletion(auth_->current_user().GetToken(/*force_refresh=*/true),
+                    "GetToken(true)");
+  DeleteUser();
+
+  // Next race worker reads against bounded GetToken(true) + SignOut() cycles
+  // using one email/password account so every test user is deleted cleanly.
+  const std::string email = GenerateEmailAddress("ConcurrentUser");
+  WaitForCompletion(
+      auth_->CreateUserWithEmailAndPassword(email.c_str(), kTestPassword),
+      "CreateUserWithEmailAndPassword");
+  if (auth_->current_user().is_valid()) {
+    constexpr int kSignOutCycles = 3;
+    for (int i = 0; i < kSignOutCycles; ++i) {
+      if (auth_->current_user().is_valid()) {
+        WaitForCompletion(
+            auth_->current_user().GetToken(/*force_refresh=*/true),
+            "GetToken(true)");
+      }
+      SignOut();
+      WaitForCompletion(
+          auth_->SignInWithEmailAndPassword(email.c_str(), kTestPassword),
+          "SignInWithEmailAndPassword");
+    }
+    DeleteUser();
+  }
+
+  // Stop and join the worker before verifying signed-out state and removing
+  // listeners.
+  stop_worker.store(true, std::memory_order_release);
+  worker.join();
+  EXPECT_GT(worker_iterations.load(std::memory_order_relaxed), 0);
+
+  // Verify signed-out LinkWithProvider() and ReauthenticateWithProvider() also
+  // return an invalid Future on a retained User (non-null auth_data_ with null
+  // user_impl).
+  EXPECT_FALSE(retained_user.is_valid());
+  EXPECT_EQ(retained_user.LinkWithProvider(&provider).status(),
+            firebase::kFutureStatusInvalid);
+  EXPECT_EQ(retained_user.ReauthenticateWithProvider(&provider).status(),
+            firebase::kFutureStatusInvalid);
+
+  auth_->RemoveAuthStateListener(&auth_listener);
+  auth_->RemoveIdTokenListener(&token_listener);
+}
+#endif  // defined(__ANDROID__)
 
 TEST_F(FirebaseAuthTest, TestUpdateUserProfile) {
   std::string email = GenerateEmailAddress("UpdateUserProfile");

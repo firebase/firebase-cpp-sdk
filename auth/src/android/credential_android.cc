@@ -1204,8 +1204,11 @@ Future<AuthResult> FederatedOAuthProvider::SignIn(AuthData* auth_data) {
 }
 
 Future<AuthResult> FederatedOAuthProvider::Link(AuthData* auth_data) {
-  assert(auth_data);
-  JNIEnv* env = Env(auth_data);
+  ScopedUserLocalRef user_ref(auth_data);
+  if (!user_ref) {
+    return Future<AuthResult>();
+  }
+  JNIEnv* env = user_ref.env();
   ReferenceCountedFutureImpl& futures = auth_data->future_impl;
   const auto handle =
       futures.SafeAlloc<AuthResult>(kUserFn_LinkWithProvider, AuthResult());
@@ -1213,7 +1216,7 @@ Future<AuthResult> FederatedOAuthProvider::Link(AuthData* auth_data) {
   jobject oauthprovider = ConstructOAuthProvider(auth_data, provider_data_);
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     jobject task = env->CallObjectMethod(
-        UserImpl(auth_data),
+        user_ref.get(),
         user_idp::GetMethodId(user_idp::kStartActivityForLinkWithProvider),
         auth_data->app->activity(), oauthprovider);
     if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
@@ -1228,8 +1231,11 @@ Future<AuthResult> FederatedOAuthProvider::Link(AuthData* auth_data) {
 }
 
 Future<AuthResult> FederatedOAuthProvider::Reauthenticate(AuthData* auth_data) {
-  assert(auth_data);
-  JNIEnv* env = Env(auth_data);
+  ScopedUserLocalRef user_ref(auth_data);
+  if (!user_ref) {
+    return Future<AuthResult>();
+  }
+  JNIEnv* env = user_ref.env();
   ReferenceCountedFutureImpl& futures = auth_data->future_impl;
   const auto handle = futures.SafeAlloc<AuthResult>(
       kUserFn_ReauthenticateWithProvider, AuthResult());
@@ -1237,7 +1243,7 @@ Future<AuthResult> FederatedOAuthProvider::Reauthenticate(AuthData* auth_data) {
   jobject oauthprovider = ConstructOAuthProvider(auth_data, provider_data_);
   if (!CheckAndCompleteFutureOnError(env, &futures, handle)) {
     jobject task = env->CallObjectMethod(
-        UserImpl(auth_data),
+        user_ref.get(),
         user_idp::GetMethodId(
             user_idp::kStartActivityForReauthenticateWithProvider),
         auth_data->app->activity(), oauthprovider);

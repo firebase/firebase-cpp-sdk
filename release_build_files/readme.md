@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Android): Fixed a JNI `use of deleted global reference` crash when
+      calling `User` methods (such as `uid()` or `provider_data()`) concurrently
+      with auth state updates on Android.
+      ([#1671](https://github.com/firebase/firebase-cpp-sdk/issues/1671))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

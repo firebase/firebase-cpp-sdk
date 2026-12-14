@@ -18,6 +18,7 @@
 #define FIREBASE_AUTH_SRC_ANDROID_COMMON_ANDROID_H_
 
 #include "app/src/embedded_file.h"
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/util_android.h"
 #include "auth/src/common.h"
 #include "auth/src/include/firebase/auth/credential.h"
@@ -140,11 +141,47 @@ inline jobject AuthImpl(AuthData* auth_data) {
   return static_cast<jobject>(auth_data->auth_impl);
 }
 
-// Return the Java FirebaseUser class from our platform-independent
-// representation.
-inline jobject UserImpl(AuthData* auth_data) {
-  return static_cast<jobject>(auth_data->user_impl);
-}
+// Acquires a JNI local reference to `auth_data->user_impl` while holding
+// `auth_data->user_impl_mutex`, releasing the mutex before any JNI method
+// calls and deleting the local reference on destruction.
+// This prevents concurrent user updates (such as AuthStateListener callbacks
+// or SignOut) from deleting the global reference while a User call is using it.
+class ScopedUserLocalRef {
+ public:
+  explicit ScopedUserLocalRef(AuthData* auth_data) {
+    if (auth_data == nullptr || auth_data->app == nullptr) {
+      return;
+    }
+    JNIEnv* env = Env(auth_data);
+    if (env == nullptr) {
+      return;
+    }
+    MutexLock lock(auth_data->user_impl_mutex);
+    if (auth_data->user_impl != nullptr) {
+      local_ref_ = env->NewLocalRef(static_cast<jobject>(auth_data->user_impl));
+      if (local_ref_ != nullptr) {
+        env_ = env;
+      }
+    }
+  }
+
+  ~ScopedUserLocalRef() {
+    if (local_ref_ != nullptr) {
+      env_->DeleteLocalRef(local_ref_);
+    }
+  }
+
+  ScopedUserLocalRef(const ScopedUserLocalRef&) = delete;
+  ScopedUserLocalRef& operator=(const ScopedUserLocalRef&) = delete;
+
+  jobject get() const { return local_ref_; }
+  JNIEnv* env() const { return env_; }
+  explicit operator bool() const { return local_ref_ != nullptr; }
+
+ private:
+  JNIEnv* env_ = nullptr;
+  jobject local_ref_ = nullptr;
+};
 
 // Return a platform-independent representation of Java's FirebaseUser class.
 inline void* ImplFromUser(jobject user) { return static_cast<void*>(user); }

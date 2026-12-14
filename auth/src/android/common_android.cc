@@ -17,6 +17,7 @@
 #include "auth/src/android/common_android.h"
 
 #include "app/src/include/firebase/internal/common.h"
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
 
 namespace firebase {
@@ -449,22 +450,28 @@ AuthError MapFutureCallbackResultToAuthError(JNIEnv* env, jobject result,
   }
 }
 
-// Convert j_user (a local reference to FirebaseUser) into a global reference,
-// delete the local reference, and update the user_impl pointer in auth_data
-// to refer to it, deleted the existing auth_data->user_impl reference if it
-// already exists.
+// Convert j_local into a global reference, delete the local reference, and
+// update *impl to refer to it, deleting the existing global reference if it
+// differs from j_local.
 void SetImplFromLocalRef(JNIEnv* env, jobject j_local, void** impl) {
-  // Delete existing global reference before overwriting it.
-  if (*impl != nullptr) {
-    env->DeleteGlobalRef(static_cast<jobject>(*impl));
-    *impl = nullptr;
+  jobject old_global = static_cast<jobject>(*impl);
+  if (old_global != nullptr && j_local != nullptr &&
+      env->IsSameObject(old_global, j_local)) {
+    env->DeleteLocalRef(j_local);
+    return;
   }
 
-  // Create new global reference, so it's valid indefinitely.
+  // Create the new global reference before deleting the old one so *impl never
+  // points to a deleted global reference.
+  jobject new_global = nullptr;
   if (j_local != nullptr) {
-    jobject j_global = env->NewGlobalRef(j_local);
+    new_global = env->NewGlobalRef(j_local);
     env->DeleteLocalRef(j_local);
-    *impl = static_cast<void*>(j_global);
+  }
+  *impl = static_cast<void*>(new_global);
+
+  if (old_global != nullptr) {
+    env->DeleteGlobalRef(old_global);
   }
 }
 
@@ -476,14 +483,19 @@ void ReadAuthResult(jobject result, FutureCallbackData<AuthResult>* d,
   // Note: `result` is only valid when success is true.
   if (success && result != nullptr) {
     // `result` is of type AuthResult.
-    const jobject j_user = env->CallObjectMethod(
+    jobject j_user = env->CallObjectMethod(
         result, authresult::GetMethodId(authresult::kGetUser));
-    util::CheckAndClearJniExceptions(env);
+    if (util::CheckAndClearJniExceptions(env)) {
+      j_user = nullptr;
+    }
 
     // Update our pointer to the Android FirebaseUser that we're wrapping.
     // Note: Cannot call UpdateCurrentUser(d->auth_data) because the Java
     //       Auth class has not been updated at this point.
-    SetImplFromLocalRef(env, j_user, &d->auth_data->user_impl);
+    {
+      MutexLock lock(d->auth_data->user_impl_mutex);
+      SetImplFromLocalRef(env, j_user, &d->auth_data->user_impl);
+    }
 
     AuthResult* auth_result = static_cast<AuthResult*>(void_data);
     auth_result->user = d->auth_data->auth->current_user();
@@ -518,14 +530,19 @@ void ReadUserFromAuthResult(jobject result, FutureCallbackData<User>* d,
   // Note: `result` is only valid when success is true.
   if (success && result != nullptr) {
     // `result` is of type AuthResult.
-    const jobject j_user = env->CallObjectMethod(
+    jobject j_user = env->CallObjectMethod(
         result, authresult::GetMethodId(authresult::kGetUser));
-    util::CheckAndClearJniExceptions(env);
+    if (util::CheckAndClearJniExceptions(env)) {
+      j_user = nullptr;
+    }
 
     // Update our pointer to the Android FirebaseUser that we're wrapping.
     // Note: Cannot call UpdateCurrentUser(d->auth_data) because the Java
     //       Auth class has not been updated at this point.
-    SetImplFromLocalRef(env, j_user, &d->auth_data->user_impl);
+    {
+      MutexLock lock(d->auth_data->user_impl_mutex);
+      SetImplFromLocalRef(env, j_user, &d->auth_data->user_impl);
+    }
   }
 
   User* user_ptr = static_cast<User*>(void_data);

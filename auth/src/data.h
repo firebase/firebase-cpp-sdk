@@ -182,6 +182,12 @@ struct AuthData {
   // Mutex protecting destructing
   Mutex destructing_mutex;
 
+  // Leaf mutex protecting `user_impl` reads and updates on Android. Never
+  // acquire other mutexes or invoke callbacks while holding this lock.
+  // Desktop (`UserView`) and iOS (`SetUserImpl`) synchronize `user_impl` with
+  // `future_impl.mutex()`.
+  Mutex user_impl_mutex;
+
   // Sets if the Id Token Listener is expecting a callback.
   // Used to workaround an issue where the Id Token is not reset with a new one,
   // and thus not triggered correctly.

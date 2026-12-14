@@ -170,23 +170,28 @@ void ReleaseAuthClasses(JNIEnv* env) {
 void UpdateCurrentUser(AuthData* auth_data) {
   JNIEnv* env = Env(auth_data);
 
-  MutexLock lock(auth_data->future_impl.mutex());
+  const void* original_user_impl = nullptr;
+  const void* updated_user_impl = nullptr;
+  {
+    MutexLock lock(auth_data->user_impl_mutex);
 
-  const void* original_user_impl = auth_data->user_impl;
+    original_user_impl = auth_data->user_impl;
 
-  // Update our pointer to the Android FirebaseUser that we're wrapping.
-  jobject j_user = env->CallObjectMethod(
-      AuthImpl(auth_data), auth::GetMethodId(auth::kGetCurrentUser));
-  if (firebase::util::CheckAndClearJniExceptions(env)) {
-    j_user = nullptr;
+    // Update our pointer to the Android FirebaseUser that we're wrapping.
+    jobject j_user = env->CallObjectMethod(
+        AuthImpl(auth_data), auth::GetMethodId(auth::kGetCurrentUser));
+    if (firebase::util::CheckAndClearJniExceptions(env)) {
+      j_user = nullptr;
+    }
+    SetImplFromLocalRef(env, j_user, &auth_data->user_impl);
+    updated_user_impl = auth_data->user_impl;
   }
-  SetImplFromLocalRef(env, j_user, &auth_data->user_impl);
 
   // Log debug message when user sign-in status has changed.
-  if (original_user_impl != auth_data->user_impl) {
+  if (original_user_impl != updated_user_impl) {
     LogDebug("CurrentUser changed from %X to %X",
              reinterpret_cast<uintptr_t>(original_user_impl),
-             reinterpret_cast<uintptr_t>(auth_data->user_impl));
+             reinterpret_cast<uintptr_t>(updated_user_impl));
   }
 }
 
@@ -335,7 +340,10 @@ void Auth::DestroyPlatformAuth(AuthData* auth_data) {
   // FirebaseUser Java objects to be deleted.
   SetImplFromLocalRef(env, nullptr, &auth_data->listener_impl);
   SetImplFromLocalRef(env, nullptr, &auth_data->id_token_listener_impl);
-  SetImplFromLocalRef(env, nullptr, &auth_data->user_impl);
+  {
+    MutexLock lock(auth_data->user_impl_mutex);
+    SetImplFromLocalRef(env, nullptr, &auth_data->user_impl);
+  }
   SetImplFromLocalRef(env, nullptr, &auth_data->auth_impl);
 
   FIREBASE_ASSERT(g_initialized_count);
@@ -585,7 +593,7 @@ User Auth::current_user() {
     // Return an invalid user.
     return User(nullptr);
   }
-  MutexLock lock(auth_data_->future_impl.mutex());
+  MutexLock lock(auth_data_->user_impl_mutex);
 
   // auth_data_->current_user should be available after Auth is created because
   // persistent is loaded during the constructor of Android FirebaseAuth.
@@ -642,7 +650,7 @@ void Auth::SignOut() {
   firebase::util::CheckAndClearJniExceptions(env);
 
   // Release our current user implementation in Java.
-  MutexLock lock(auth_data_->future_impl.mutex());
+  MutexLock lock(auth_data_->user_impl_mutex);
   SetImplFromLocalRef(env, nullptr, &auth_data_->user_impl);
 }
 
