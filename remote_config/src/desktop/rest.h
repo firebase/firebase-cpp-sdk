@@ -16,6 +16,7 @@
 #define FIREBASE_REMOTE_CONFIG_SRC_DESKTOP_REST_H_
 
 #include <cstdint>
+#include <memory>
 
 #include "app/rest/request_json.h"
 #include "app/rest/response_json.h"
@@ -75,7 +76,9 @@ class RemoteConfigREST {
   FRIEND_TEST(RemoteConfigRESTTest, Setup);
   FRIEND_TEST(RemoteConfigRESTTest, SetupRESTRequest);
   FRIEND_TEST(RemoteConfigRESTTest, SetupRESTRequestWithCustomSignals);
+  FRIEND_TEST(RemoteConfigRESTTest, SetupRestRequestResetsPreviousState);
   FRIEND_TEST(RemoteConfigRESTTest, Fetch);
+  FRIEND_TEST(RemoteConfigRESTTest, FetchMultipleTimes);
   FRIEND_TEST(RemoteConfigRESTTest, ParseRestResponseProtoFailure);
   FRIEND_TEST(RemoteConfigRESTTest, ParseRestResponseSuccess);
 #endif  // FIREBASE_TESTING
@@ -136,8 +139,8 @@ class RemoteConfigREST {
   // The semaphore to block the thread and wait for.
   Semaphore fetch_future_sem_;
 
-  RemoteConfigRequest rc_request_;
-  RemoteConfigResponse rc_response_;
+  std::unique_ptr<RemoteConfigRequest> rc_request_;
+  std::unique_ptr<RemoteConfigResponse> rc_response_;
 };
 
 }  // namespace internal

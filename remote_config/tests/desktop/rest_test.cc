@@ -89,9 +89,9 @@ class RemoteConfigRESTTest : public ::testing::Test {
 
   //  Check all values in case when fetch failed.
   void ExpectFetchFailure(const RemoteConfigREST& rest, int code) {
-    EXPECT_EQ(rest.rc_response_.status(), code);
-    EXPECT_TRUE(rest.rc_response_.header_completed());
-    EXPECT_TRUE(rest.rc_response_.body_completed());
+    EXPECT_EQ(rest.rc_response_->status(), code);
+    EXPECT_TRUE(rest.rc_response_->header_completed());
+    EXPECT_TRUE(rest.rc_response_->body_completed());
 
     EXPECT_EQ(rest.fetched().config(), configs_.fetched.config());
     EXPECT_EQ(rest.metadata().digest_by_namespace(),
@@ -147,7 +147,7 @@ TEST_F(RemoteConfigRESTTest, SetupRESTRequest) {
   RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
   rest.SetupRestRequest(*app_, kDefaultTimeoutInMilliseconds);
 
-  firebase::rest::RequestOptions request_options = rest.rc_request_.options();
+  firebase::rest::RequestOptions request_options = rest.rc_request_->options();
 
   std::string server_url(kServerURL);
   server_url.append("/");
@@ -174,17 +174,17 @@ TEST_F(RemoteConfigRESTTest, SetupRESTRequest) {
   EXPECT_EQ(request_options.header[app_common::kApiClientHeader],
             App::GetUserAgent());
 
-  EXPECT_EQ(rest.rc_request_.application_data_->appId,
+  EXPECT_EQ(rest.rc_request_->application_data_->appId,
             app_->options().app_id());
-  EXPECT_EQ(rest.rc_request_.application_data_->packageName,
+  EXPECT_EQ(rest.rc_request_->application_data_->packageName,
             app_->options().package_name());
-  EXPECT_EQ(rest.rc_request_.application_data_->platformVersion, "2");
+  EXPECT_EQ(rest.rc_request_->application_data_->platformVersion, "2");
 
-  EXPECT_EQ(rest.rc_request_.application_data_->timeZone,
+  EXPECT_EQ(rest.rc_request_->application_data_->timeZone,
             firebase::internal::GetTimezone());
 
   std::string locale = firebase::internal::GetLocale();
-  EXPECT_EQ(rest.rc_request_.application_data_->languageCode, locale);
+  EXPECT_EQ(rest.rc_request_->application_data_->languageCode, locale);
 
   // TODO(cynthiajiang) Set Country code and verify installations id and token.
   // TODO(cynthiajiang) verify installations id and token.
@@ -203,11 +203,35 @@ TEST_F(RemoteConfigRESTTest, SetupRESTRequestWithCustomSignals) {
   rest.SetupRestRequest(*app_, kDefaultTimeoutInMilliseconds);
 
   std::string body;
-  EXPECT_TRUE(rest.rc_request_.ReadBodyIntoString(&body));
+  EXPECT_TRUE(rest.rc_request_->ReadBodyIntoString(&body));
   EXPECT_NE(body.find("\"customSignals\":"), std::string::npos);
   EXPECT_NE(body.find("\"sig_str\":\"hello\""), std::string::npos);
   EXPECT_NE(body.find("\"sig_int\":\"42\""), std::string::npos);
   EXPECT_NE(body.find("\"sig_double\":\"3.14\""), std::string::npos);
+}
+
+TEST_F(RemoteConfigRESTTest, SetupRestRequestResetsPreviousState) {
+  configs_.metadata.set_custom_signals(
+      MetaCustomSignalsMap({{"sig_a", Variant("first")}}));
+
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  rest.SetupRestRequest(*app_, 1000);
+  rest.rc_request_->add_header(kIfNoneMatchHeader, "etag-1");
+  rest.rc_request_->MarkCompleted();
+
+  configs_.metadata.set_custom_signals(
+      MetaCustomSignalsMap({{"sig_b", Variant("second")}}));
+  rest.SetupRestRequest(*app_, 2000);
+
+  EXPECT_EQ(rest.rc_request_->options().timeout_ms, 2000);
+  EXPECT_FALSE(rest.rc_request_->completed());
+  EXPECT_EQ(rest.rc_request_->options().header.find(kIfNoneMatchHeader),
+            rest.rc_request_->options().header.end());
+
+  std::string body;
+  EXPECT_TRUE(rest.rc_request_->ReadBodyIntoString(&body));
+  EXPECT_EQ(body.find("\"sig_a\""), std::string::npos);
+  EXPECT_NE(body.find("\"sig_b\":\"second\""), std::string::npos);
 }
 
 // Verify the rest request with mock project will return code 404
@@ -236,15 +260,94 @@ TEST_F(RemoteConfigRESTTest, Fetch) {
   }
 }
 
+TEST_F(RemoteConfigRESTTest, FetchMultipleTimes) {
+  std::string fetch_url(kServerURL);
+  fetch_url.append("/");
+  fetch_url.append(app_->options().project_id());
+  fetch_url.append("/");
+  fetch_url.append(kNameSpaceString);
+  fetch_url.append("/");
+  fetch_url.append(kTestNamespaces);
+  fetch_url.append(kHTTPFetchKeyString);
+  fetch_url.append(app_->options().api_key());
+
+  auto set_mock_response = [&](int status, const char* etag, const char* body) {
+    std::string config = "{ config: [ { fake: '" + fetch_url +
+                         "', httpresponse: { header: ['HTTP/1.1 " +
+                         std::to_string(status) + " OK', 'ETag: " + etag +
+                         "'], body: ['" + body + "'] } } ] }";
+    firebase::testing::cppsdk::ConfigSet(config.c_str());
+  };
+
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+
+  // Fetch 1: receives initial values and ETag 1.
+  set_mock_response(200, "etag-1",
+                    R"({"entries":{)"
+                    R"("TestString":"value_a",)"
+                    R"("TestLong":"101",)"
+                    R"("OnlyInFirst":"stale"},"state":"UPDATE"})");
+  rest.Fetch(*app_, kDefaultTimeoutInMilliseconds);
+
+  EXPECT_EQ(rest.rc_response_->status(), 200);
+  ASSERT_NE(rest.rc_response_->GetHeader(kEtagHeader), nullptr);
+  EXPECT_STREQ(rest.rc_response_->GetHeader(kEtagHeader), "etag-1");
+  EXPECT_EQ(rest.metadata().info().last_fetch_status, kLastFetchStatusSuccess);
+  EXPECT_THAT(rest.fetched().config(),
+              ::testing::ContainerEq(NamespaceKeyValueMap({
+                  {kTestNamespaces,
+                   {{"OnlyInFirst", "stale"},
+                    {"TestLong", "101"},
+                    {"TestString", "value_a"}}},
+              })));
+
+  // Fetch 2: receives updated values and ETag 2 on the same RemoteConfigREST
+  // instance.
+  set_mock_response(
+      200, "etag-2",
+      R"({"entries":{"TestString":"value_b","TestLong":"202"},"state":"UPDATE"})");
+  rest.Fetch(*app_, kDefaultTimeoutInMilliseconds);
+
+  EXPECT_EQ(rest.rc_response_->status(), 200);
+  ASSERT_NE(rest.rc_response_->GetHeader(kEtagHeader), nullptr);
+  EXPECT_STREQ(rest.rc_response_->GetHeader(kEtagHeader), "etag-2");
+  EXPECT_EQ(rest.metadata().info().last_fetch_status, kLastFetchStatusSuccess);
+  const NamespaceKeyValueMap expected_after_fetch_2({
+      {kTestNamespaces, {{"TestLong", "202"}, {"TestString", "value_b"}}},
+  });
+  EXPECT_THAT(rest.fetched().config(),
+              ::testing::ContainerEq(expected_after_fetch_2));
+
+  // Fetch 3: server reports NO_CHANGE; previous fetched values remain intact.
+  set_mock_response(200, "etag-2", R"({"state":"NO_CHANGE"})");
+  rest.Fetch(*app_, kDefaultTimeoutInMilliseconds);
+
+  EXPECT_EQ(rest.rc_response_->status(), 200);
+  ASSERT_NE(rest.rc_response_->GetHeader(kEtagHeader), nullptr);
+  EXPECT_STREQ(rest.rc_response_->GetHeader(kEtagHeader), "etag-2");
+  EXPECT_EQ(rest.metadata().info().last_fetch_status, kLastFetchStatusSuccess);
+  EXPECT_THAT(rest.fetched().config(),
+              ::testing::ContainerEq(expected_after_fetch_2));
+
+  // Fetch 4: server returns an HTTP error; failure is recorded instead of
+  // reusing the previous 200 response, and fetched values stay unchanged.
+  set_mock_response(500, "etag-err", R"({"error":{"code":500}})");
+  rest.Fetch(*app_, kDefaultTimeoutInMilliseconds);
+
+  ExpectFetchFailure(rest, 500);
+  EXPECT_THAT(rest.fetched().config(),
+              ::testing::ContainerEq(expected_after_fetch_2));
+}
+
 TEST_F(RemoteConfigRESTTest, ParseRestResponseProtoFailure) {
   std::string header = "HTTP/1.1 200 Ok";
   std::string body = "";
 
   RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
-  rest.rc_response_.ProcessHeader(header.data(), header.length());
-  rest.rc_response_.ProcessBody(body.data(), body.length());
-  rest.rc_response_.MarkCompleted();
-  EXPECT_EQ(rest.rc_response_.status(), 200);
+  rest.rc_response_->ProcessHeader(header.data(), header.length());
+  rest.rc_response_->ProcessBody(body.data(), body.length());
+  rest.rc_response_->MarkCompleted();
+  EXPECT_EQ(rest.rc_response_->status(), 200);
 
   rest.ParseRestResponse();
 
@@ -255,10 +358,11 @@ TEST_F(RemoteConfigRESTTest, ParseRestResponseSuccess) {
   std::string header = "HTTP/1.1 200 Ok";
 
   RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
-  rest.rc_response_.ProcessHeader(header.data(), header.length());
-  rest.rc_response_.ProcessBody(response_body_.data(), response_body_.length());
-  rest.rc_response_.MarkCompleted();
-  EXPECT_EQ(rest.rc_response_.status(), 200);
+  rest.rc_response_->ProcessHeader(header.data(), header.length());
+  rest.rc_response_->ProcessBody(response_body_.data(),
+                                 response_body_.length());
+  rest.rc_response_->MarkCompleted();
+  EXPECT_EQ(rest.rc_response_->status(), 200);
 
   rest.ParseRestResponse();
 

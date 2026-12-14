@@ -55,7 +55,9 @@ RemoteConfigREST::RemoteConfigREST(const firebase::AppOptions& app_options,
       api_key_(app_options.api_key()),
       namespaces_(std::move(namespaces)),
       configs_(configs),
-      fetch_future_sem_(0) {
+      fetch_future_sem_(0),
+      rc_request_(std::make_unique<RemoteConfigRequest>()),
+      rc_response_(std::make_unique<RemoteConfigResponse>()) {
   rest::util::Initialize();
   firebase::rest::InitTransportCurl();
 }
@@ -70,7 +72,8 @@ void RemoteConfigREST::Fetch(const App& app,
   TryGetInstallationsAndToken(app);
 
   SetupRestRequest(app, fetch_timeout_in_milliseconds);
-  firebase::rest::CreateTransport()->Perform(rc_request_, &rc_response_);
+  rc_response_ = std::make_unique<RemoteConfigResponse>();
+  firebase::rest::CreateTransport()->Perform(*rc_request_, rc_response_.get());
   ParseRestResponse();
 }
 
@@ -106,6 +109,8 @@ void RemoteConfigREST::TryGetInstallationsAndToken(const App& app) {
 
 void RemoteConfigREST::SetupRestRequest(
     const App& app, uint64_t fetch_timeout_in_milliseconds) {
+  rc_request_ = std::make_unique<RemoteConfigRequest>();
+
   std::string server_url(kServerURL);
   server_url.append("/");
   server_url.append(app_project_id_);
@@ -116,53 +121,53 @@ void RemoteConfigREST::SetupRestRequest(
   server_url.append(kHTTPFetchKeyString);
   server_url.append(api_key_);
 
-  rc_request_.set_url(server_url.c_str());
-  rc_request_.set_method(kHTTPMethodPost);
-  rc_request_.add_header(kContentTypeHeaderName, kJSONContentTypeValue);
-  rc_request_.add_header(kAcceptHeaderName, kJSONContentTypeValue);
-  rc_request_.options().timeout_ms = fetch_timeout_in_milliseconds;
+  rc_request_->set_url(server_url.c_str());
+  rc_request_->set_method(kHTTPMethodPost);
+  rc_request_->add_header(kContentTypeHeaderName, kJSONContentTypeValue);
+  rc_request_->add_header(kAcceptHeaderName, kJSONContentTypeValue);
+  rc_request_->options().timeout_ms = fetch_timeout_in_milliseconds;
 
-  rc_request_.SetAppId(app_gmp_project_id_);
-  rc_request_.SetAppInstanceId(
+  rc_request_->SetAppId(app_gmp_project_id_);
+  rc_request_->SetAppInstanceId(
       app_instance_id_);  // TODO(cynthiajiang) change to installations
-  rc_request_.SetAppInstanceIdToken(
+  rc_request_->SetAppInstanceIdToken(
       app_instance_id_token_);  // TODO(cynthiajiang) change to installations
 
-  rc_request_.SetPlatformVersion("2");
+  rc_request_->SetPlatformVersion("2");
   std::string locale = firebase::internal::GetLocale();
   if (locale.length() != 0) {
-    rc_request_.SetLanguageCode(locale);
+    rc_request_->SetLanguageCode(locale);
     // TODO(cynthiajiang) Set Country code.
   }
-  rc_request_.SetTimeZone(firebase::internal::GetTimezone());
-  rc_request_.SetPackageName(app_package_name_);
-  rc_request_.SetSdkVersion(std::to_string(
+  rc_request_->SetTimeZone(firebase::internal::GetTimezone());
+  rc_request_->SetPackageName(app_package_name_);
+  rc_request_->SetSdkVersion(std::to_string(
       SDK_MAJOR_VERSION * 10000 + SDK_MINOR_VERSION * 100 + SDK_PATCH_VERSION));
-  rc_request_.SetCustomSignals(configs_.metadata.custom_signals());
+  rc_request_->SetCustomSignals(configs_.metadata.custom_signals());
 
-  rc_request_.UpdatePost();
+  rc_request_->UpdatePost();
 }
 
 void RemoteConfigREST::ParseRestResponse() {
-  if (rc_response_.status() != kHTTPStatusOk) {
+  if (rc_response_->status() != kHTTPStatusOk) {
     FetchFailure(kFetchFailureReasonError);
-    LogError("fetching failure: http code %d", rc_response_.status());
+    LogError("fetching failure: http code %d", rc_response_->status());
     return;
   }
 
-  if (strlen(rc_response_.GetBody()) == 0) {
+  if (strlen(rc_response_->GetBody()) == 0) {
     FetchFailure(kFetchFailureReasonError);
-    LogError("fetching failure: http code %d", rc_response_.status());
+    LogError("fetching failure: http code %d", rc_response_->status());
     return;
   }
 
-  Variant entries = rc_response_.GetEntries();
+  Variant entries = rc_response_->GetEntries();
 
   NamespaceKeyValueMap config_map(configs_.fetched.config());
   LogDebug("Parsing config response...");
-  if (rc_response_.StatusMatch("NO_CHANGE")) {
+  if (rc_response_->StatusMatch("NO_CHANGE")) {
     LogDebug("No change");
-  } else if (rc_response_.StatusMatch("UPDATE")) {
+  } else if (rc_response_->StatusMatch("UPDATE")) {
     config_map[namespaces_].clear();
     for (const auto& keyvalue : entries.map()) {
       config_map[namespaces_][keyvalue.first.mutable_string()] =
@@ -171,10 +176,10 @@ void RemoteConfigREST::ParseRestResponse() {
                keyvalue.first.mutable_string().c_str(),
                keyvalue.second.mutable_string().c_str());
     }
-  } else if (rc_response_.StatusMatch("NO_TEMPLATE")) {
+  } else if (rc_response_->StatusMatch("NO_TEMPLATE")) {
     LogDebug("NotAuthorized: ns=%s", namespaces_.c_str());
     config_map.erase(namespaces_);
-  } else if (rc_response_.StatusMatch("EMPTY_CONFIG")) {
+  } else if (rc_response_->StatusMatch("EMPTY_CONFIG")) {
     LogDebug("EmptyConfig: ns=%s", namespaces_.c_str());
     config_map[namespaces_].clear();
   }

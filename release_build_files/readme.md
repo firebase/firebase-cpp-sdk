@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Remote Config (Desktop): Fixed subsequent `Fetch()` calls reusing the
+      first HTTP request and response state, preventing updated Remote Config
+      values from being fetched without restarting the app.
+      ([#1630](https://github.com/firebase/firebase-cpp-sdk/issues/1630))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

@@ -15,7 +15,15 @@
 #include "remote_config/src/desktop/remote_config_desktop.h"
 
 #include <chrono>  // NOLINT
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <utility>
 
+#include "app/rest/transport_builder.h"
+#include "app/rest/transport_interface.h"
+#include "app/rest/util.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "firebase/app.h"
 #include "firebase/future.h"
@@ -208,7 +216,9 @@ TEST_F(RemoteConfigDesktopTest, GetAndSetConfigSetting) {
 }
 
 TEST_F(RemoteConfigDesktopTest, GetBoolean) {
-  { EXPECT_FALSE(instance_->GetBoolean("key_bool", nullptr)); }
+  {
+    EXPECT_FALSE(instance_->GetBoolean("key_bool", nullptr));
+  }
   {
     ValueInfo info;
     EXPECT_FALSE(instance_->GetBoolean("key_bool", &info));
@@ -218,7 +228,9 @@ TEST_F(RemoteConfigDesktopTest, GetBoolean) {
 }
 
 TEST_F(RemoteConfigDesktopTest, GetLong) {
-  { EXPECT_EQ(instance_->GetLong("key_long", nullptr), 55555); }
+  {
+    EXPECT_EQ(instance_->GetLong("key_long", nullptr), 55555);
+  }
   {
     ValueInfo info;
     EXPECT_EQ(instance_->GetLong("key_long", &info), 55555);
@@ -228,7 +240,9 @@ TEST_F(RemoteConfigDesktopTest, GetLong) {
 }
 
 TEST_F(RemoteConfigDesktopTest, GetDouble) {
-  { EXPECT_EQ(instance_->GetDouble("key_double", nullptr), 100.5); }
+  {
+    EXPECT_EQ(instance_->GetDouble("key_double", nullptr), 100.5);
+  }
   {
     ValueInfo info;
     EXPECT_EQ(instance_->GetDouble("key_double", &info), 100.5);
@@ -238,7 +252,9 @@ TEST_F(RemoteConfigDesktopTest, GetDouble) {
 }
 
 TEST_F(RemoteConfigDesktopTest, GetString) {
-  { EXPECT_EQ(instance_->GetString("key_string", nullptr), "aaa"); }
+  {
+    EXPECT_EQ(instance_->GetString("key_string", nullptr), "aaa");
+  }
   {
     ValueInfo info;
     EXPECT_EQ(instance_->GetString("key_string", &info), "aaa");
@@ -373,6 +389,115 @@ TEST_F(RemoteConfigDesktopTest, Fetch) {
     Future<void> future = instance_->Fetch(10 * kDefaultCacheExpiration);
     EXPECT_EQ(future.status(), firebase::kFutureStatusComplete);
   }
+}
+
+TEST_F(RemoteConfigDesktopTest, FetchAndActivateMultipleTimesUpdatesValues) {
+  struct MockHttpResponse {
+    std::vector<std::string> headers;
+    std::string body;
+  };
+
+  static std::deque<MockHttpResponse>* g_responses = nullptr;
+  class SequentialTransport : public rest::Transport {
+   private:
+    void PerformInternal(
+        rest::Request* request, rest::Response* response,
+        flatbuffers::unique_ptr<rest::Controller>* controller_out) override {
+      if (g_responses == nullptr || g_responses->empty()) {
+        const char* kHttp500 = "HTTP/1.1 500 Internal Server Error\r\n";
+        response->ProcessHeader(kHttp500, strlen(kHttp500));
+        response->ProcessHeader(rest::util::kCrLf, strlen(rest::util::kCrLf));
+        response->MarkCompleted();
+        return;
+      }
+      MockHttpResponse next = std::move(g_responses->front());
+      g_responses->pop_front();
+      for (const std::string& header : next.headers) {
+        std::string line = header + rest::util::kCrLf;
+        response->ProcessHeader(line.c_str(), line.size());
+      }
+      response->ProcessHeader(rest::util::kCrLf, strlen(rest::util::kCrLf));
+      if (!next.body.empty()) {
+        response->ProcessBody(next.body.data(), next.body.size());
+      }
+      response->MarkCompleted();
+    }
+  };
+
+  std::deque<MockHttpResponse> responses = {
+      {{"HTTP/1.1 200 OK", "ETag: \"etag-1\""},
+       R"({"entries": {"test_key": "value_a"}, "state": "UPDATE"})"},
+      {{"HTTP/1.1 200 OK", "ETag: \"etag-2\""},
+       R"({"entries": {"test_key": "value_b"}, "state": "UPDATE"})"},
+      {{"HTTP/1.1 200 OK", "ETag: \"etag-2\""}, R"({"state": "NO_CHANGE"})"},
+  };
+
+  struct ScopedTransportGuard {
+    ScopedTransportGuard(std::deque<MockHttpResponse>* queue,
+                         RemoteConfigInternal** instance_ptr)
+        : instance_ptr_(instance_ptr) {
+      g_responses = queue;
+      rest::SetTransportBuilder([]() -> std::unique_ptr<rest::Transport> {
+        return std::make_unique<SequentialTransport>();
+      });
+    }
+    ~ScopedTransportGuard() {
+      // Destroy instance_ before tearing down the transport builder and
+      // `responses` so any in-flight scheduler worker thread joins first.
+      delete *instance_ptr_;
+      *instance_ptr_ = nullptr;
+      rest::SetTransportBuilder(nullptr);
+      g_responses = nullptr;
+    }
+    RemoteConfigInternal** instance_ptr_;
+  };
+
+  ScopedTransportGuard guard(&responses, &instance_);
+  SetUpInstance();
+
+  ConfigSettings settings = instance_->GetConfigSettings();
+  settings.minimum_fetch_interval_in_milliseconds = 0;
+  instance_->SetConfigSettings(settings);
+
+  auto wait_for_fetch = [](const Future<bool>& future) {
+    for (int i = 0;
+         i < 100 && future.status() == firebase::kFutureStatusPending; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+
+  // FetchAndActivate 1: receives and activates value_a.
+  Future<bool> fetch1 = instance_->FetchAndActivate();
+  wait_for_fetch(fetch1);
+  ASSERT_EQ(fetch1.status(), firebase::kFutureStatusComplete);
+  ASSERT_EQ(fetch1.error(), kFutureStatusSuccess);
+  ASSERT_NE(fetch1.result(), nullptr);
+  EXPECT_TRUE(*fetch1.result());
+  EXPECT_EQ(instance_->GetString("test_key", nullptr), "value_a");
+
+  // Ensure fetched timestamp advances strictly past active timestamp.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // FetchAndActivate 2: receives and activates updated value_b without
+  // restarting the app.
+  Future<bool> fetch2 = instance_->FetchAndActivate();
+  wait_for_fetch(fetch2);
+  ASSERT_EQ(fetch2.status(), firebase::kFutureStatusComplete);
+  ASSERT_EQ(fetch2.error(), kFutureStatusSuccess);
+  ASSERT_NE(fetch2.result(), nullptr);
+  EXPECT_TRUE(*fetch2.result());
+  EXPECT_EQ(instance_->GetString("test_key", nullptr), "value_b");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // FetchAndActivate 3: receives NO_CHANGE and keeps value_b.
+  Future<bool> fetch3 = instance_->FetchAndActivate();
+  wait_for_fetch(fetch3);
+  ASSERT_EQ(fetch3.status(), firebase::kFutureStatusComplete);
+  ASSERT_EQ(fetch3.error(), kFutureStatusSuccess);
+  ASSERT_NE(fetch3.result(), nullptr);
+  EXPECT_TRUE(*fetch3.result());
+  EXPECT_EQ(instance_->GetString("test_key", nullptr), "value_b");
 }
 
 TEST_F(RemoteConfigDesktopTest, TestIsBoolTrue) {
