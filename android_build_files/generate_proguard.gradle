@@ -103,9 +103,15 @@ def defineGenerateProguardFile(String subproject, String buildType,
       }
       FileTree proguardFileTree = fileTree("$proguardSearchDir")
           .matching({ include "**/*.pro" })
-      // We don't want to include proguard files from any external libraries.
-      proguardFileTree =
-          proguardFileTree.matching({ exclude "**/external/src/**" })
+      // We don't want to include proguard files from external libraries or
+      // test directories.
+      proguardFileTree = proguardFileTree.matching({
+        exclude "**/external/src/**"
+        exclude "**/integration_test/**"
+        exclude "**/integration_test_internal/**"
+        exclude "**/tests/**"
+        exclude "**/testapp/**"
+      })
       Set<File> proguardSet = proguardFileTree.getFiles()
 
       // The proguard file generated from the C++ library might not be in the

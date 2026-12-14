@@ -657,6 +657,11 @@ code.
       after its `App` has been destroyed. Its methods now return an invalid
       `Future` in that state, and `Installations::GetInstance()` on a newly
       created `App` returns a new instance instead of the stale one.
+    - General (Android): Excluded test ProGuard files (such as
+      `integration_test/proguard.pro`) when generating Android `.pro` files so
+      shipped ProGuard rules no longer include `-ignorewarnings` or test-only
+      keep rules.
+      ([#951](https://github.com/firebase/firebase-cpp-sdk/issues/951))
 
 ### 14.2.0
 - Changes
