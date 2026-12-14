@@ -101,6 +101,24 @@ firebase_cpp_cc_test(firebase_app_desktop_test
     flatbuffers
 )
 
+firebase_cpp_cc_test(firebase_app_options_test
+  SOURCES
+    ${FIREBASE_SOURCE_DIR}/app/tests/app_options_test.cc
+  DEPENDS
+    firebase_app
+)
+
+firebase_cpp_cc_test_on_ios(firebase_app_options_test
+  HOST
+    firebase_app_for_testing_ios
+  SOURCES
+    ${FIREBASE_SOURCE_DIR}/app/tests/app_options_test.cc
+  DEPENDS
+    firebase_app
+    firebase_app_for_testing
+    firebase_testing
+)
+
 firebase_cpp_cc_test(firebase_app_log_test
   SOURCES
     ${FIREBASE_SOURCE_DIR}/app/tests/log_test.cc

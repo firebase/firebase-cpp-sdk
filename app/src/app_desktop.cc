@@ -18,13 +18,12 @@
 
 #include <string.h>
 
-#include <codecvt>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "app/src/app_common.h"
+#include "app/src/app_options_internal.h"
 #include "app/src/function_registry.h"
 #include "app/src/heartbeat/heartbeat_controller_desktop.h"
 #include "app/src/include/firebase/app.h"
@@ -51,47 +50,7 @@ static std::string& DefaultConfigPath() {
 // Attempts to load a config file from the path specified, and use it to
 // populate the AppOptions pointer.  Returns true on success, false otherwise.
 bool LoadAppOptionsFromJsonConfigFile(const char* path, AppOptions* options) {
-  // Size is arbitrary, just making sure that there is a sane limit.
-  static const int kMaxBuffersize = 1024 * 500;
-
-  bool loaded_options = false;
-#if FIREBASE_PLATFORM_WINDOWS
-  // Convert the path from UTF-8 to UTF-16 before opening on Windows.
-  std::wstring path_utf16;
-  std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>, wchar_t>
-      utf16_converter;
-  try {
-    path_utf16 = utf16_converter.from_bytes(path);
-  } catch (std::range_error& ex) {
-    LogError("Can't convert path '%s' to UTF-16: %s", path, ex.what());
-    return false;
-  }
-  std::ifstream infile(path_utf16.c_str(), std::ifstream::binary);
-#else
-  std::ifstream infile(path, std::ifstream::binary);
-#endif  // FIREBASE_PLATFORM_WINDOWS
-  if (infile) {
-    infile.seekg(0, infile.end);
-    int file_length = infile.tellg();
-    // Make sure the file is a sane size:
-    if (file_length > kMaxBuffersize) return false;
-    infile.seekg(0, infile.beg);
-
-    // Make sure our seeks/tells succeeded
-    if (file_length == -1) return false;
-    if (infile.fail()) return false;
-
-    char* buffer = new char[file_length + 1];
-    infile.read(buffer, file_length);
-    if (infile.fail()) return false;
-    // Make sure it is null-terminated, as this represents string data.
-    buffer[file_length] = '\0';
-
-    loaded_options = AppOptions::LoadFromJsonConfig(buffer, options) != nullptr;
-
-    delete[] buffer;
-  }
-  return loaded_options;
+  return LoadAppOptionsFromJsonConfigFileImpl(path, options);
 }
 
 }  // namespace internal
@@ -158,7 +117,9 @@ App* App::Create(const AppOptions& options, const char* name) {  // NOLINT
   }
   LogDebug("Creating Firebase App %s for %s", name, kFirebaseVersionString);
   LogDebug("Validating semaphore creation.");
-  { firebase::Semaphore sem_test(0); }
+  {
+    firebase::Semaphore sem_test(0);
+  }
 
   AppOptions options_with_defaults = options;
   if (options_with_defaults.PopulateRequiredWithDefaults()) {

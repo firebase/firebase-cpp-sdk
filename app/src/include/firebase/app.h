@@ -317,6 +317,43 @@ class AppOptions {
   static AppOptions* LoadFromJsonConfig(const char* config,
                                         AppOptions* options = nullptr);
 
+#ifndef SWIG
+  /// @brief Load options from a Firebase configuration file on disk.
+  ///
+  /// Reads a Firebase configuration file from `config_file_path` (UTF-8
+  /// encoded on all platforms) and populates an AppOptions instance:
+  /// - JSON (`google-services.json` / `google-services-desktop.json`) is
+  ///   supported on all platforms (Android, iOS, tvOS, Linux, macOS, Windows).
+  /// - Apple Property List (`GoogleService-Info.plist`, XML or binary) is
+  ///   supported on Apple platforms (iOS, tvOS, macOS).
+  ///
+  /// When a JSON configuration lists multiple entries in `client`, this method
+  /// selects the first client containing
+  /// `client_info.android_client_info.package_name` and logs a warning naming
+  /// the selected package.
+  ///
+  /// Passing the loaded options to `App::Create(options)` invokes
+  /// `PopulateRequiredWithDefaults()`, which fills any empty `app_id`,
+  /// `api_key`, or `project_id` from the platform's default configuration file.
+  /// Ensure your target config file specifies all three fields to avoid mixing
+  /// values from the default project.
+  ///
+  /// @param[in] config_file_path Null-terminated UTF-8 filesystem path to the
+  /// configuration file. Relative paths are resolved against the process
+  /// current working directory. On Android, this must be a regular filesystem
+  /// path (not an APK asset path); callers bundling configs as APK assets
+  /// should read them with AAssetManager and call LoadFromJsonConfig().
+  /// @param[out] options Optional: If non-null, completely replaced with the
+  /// loaded options on success, and left unmodified on failure.
+  ///
+  /// @returns Pointer to the populated AppOptions instance on success (equal to
+  /// `options` if non-null, or a newly heap-allocated AppOptions owned by the
+  /// caller if `options` is null). Returns `nullptr` on failure and logs an
+  /// error.
+  static AppOptions* LoadFromConfigFile(const char* config_file_path,
+                                        AppOptions* options = nullptr);
+#endif  // !defined(SWIG)
+
 #if INTERNAL_EXPERIMENTAL
   /// @brief Determine whether the specified options match this set of options.
   ///

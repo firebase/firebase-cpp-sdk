@@ -615,6 +615,14 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General: Added `AppOptions::LoadFromConfigFile()` to load Firebase
+      configuration from a JSON file (`google-services.json`) on all platforms
+      or a property list (`GoogleService-Info.plist`) on Apple platforms, and
+      hardened `AppOptions::LoadFromJsonConfig()` to parse strictly as JSON,
+      validate required fields, and leave caller-provided options unmodified on
+      failure.
+      ([#114](https://github.com/firebase/firebase-cpp-sdk/issues/114),
+      [#57](https://github.com/firebase/firebase-cpp-sdk/issues/57))
     - General (Desktop): Added support for building on Linux for aarch64 and
       32-bit ARM, which previously stopped at "Unknown Linux architecture".
       ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))

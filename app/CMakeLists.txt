@@ -143,6 +143,7 @@ set(app_android_SRCS
     src/uuid.cc)
 set(app_ios_SRCS
     src/app_ios.mm
+    src/app_options_apple.mm
     src/util_apple.mm
     src/util_ios.mm
     src/uuid_ios_darwin.mm)
@@ -195,6 +196,7 @@ else()
   elseif(APPLE)
     set(app_desktop_extra_SRCS
         src/secure/user_secure_darwin_internal.mm
+        src/app_options_apple.mm
         src/filesystem_apple.mm
         src/locale_apple.mm
         src/uuid_ios_darwin.mm
@@ -240,6 +242,7 @@ set(internal_HDRS
 
 set(utility_common_HDRS
     src/app_common.h
+    src/app_options_internal.h
     src/assert.h
     src/callback.h
     src/cleanup_notifier.h
@@ -392,6 +395,10 @@ elseif(IOS)
 else()
   target_link_libraries(firebase_app
     PRIVATE zlibstatic)
+  if(APPLE)
+    target_link_libraries(firebase_app
+      PRIVATE "-framework Foundation")
+  endif()
 endif()
 
 if (NOT ANDROID AND NOT IOS)
