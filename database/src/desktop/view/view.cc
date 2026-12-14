@@ -109,7 +109,7 @@ const Variant* View::GetCompleteServerCache(const Path& path) const {
 }
 
 void View::AddEventRegistration(
-    std::unique_ptr<EventRegistration> registration) {
+    std::shared_ptr<EventRegistration> registration) {
   event_registrations_.emplace_back(std::move(registration));
 }
 
@@ -125,7 +125,7 @@ std::vector<Event> View::RemoveEventRegistration(void* listener_ptr,
     Path path(query_spec_.path);
     for (auto iter = event_registrations_.begin();
          iter != event_registrations_.end(); ++iter) {
-      std::unique_ptr<EventRegistration>& event_registration = *iter;
+      std::shared_ptr<EventRegistration>& event_registration = *iter;
       cancel_events.push_back(
           Event(std::move(event_registration), cancel_error, path));
     }
@@ -137,7 +137,7 @@ std::vector<Event> View::RemoveEventRegistration(void* listener_ptr,
     // If a specific listener is being removed, just find remove the one.
     for (auto iter = event_registrations_.begin();
          iter != event_registrations_.end(); ++iter) {
-      std::unique_ptr<EventRegistration>& event_registration = *iter;
+      std::shared_ptr<EventRegistration>& event_registration = *iter;
       if (event_registration->MatchesListener(listener_ptr)) {
         event_registrations_.erase(iter);
         break;
@@ -148,6 +148,20 @@ std::vector<Event> View::RemoveEventRegistration(void* listener_ptr,
     event_registrations_.clear();
   }
   return std::vector<Event>();
+}
+
+bool View::RemoveEventRegistrationByInstance(const EventRegistration* target) {
+  if (target == nullptr) {
+    return false;
+  }
+  for (auto iter = event_registrations_.begin();
+       iter != event_registrations_.end(); ++iter) {
+    if (iter->get() == target) {
+      event_registrations_.erase(iter);
+      return true;
+    }
+  }
+  return false;
 }
 
 std::vector<Event> View::ApplyOperation(
@@ -178,7 +192,8 @@ std::vector<Event> View::ApplyOperation(
                         view_cache_.local_snap().indexed_variant(), nullptr);
 }
 
-std::vector<Event> View::GetInitialEvents(EventRegistration* registration) {
+std::vector<Event> View::GetInitialEvents(
+    const std::shared_ptr<EventRegistration>& registration) {
   const CacheNode& local_snap = view_cache_.local_snap();
   std::vector<Change> initial_changes;
   for (auto& child : local_snap.indexed_variant().index()) {
@@ -192,34 +207,20 @@ std::vector<Event> View::GetInitialEvents(EventRegistration* registration) {
                         registration);
 }
 
-std::vector<Event> View::GenerateEvents(const std::vector<Change>& changes,
-                                        const IndexedVariant& event_cache,
-                                        EventRegistration* registration) {
+std::vector<Event> View::GenerateEvents(
+    const std::vector<Change>& changes, const IndexedVariant& event_cache,
+    const std::shared_ptr<EventRegistration>& registration) {
   // If we have a single event registration, we generate the events for just
   // that registration. If the registration is null, we instead use all the
   // registrations on this view.
-  //
-  // In the case where we're passing along a single registration, we have to
-  // manually set up a temporary vector to hold the registration, making sure to
-  // release it at the end without deallocating it.
-  std::vector<std::unique_ptr<EventRegistration>> temp_registrations;
   if (registration) {
-    temp_registrations.emplace_back(registration);
+    std::vector<std::shared_ptr<EventRegistration>> single_registration{
+        registration};
+    return GenerateEventsForChanges(query_spec_, changes, event_cache,
+                                    single_registration);
   }
-
-  // Decide if we're using the individual registration that was passed in, or
-  // the entire list of registrations.
-  std::vector<std::unique_ptr<EventRegistration>>& registrations =
-      registration ? temp_registrations : event_registrations_;
-
-  std::vector<Event> results = GenerateEventsForChanges(
-      query_spec_, changes, event_cache, registrations);
-
-  // Clean up the temporary vector we filled in initially.
-  for (auto& temp_registration : temp_registrations) {
-    temp_registration.release();
-  }
-  return results;
+  return GenerateEventsForChanges(query_spec_, changes, event_cache,
+                                  event_registrations_);
 }
 
 }  // namespace internal

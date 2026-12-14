@@ -19,12 +19,11 @@
 #include <string>
 #include <utility>
 
-#include "app/src/callback.h"
+#include "app/src/assert.h"
 #include "app/src/filesystem.h"
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
-#include "app/src/no_destructor.h"
 #include "app/src/scheduler.h"
 #include "app/src/variant_util.h"
 #include "database/src/desktop/connection/persistent_connection.h"
@@ -32,7 +31,6 @@
 #include "database/src/desktop/core/info_listen_provider.h"
 #include "database/src/desktop/core/server_values.h"
 #include "database/src/desktop/core/tag.h"
-#include "database/src/desktop/core/value_event_registration.h"
 #include "database/src/desktop/core/web_socket_listen_provider.h"
 #include "database/src/desktop/core/write_tree.h"
 #include "database/src/desktop/database_desktop.h"
@@ -49,17 +47,8 @@
 
 namespace firebase {
 
-using callback::NewCallback;
-
 namespace database {
 namespace internal {
-
-static Mutex& SchedulerMutex() {
-  static NoDestructor<Mutex> scheduler_mutex;
-  return *scheduler_mutex;
-}
-static int g_scheduler_ref_count = 0;
-scheduler::Scheduler* Repo::s_scheduler_;
 
 // Transaction Response class to pass to PersistentConnection.
 // This is used to capture all the data to use when ResponseCallback is
@@ -89,19 +78,59 @@ class TransactionResponse : public connection::Response {
   std::vector<TransactionDataPtr> queue_;
 };
 
+class TransactionEventRegistration : public EventRegistration {
+ public:
+  TransactionEventRegistration(DatabaseInternal* database,
+                               const QuerySpec& query_spec)
+      : EventRegistration(query_spec), database_(database) {}
+
+  ListenerKind listener_kind() const override {
+    return ListenerKind::kInternal;
+  }
+  const void* listener_key() const override { return nullptr; }
+  bool RespondsTo(EventType event_type) override {
+    return event_type == kEventTypeValue;
+  }
+  Event GenerateEvent(const Change& change,
+                      const QuerySpec& query_spec) override {
+    return Event(kEventTypeValue, SelfSharedPtr(),
+                 DataSnapshotInternal(
+                     database_, change.indexed_variant.variant(),
+                     QuerySpec(query_spec.path.GetChild(change.child_key),
+                               change.indexed_variant.query_params())));
+  }
+  void FireEvent(const Event& event) override { (void)event; }
+  void FireCancelEvent(Error error) override { (void)error; }
+  bool MatchesListener(const void* listener_ptr) const override {
+    return static_cast<const void*>(this) == listener_ptr;
+  }
+
+ private:
+  DatabaseInternal* database_;
+};
+
 Repo::Repo(App* app, DatabaseInternal* database, const char* url,
-           Logger* logger, bool persistence_enabled)
+           Logger* logger, bool persistence_enabled, std::string api_client)
     : database_(database),
+      on_disconnect_(),
+      scheduler_(std::make_unique<scheduler::Scheduler>()),
       host_info_(),
+      url_(),
       persistence_enabled_(persistence_enabled),
+      api_client_(std::move(api_client)),
       connection_(),
+      info_sync_tree_(),
+      server_sync_tree_(),
+      info_data_(),
       server_time_offset_(0),
       next_write_id_(0),
+      transaction_queue_tree_(),
       safe_this_(this),
       logger_(logger) {
   ParseUrl parser;
   if (parser.Parse(url) != ParseUrl::kParseOk) {
     logger_->LogError("Database Url is not valid: %s", url);
+    safe_this_.ClearReference();
     return;
   }
 
@@ -109,51 +138,73 @@ Repo::Repo(App* app, DatabaseInternal* database, const char* url,
                                     parser.secure);
   url_ = host_info_.ToString();
 
-  {
-    MutexLock lock(SchedulerMutex());
-    g_scheduler_ref_count++;
-    if (s_scheduler_ == nullptr) s_scheduler_ = new scheduler::Scheduler();
-  }
+  initialized_.store(true, std::memory_order_release);
 
-  connection_.reset(new connection::PersistentConnection(
-      app, host_info_, this, s_scheduler_, logger_));
+  connection_ = std::make_unique<connection::PersistentConnection>(
+      app, host_info_, this, scheduler_.get(), logger_, api_client_);
   // Kick off any expensive additional initialization
-  s_scheduler_->Schedule(NewCallback(
-      [](ThisRef ref) {
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->DeferredInitialization();
-        }
-      },
-      safe_this_));
+  scheduler_->Schedule([ref = safe_this_]() mutable {
+    ThisRefLock lock(&ref);
+    Repo* repo = lock.GetReference();
+    if (repo != nullptr) {
+      const std::thread::id tid = std::this_thread::get_id();
+      repo->scheduler_thread_id_.store(tid, std::memory_order_release);
+      repo->database_->set_scheduler_thread_id(tid);
+      repo->DeferredInitialization();
+    }
+  });
 
   // Schedule the connection to initialize after the SyncTree is set up.
   connection_->ScheduleInitialize();
 }
 
-Repo::~Repo() {
-  // Terminate the connection immediately to prevent messages from arriving
-  // while the SyncTree is being torn down.
+Repo::~Repo() { Shutdown(); }
+
+void Repo::Shutdown() {
+  FIREBASE_ASSERT_MESSAGE(
+      scheduler_thread_id_.load(std::memory_order_acquire) !=
+          std::this_thread::get_id(),
+      "Database cannot be deleted from inside a Realtime Database listener or "
+      "Future completion callback.");
+  if (shutdown_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  const bool was_initialized =
+      initialized_.exchange(false, std::memory_order_acq_rel);
+
+  // Clear safe_this_ first so in-flight Repo::ThisRefLock holders finish and
+  // subsequent scheduled tasks become no-ops.
   safe_this_.ClearReference();
-  connection_.reset(nullptr);
-  {
-    MutexLock lock(SchedulerMutex());
-    if (g_scheduler_ref_count) g_scheduler_ref_count--;
-    if (g_scheduler_ref_count == 0) {
-      delete s_scheduler_;
-      s_scheduler_ = nullptr;
-    }
+
+  // Terminate the connection and join the WebSocket I/O thread.
+  connection_.reset();
+
+  // Cancel queued tasks, join the dedicated scheduler thread, and destroy
+  // request_queue_ while FutureManager is still alive.
+  scheduler_.reset();
+  scheduler_thread_id_.store(std::thread::id{}, std::memory_order_release);
+  database_->set_scheduler_thread_id(std::thread::id{});
+
+  if (was_initialized) {
+    // Remove the App Check token listener.
+    auto callback = reinterpret_cast<void*>(OnAppCheckTokenChanged);
+    database_->GetApp()->function_registry()->CallFunction(
+        ::firebase::internal::FnAppCheckRemoveListener, database_->GetApp(),
+        callback, this);
   }
 
-  // Remove the App Check token listener
-  auto callback = reinterpret_cast<void*>(OnAppCheckTokenChanged);
-  database_->GetApp()->function_registry()->CallFunction(
-      ::firebase::internal::FnAppCheckRemoveListener, database_->GetApp(),
-      callback, this);
+  // Tear down SyncTrees (closing LevelDB and dropping SyncTree
+  // EventRegistrations) and clear transaction queues.
+  server_sync_tree_.reset();
+  info_sync_tree_.reset();
+  transaction_queue_tree_ = Tree<std::vector<TransactionDataPtr>>();
 }
 
 void Repo::AddEventCallback(
-    std::unique_ptr<EventRegistration> event_registration) {
+    std::shared_ptr<EventRegistration> event_registration) {
+  if (!event_registration || event_registration->IsRemoved()) {
+    return;
+  }
   std::vector<Event> events;
   if (StringStartsWith(event_registration->query_spec().path.str(), kDotInfo)) {
     events =
@@ -165,26 +216,35 @@ void Repo::AddEventCallback(
   PostEvents(events);
 }
 
-void Repo::RemoveEventCallback(void* listener_ptr,
-                               const QuerySpec& query_spec) {
-  std::vector<Event> events;
-  if (StringStartsWith(query_spec.path.str(), kDotInfo)) {
-    events = info_sync_tree_->RemoveEventRegistration(query_spec, listener_ptr,
-                                                      kErrorNone);
-  } else {
-    events = server_sync_tree_->RemoveEventRegistration(
-        query_spec, listener_ptr, kErrorNone);
+void Repo::RemoveEventCallback(
+    const std::shared_ptr<EventRegistration>& event_registration) {
+  if (!event_registration) {
+    return;
   }
-  PostEvents(events);
+  if (StringStartsWith(event_registration->query_spec().path.str(), kDotInfo)) {
+    info_sync_tree_->RemoveEventRegistrationByInstance(
+        event_registration.get());
+  } else {
+    server_sync_tree_->RemoveEventRegistrationByInstance(
+        event_registration.get());
+  }
+}
+
+void Repo::RemoveEventCallbacks(
+    std::vector<std::shared_ptr<EventRegistration>> event_registrations) {
+  for (const auto& event_registration : event_registrations) {
+    RemoveEventCallback(event_registration);
+  }
 }
 
 class OnDisconnectResponse : public connection::Response {
  public:
-  OnDisconnectResponse(Repo* repo, const SafeFutureHandle<void>& handle,
+  OnDisconnectResponse(Repo::ThisRef repo_ref,
+                       const SafeFutureHandle<void>& handle,
                        ReferenceCountedFutureImpl* ref_future, const Path& path,
                        const Variant& data, ResponseCallback callback)
       : connection::Response(callback),
-        repo_(repo),
+        repo_ref_(std::move(repo_ref)),
         handle_(handle),
         ref_future_(ref_future),
         path_(path),
@@ -200,12 +260,12 @@ class OnDisconnectResponse : public connection::Response {
     }
   }
 
-  Repo* repo() const { return repo_; }
+  Repo::ThisRef& repo_ref() { return repo_ref_; }
   const Path& path() const { return path_; }
   const Variant& data() const { return data_; }
 
  private:
-  Repo* repo_;
+  Repo::ThisRef repo_ref_;
   SafeFutureHandle<void> handle_;
   ReferenceCountedFutureImpl* ref_future_;
   Path path_;
@@ -216,76 +276,87 @@ void Repo::OnDisconnectSetValue(const SafeFutureHandle<void>& handle,
                                 ReferenceCountedFutureImpl* ref_future,
                                 const Path& path, const Variant& data) {
   connection::ResponsePtr response = std::make_shared<OnDisconnectResponse>(
-      this, handle, ref_future, path, data,
+      safe_this_, handle, ref_future, path, data,
       [](const connection::ResponsePtr& ptr) {
         OnDisconnectResponse* response =
             static_cast<OnDisconnectResponse*>(ptr.get());
         assert(response);
+        Repo::ThisRefLock lock(&response->repo_ref());
+        Repo* repo = lock.GetReference();
+        if (repo == nullptr) {
+          return;
+        }
         if (!response->HasError()) {
-          response->repo()->on_disconnect_.Remember(response->path(),
-                                                    response->data());
+          repo->on_disconnect_.Remember(response->path(), response->data());
         }
         response->MarkComplete();
       });
 
-  Repo::scheduler().Schedule(NewCallback(
-      [](ThisRef ref, connection::ResponsePtr ptr) {
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          OnDisconnectResponse* response =
-              static_cast<OnDisconnectResponse*>(ptr.get());
-          assert(response);
-          lock.GetReference()->connection()->OnDisconnectPut(
-              response->path(), response->data(), ptr);
-        }
-      },
-      safe_this_, response));
+  scheduler_->Schedule([ref = safe_this_, ptr = std::move(response)]() mutable {
+    ThisRefLock lock(&ref);
+    Repo* repo = lock.GetReference();
+    if (repo != nullptr) {
+      OnDisconnectResponse* response =
+          static_cast<OnDisconnectResponse*>(ptr.get());
+      assert(response);
+      repo->connection()->OnDisconnectPut(response->path(), response->data(),
+                                          ptr);
+    }
+  });
 }
 
 void Repo::OnDisconnectCancel(const SafeFutureHandle<void>& handle,
                               ReferenceCountedFutureImpl* ref_future,
                               const Path& path) {
   connection::ResponsePtr response = std::make_shared<OnDisconnectResponse>(
-      this, handle, ref_future, path, Variant::Null(),
+      safe_this_, handle, ref_future, path, Variant::Null(),
       [](const connection::ResponsePtr& ptr) {
         OnDisconnectResponse* response =
             static_cast<OnDisconnectResponse*>(ptr.get());
         assert(response);
+        Repo::ThisRefLock lock(&response->repo_ref());
+        Repo* repo = lock.GetReference();
+        if (repo == nullptr) {
+          return;
+        }
         if (!response->HasError()) {
-          response->repo()->on_disconnect_.Forget(response->path());
+          repo->on_disconnect_.Forget(response->path());
         }
         response->MarkComplete();
       });
 
-  Repo::scheduler().Schedule(NewCallback(
-      [](ThisRef ref, connection::ResponsePtr ptr) {
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          OnDisconnectResponse* response =
-              static_cast<OnDisconnectResponse*>(ptr.get());
-          assert(response);
-          lock.GetReference()->connection()->OnDisconnectCancel(
-              response->path(), ptr);
-        }
-      },
-      safe_this_, response));
+  scheduler_->Schedule([ref = safe_this_, ptr = std::move(response)]() mutable {
+    ThisRefLock lock(&ref);
+    Repo* repo = lock.GetReference();
+    if (repo != nullptr) {
+      OnDisconnectResponse* response =
+          static_cast<OnDisconnectResponse*>(ptr.get());
+      assert(response);
+      repo->connection()->OnDisconnectCancel(response->path(), ptr);
+    }
+  });
 }
 
 void Repo::OnDisconnectUpdate(const SafeFutureHandle<void>& handle,
                               ReferenceCountedFutureImpl* ref_future,
                               const Path& path, const Variant& data) {
   connection::ResponsePtr response = std::make_shared<OnDisconnectResponse>(
-      this, handle, ref_future, path, data,
+      safe_this_, handle, ref_future, path, data,
       [](const connection::ResponsePtr& ptr) {
         OnDisconnectResponse* response =
             static_cast<OnDisconnectResponse*>(ptr.get());
         assert(response);
+        Repo::ThisRefLock lock(&response->repo_ref());
+        Repo* repo = lock.GetReference();
+        if (repo == nullptr) {
+          return;
+        }
         if (!response->HasError()) {
           if (response->data().is_map()) {
             for (const auto& kvp : response->data().map()) {
               const Variant& key = kvp.first;
               const Variant& value = kvp.second;
-              response->repo()->on_disconnect_.Remember(
+              repo->on_disconnect_.Remember(
                   response->path().GetChild(key.AsString().string_value()),
                   value);
             }
@@ -294,18 +365,17 @@ void Repo::OnDisconnectUpdate(const SafeFutureHandle<void>& handle,
         response->MarkComplete();
       });
 
-  Repo::scheduler().Schedule(NewCallback(
-      [](ThisRef ref, connection::ResponsePtr ptr) {
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          OnDisconnectResponse* response =
-              static_cast<OnDisconnectResponse*>(ptr.get());
-          assert(response);
-          lock.GetReference()->connection()->OnDisconnectMerge(
-              response->path(), response->data(), ptr);
-        }
-      },
-      safe_this_, response));
+  scheduler_->Schedule([ref = safe_this_, ptr = std::move(response)]() mutable {
+    ThisRefLock lock(&ref);
+    Repo* repo = lock.GetReference();
+    if (repo != nullptr) {
+      OnDisconnectResponse* response =
+          static_cast<OnDisconnectResponse*>(ptr.get());
+      assert(response);
+      repo->connection()->OnDisconnectMerge(response->path(), response->data(),
+                                            ptr);
+    }
+  });
 }
 
 void Repo::PurgeOutstandingWrites() {
@@ -367,12 +437,15 @@ void Repo::SetValue(const Path& path, const Variant& new_data_unresolved,
 
   connection_->Put(path, new_data_unresolved,
                    std::make_shared<SetValueResponse>(
-                       Repo::ThisRef(this), path, write_id, api, handle,
+                       safe_this_, path, write_id, api, handle,
                        [](const connection::ResponsePtr& ptr) {
                          auto* response =
                              static_cast<SetValueResponse*>(ptr.get());
                          Repo::ThisRefLock lock(&response->repo_ref());
                          Repo* repo = lock.GetReference();
+                         if (repo == nullptr) {
+                           return;
+                         }
                          repo->AckWriteAndRerunTransactions(
                              response->write_id(), response->path(),
                              response->GetErrorCode());
@@ -406,12 +479,15 @@ void Repo::UpdateChildren(const Path& path, const Variant& data,
 
   connection_->Merge(path, data,
                      std::make_shared<SetValueResponse>(
-                         Repo::ThisRef(this), path, write_id, api, handle,
+                         safe_this_, path, write_id, api, handle,
                          [](const connection::ResponsePtr& ptr) {
                            auto* response =
                                static_cast<SetValueResponse*>(ptr.get());
                            Repo::ThisRefLock lock(&response->repo_ref());
                            Repo* repo = lock.GetReference();
+                           if (repo == nullptr) {
+                             return;
+                           }
                            repo->AckWriteAndRerunTransactions(
                                response->write_id(), response->path(),
                                response->GetErrorCode());
@@ -557,10 +633,20 @@ void Repo::DeferredInitialization() {
 
 void Repo::PostEvents(const std::vector<Event>& events) {
   for (const Event& event : events) {
+    if (!event.event_registration) {
+      continue;
+    }
     if (event.type != kEventTypeError) {
       event.event_registration->SafelyFireEvent(event);
+      if (event.event_registration->IsRemoved()) {
+        database_->PruneDrainingRegistration(event.event_registration);
+      }
     } else {
+      bool inserted = database_->BeginServerCancel(event.event_registration);
       event.event_registration->SafelyFireCancelEvent(event.error);
+      if (inserted) {
+        database_->FinishServerCancel(event.event_registration);
+      }
     }
   }
 }
@@ -650,16 +736,6 @@ void Repo::SetKeepSynchronized(const QuerySpec& query_spec,
   server_sync_tree_->SetKeepSynchronized(query_spec, keep_synchronized);
 }
 
-class NoopListener : public ValueListener {
- public:
-  virtual ~NoopListener() {}
-  void OnValueChanged(const DataSnapshot& snapshot) { (void)snapshot; }
-  void OnCancelled(const Error& error, const char* error_message) {
-    (void)error;
-    (void)error_message;
-  }
-};
-
 void Repo::StartTransaction(const Path& path,
                             DoTransactionWithContext transaction_function,
                             void* context, void (*delete_context)(void*),
@@ -670,18 +746,14 @@ void Repo::StartTransaction(const Path& path,
   // Note: we can't do this asynchronously. To preserve event ordering, it has
   // to be done in this block.  This is ok, this block is guaranteed to be our
   // own event loop
-  DatabaseReferenceInternal* ref_impl =
-      new DatabaseReferenceInternal(database_, path);
-  DatabaseReference watch_ref(ref_impl);
-  std::unique_ptr<NoopListener> listener = std::make_unique<NoopListener>();
-  NoopListener* listener_ptr = listener.get();
   QuerySpec query_spec(path);
-  AddEventCallback(std::make_unique<ValueEventRegistration>(
-      database_, listener_ptr, query_spec));
+  auto registration =
+      std::make_shared<TransactionEventRegistration>(database_, query_spec);
+  AddEventCallback(registration);
 
   TransactionDataPtr transaction_data = std::make_shared<TransactionData>(
       handle, api, query_spec.path, transaction_function, context,
-      delete_context, trigger_local_events, std::move(listener));
+      delete_context, trigger_local_events, std::move(registration));
 
   // Run transaction initially.
   Variant current_state = GetLatestState(path);
@@ -700,7 +772,7 @@ void Repo::StartTransaction(const Path& path,
                                            kErrorWriteCanceled);
     // If there was an error, the listener must be removed to prevent calls to
     // it in case the listener is destroyed.
-    RemoveEventCallback(listener_ptr, query_spec);
+    RemoveEventCallback(transaction_data->event_registration);
   } else {
     // Mark as run and add to our queue.
     transaction_data->status = TransactionData::kStatusRun;
@@ -824,8 +896,7 @@ void Repo::AbortTransactionsAtNode(Tree<std::vector<TransactionDataPtr>>* node,
             transaction->status == TransactionData::kStatusRun,
             "Unexpected transaction status in abort");
         // We can abort this immediately.
-        RemoveEventCallback(transaction->outstanding_listener.get(),
-                            QuerySpec(transaction->path));
+        RemoveEventCallback(transaction->event_registration);
         if (reason == kErrorOverriddenBySet) {
           Extend(&events, server_sync_tree_->AckUserWrite(
                               transaction->current_write_id, kAckRevert,
@@ -980,8 +1051,7 @@ void Repo::HandleTransactionResponse(const connection::ResponsePtr& ptr) {
       transaction->ref_future->CompleteWithResult(transaction->future_handle,
                                                   kErrorNone, snapshot);
 
-      RemoveEventCallback(transaction->outstanding_listener.get(),
-                          QuerySpec(path));
+      RemoveEventCallback(transaction->event_registration);
     }
   } else {
     // Transactions are no longer sent. Update their status appropriately.
@@ -1108,9 +1178,6 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
 
     if (abort_transaction) {
       transaction->status = TransactionData::kStatusComplete;
-      DatabaseReferenceInternal* database_ref_impl =
-          new DatabaseReferenceInternal(database_, path);
-      DatabaseReference ref(database_ref_impl);
 
       futures_to_complete.push_back(FutureToComplete(
           transaction, abort_reason, transaction->current_input_snapshot));
@@ -1118,12 +1185,15 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
       // Removing a callback can trigger pruning which can muck with
       // merged_data/visible_data (as it prunes data). So defer removing the
       // callback until later.
-      Repo::scheduler().Schedule(NewCallback(
-          [](Repo* repo, TransactionDataPtr transaction) {
-            repo->RemoveEventCallback(transaction->outstanding_listener.get(),
-                                      QuerySpec(transaction->path));
-          },
-          this, transaction));
+      scheduler_->Schedule(
+          [ref = safe_this_,
+           registration = transaction->event_registration]() mutable {
+            ThisRefLock lock(&ref);
+            Repo* repo = lock.GetReference();
+            if (repo != nullptr) {
+              repo->RemoveEventCallback(registration);
+            }
+          });
     }
   }
   PruneCompletedTransactions(&transaction_queue_tree_);

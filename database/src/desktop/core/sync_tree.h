@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -72,7 +73,7 @@ class SyncTree {
   // to the sync tree. Also generate any initial that need to be sent to the
   // Listener based on the data already cached.
   virtual std::vector<Event> AddEventRegistration(
-      std::unique_ptr<EventRegistration> event_registration);
+      std::shared_ptr<EventRegistration> event_registration);
 
   // Listening is now complete at the location in the QuerySpec associated with
   // the given tag (which can be for a number of reasons, like losing read
@@ -135,6 +136,11 @@ class SyncTree {
   virtual std::vector<Event> RemoveEventRegistration(
       const QuerySpec& query_spec, void* listener_ptr, Error cancelError);
 
+  // Remove only the exact EventRegistration instance matching target from its
+  // view, updating persistence tracking and server listens if the view empties.
+  virtual void RemoveEventRegistrationByInstance(
+      const EventRegistration* target);
+
   // Calculate the complete local cache at the given path, ignoring the writes
   // with given WriteIds.
   virtual Optional<Variant> CalcCompleteEventCache(
@@ -146,6 +152,12 @@ class SyncTree {
   virtual void SetKeepSynchronized(const QuerySpec& query_spec, bool keep);
 
  private:
+  std::vector<Event> RemoveEventRegistrationInternal(
+      const QuerySpec& query_spec, Error cancel_error,
+      bool match_all_views_on_default,
+      const std::function<std::vector<Event>(
+          SyncPoint*, std::vector<QuerySpec>*)>& remove_from_sync_point);
+
   // For a given new listen, manage the de-duplication of outstanding
   // subscriptions.
   void SetupListener(const QuerySpec& query_spec);

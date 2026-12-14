@@ -17,9 +17,14 @@
 
 #include <stdint.h>
 
-#include <list>
+#include <atomic>
+#include <condition_variable>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "app/src/cleanup_notifier.h"
 #include "app/src/future_manager.h"
@@ -28,10 +33,10 @@
 #include "app/src/logger.h"
 #include "app/src/safe_reference.h"
 #include "app/src/scheduler.h"
-#include "database/src/common/listener.h"
 #include "database/src/common/query_spec.h"
 #include "database/src/desktop/connection/host_info.h"
 #include "database/src/desktop/connection/persistent_connection.h"
+#include "database/src/desktop/core/event_registration.h"
 #include "database/src/desktop/core/indexed_variant.h"
 #include "database/src/desktop/core/repo.h"
 #include "database/src/desktop/push_child_name_generator.h"
@@ -51,20 +56,37 @@ typedef int64_t WriteId;
 
 class SingleValueListener : public ValueListener {
  public:
-  SingleValueListener(DatabaseInternal* database, const QuerySpec& query_spec,
-                      ReferenceCountedFutureImpl* future,
+  SingleValueListener(ReferenceCountedFutureImpl* future,
                       SafeFutureHandle<DataSnapshot> handle);
-  // Unregister ourselves from the database.
   ~SingleValueListener() override;
   void OnValueChanged(const DataSnapshot& snapshot) override;
   void OnCancelled(const Error& error_code, const char* error_message) override;
-  const QuerySpec& query_spec() { return query_spec_; }
 
  private:
-  DatabaseInternal* database_;
-  QuerySpec query_spec_;
   ReferenceCountedFutureImpl* future_;
   SafeFutureHandle<DataSnapshot> handle_;
+};
+
+struct ActiveListenerRegistry {
+  struct DrainingEntry {
+    EventRegistration::ListenerKind kind;
+    QuerySpec query_spec;
+    const void* listener_ptr;
+    std::shared_ptr<EventRegistration> registration;
+  };
+
+  std::map<QuerySpec,
+           std::map<ValueListener*, std::shared_ptr<EventRegistration>>>
+      value_registrations;
+  std::map<QuerySpec,
+           std::map<ChildListener*, std::shared_ptr<EventRegistration>>>
+      child_registrations;
+
+  // Registrations removed or server-cancelled while any callback thread is
+  // still executing on them. Entries are erased by exact pointer identity
+  // (entry.registration.get() == reg.get()) only when
+  // !reg->HasAnyActiveCallback().
+  std::vector<DrainingEntry> draining;
 };
 
 // This is the desktop implementation of Database.
@@ -75,6 +97,29 @@ class DatabaseInternal {
   DatabaseInternal(App* app, const char* url);
 
   ~DatabaseInternal();
+
+  // Stops all background threads (WebSocket I/O and Repo scheduler), closes
+  // LevelDB, and clears active listener registrations. Idempotent.
+  void Shutdown();
+
+  bool is_shutting_down() const {
+    return shutting_down_.load(std::memory_order_acquire);
+  }
+
+  void set_owner_database(Database* owner) {
+    owner_database_.store(owner, std::memory_order_release);
+  }
+  Database* owner_database() const {
+    return owner_database_.load(std::memory_order_acquire);
+  }
+
+  void set_scheduler_thread_id(std::thread::id id) {
+    scheduler_thread_id_.store(id, std::memory_order_release);
+  }
+  bool IsOnRepoSchedulerThread() const {
+    return scheduler_thread_id_.load(std::memory_order_acquire) ==
+           std::this_thread::get_id();
+  }
 
   App* GetApp();
 
@@ -112,24 +157,25 @@ class DatabaseInternal {
   CleanupNotifier& cleanup() { return cleanup_; }
 
   bool RegisterValueListener(const QuerySpec& spec, ValueListener* listener,
-                             ValueListenerCleanupData cleanup_data);
-
-  bool UnregisterValueListener(const QuerySpec& spec, ValueListener* listener);
-
-  void UnregisterAllValueListeners(const QuerySpec& spec);
-
+                             std::shared_ptr<EventRegistration> registration);
   bool RegisterChildListener(const QuerySpec& spec, ChildListener* listener,
-                             ChildListenerCleanupData cleanup_data);
+                             std::shared_ptr<EventRegistration> registration);
 
-  bool UnregisterChildListener(const QuerySpec& spec, ChildListener* listener);
+  void RemoveValueListener(const QuerySpec& spec, ValueListener* listener);
+  void RemoveAllValueListeners(const QuerySpec& spec);
+  void RemoveChildListener(const QuerySpec& spec, ChildListener* listener);
+  void RemoveAllChildListeners(const QuerySpec& spec);
 
-  void UnregisterAllChildListeners(const QuerySpec& spec);
+  // Moves matching active user registration into draining before OnCancelled.
+  // Returns true iff an entry was inserted into draining.
+  bool BeginServerCancel(const std::shared_ptr<EventRegistration>& reg);
+  void FinishServerCancel(const std::shared_ptr<EventRegistration>& reg);
 
-  void AddEventRegistration(const QuerySpec& query_spec, void* listener_ptr,
-                            EventRegistration* event_registration);
+  // Erases draining entries matching reg.get() iff
+  // !reg->HasAnyActiveCallback().
+  void PruneDrainingRegistration(const std::shared_ptr<EventRegistration>& reg);
 
-  EventRegistration* ActiveEventRegistration(const QuerySpec& query_spec,
-                                             void* listener_ptr);
+  size_t DrainingRegistrationCountForTesting();
 
   PushChildNameGenerator& name_generator() { return name_generator_; }
 
@@ -142,33 +188,47 @@ class DatabaseInternal {
   // The url that was passed to the constructor.
   const std::string& constructor_url() const { return constructor_url_; }
 
-  Repo* repo() { return repo_.get(); }
-
-  Mutex* listener_mutex() { return &listener_mutex_; }
+  Repo* repo() {
+    std::lock_guard<std::mutex> lock(repo_mutex_);
+    return repo_.get();
+  }
 
   Logger* logger() { return &logger_; }
 
  private:
   void EnsureRepo();
 
+  template <typename ListenerT>
+  void RemoveSingleListener(
+      std::map<QuerySpec,
+               std::map<ListenerT*, std::shared_ptr<EventRegistration>>>&
+          registrations_map,
+      EventRegistration::ListenerKind kind, const QuerySpec& spec,
+      ListenerT* listener);
+
+  template <typename ListenerT>
+  void RemoveAllListeners(
+      std::map<QuerySpec,
+               std::map<ListenerT*, std::shared_ptr<EventRegistration>>>&
+          registrations_map,
+      EventRegistration::ListenerKind kind, const QuerySpec& spec);
+
   App* app_;
+  std::atomic<Database*> owner_database_{nullptr};
+  std::atomic<bool> shutting_down_{false};
+  std::atomic<std::thread::id> scheduler_thread_id_{};
 
-  ListenerCollection<ValueListener> value_listeners_by_query_;
-  ListenerCollection<ChildListener> child_listeners_by_query_;
+  // Destroyed LAST: DataSnapshots inside FutureManager backings unregister
+  // from cleanup_ during ~FutureManager().
+  CleanupNotifier cleanup_;
 
-  std::map<ValueListener*, ValueListenerCleanupData>
-      cleanup_value_listener_lookup_;
-  std::map<ChildListener*, ChildListenerCleanupData>
-      cleanup_child_listener_lookup_;
-
-  std::map<QuerySpec, std::map<void*, std::vector<EventRegistration*>>>
-      event_registration_lookup_;
-
-  Mutex listener_mutex_;
-
+  // Destroyed AFTER listener_registry_ and repo_: all SingleValueListeners,
+  // TransactionData, OnDisconnectResponses, and queued SafeFutureHandles are
+  // destroyed while FutureManager is still alive.
   FutureManager future_manager_;
 
-  CleanupNotifier cleanup_;
+  Mutex listener_mutex_;
+  ActiveListenerRegistry listener_registry_;
 
   // Needed to generate names that are guarenteed to be unique.
   PushChildNameGenerator name_generator_;
@@ -179,13 +239,18 @@ class DatabaseInternal {
   // We keep it so that we can find the database in our cache.
   std::string constructor_url_;
 
+  std::string api_client_;
+
   bool persistence_enabled_ = false;
 
   // The logger for this instance of the database.
   Logger logger_;
 
-  Mutex repo_mutex_;
-  // The local copy of the repository, for offline support and local caching.
+  std::mutex repo_mutex_;
+  std::condition_variable repo_cv_;
+  bool repo_initializing_ = false;
+  // Destroyed FIRST via Shutdown(): stops WebSocket, joins scheduler, closes
+  // LevelDB, and drops SyncTree references while future_manager_ is alive.
   std::unique_ptr<Repo> repo_;
 };
 

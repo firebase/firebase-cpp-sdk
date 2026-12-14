@@ -65,7 +65,7 @@ class SyncPoint {
 
   // Add an event callback for the specified query.
   std::vector<Event> AddEventRegistration(
-      std::unique_ptr<EventRegistration> event_registration,
+      std::shared_ptr<EventRegistration> event_registration,
       const WriteTreeRef& writes_cache, const CacheNode& server_cache,
       PersistenceManagerInterface* persistence_manager);
 
@@ -82,6 +82,11 @@ class SyncPoint {
   std::vector<Event> RemoveEventRegistration(
       const QuerySpec& query_spec, void* listener_ptr, Error cancel_error,
       std::vector<QuerySpec>* out_removed);
+
+  // Looks up views_.find(target->query_spec().params) directly and prunes the
+  // view if empty, updating out_removed identically to RemoveEventRegistration.
+  void RemoveEventRegistrationByInstance(const EventRegistration* target,
+                                         std::vector<QuerySpec>* out_removed);
 
   // Return the list of views that have and incomplete (i.e. filtered) view of
   // the data.
@@ -112,6 +117,15 @@ class SyncPoint {
       View* view, const Operation& operation, const WriteTreeRef& writes,
       const Variant* opt_complete_server_cache,
       PersistenceManagerInterface* persistence_manager);
+
+  // Shared empty-view pruning and complete-view tracking helpers used by both
+  // RemoveEventRegistration and RemoveEventRegistrationByInstance.
+  std::map<QueryParams, View>::iterator PruneViewIfEmpty(
+      std::map<QueryParams, View>::iterator view_it,
+      std::vector<QuerySpec>* out_removed);
+  void RecordLostCompleteView(bool had_complete_view,
+                              const QuerySpec& query_spec,
+                              std::vector<QuerySpec>* out_removed);
 
   // The Views being tracked at this location in the tree, stored as a map where
   // the key is a QueryParams and the value is the View for that query.

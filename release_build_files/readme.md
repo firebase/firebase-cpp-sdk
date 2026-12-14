@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Database (Desktop): Fixed heap-use-after-free, listener-removal races,
+      leaked `FutureManager` slots, and teardown deadlocks when removing
+      `ValueListener`/`ChildListener` instances or destroying
+      `DatabaseReference`, `Query`, `Database`, or `App` objects while
+      callbacks or operations are in flight.
+      ([#1673](https://github.com/firebase/firebase-cpp-sdk/issues/1673))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

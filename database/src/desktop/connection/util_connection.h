@@ -33,7 +33,8 @@ namespace connection {
 std::unique_ptr<WebSocketClientInterface> CreateWebSocketClient(
     const HostInfo& info, WebSocketClientEventHandler* delegate,
     const char* opt_last_session_id, Logger* logger,
-    scheduler::Scheduler* scheduler, const std::string& app_check_token);
+    scheduler::Scheduler* scheduler, const std::string& app_check_token,
+    const std::string& api_client = "");
 
 }  // namespace connection
 }  // namespace internal

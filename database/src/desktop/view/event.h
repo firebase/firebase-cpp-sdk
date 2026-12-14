@@ -42,41 +42,38 @@ struct Event {
         error(),
         path() {}
 
-  Event(EventType _type, EventRegistration* _event_registration,
+  Event(EventType _type, std::shared_ptr<EventRegistration> _event_registration,
         const DataSnapshotInternal& _snapshot)
       : type(_type),
-        event_registration(_event_registration),
+        event_registration(std::move(_event_registration)),
         snapshot(_snapshot),
         prev_name(),
         error(kErrorNone),
         path() {}
 
-  Event(EventType _type, EventRegistration* _event_registration,
+  Event(EventType _type, std::shared_ptr<EventRegistration> _event_registration,
         const DataSnapshotInternal& _snapshot, const std::string& _prev_name)
       : type(_type),
-        event_registration(_event_registration),
+        event_registration(std::move(_event_registration)),
         snapshot(_snapshot),
         prev_name(_prev_name),
         error(kErrorNone),
         path() {}
 
-  Event(std::unique_ptr<EventRegistration> _event_registration, Error _error,
+  Event(std::shared_ptr<EventRegistration> _event_registration, Error _error,
         const Path& _path)
       : type(kEventTypeError),
-        event_registration(_event_registration.get()),
+        event_registration(std::move(_event_registration)),
         snapshot(),
         prev_name(),
         error(_error),
-        path(_path),
-        event_registration_ownership_ptr() {
-    event_registration_ownership_ptr = std::move(_event_registration);
-  }
+        path(_path) {}
 
   // The type of the event.
   EventType type;
 
   // The event registration that this event is associated with.
-  EventRegistration* event_registration;
+  std::shared_ptr<EventRegistration> event_registration;
 
   // The snapshot that should be fed to the event registration.
   Optional<DataSnapshotInternal> snapshot;
@@ -89,15 +86,6 @@ struct Event {
 
   // The path associated with this error.
   Path path;
-
-  // If the Event is a cancel event, the event registration is removed from the
-  // View it is attached to. Since they are stored in std::shared_ptrs, they are
-  // only deallocated when all references are gone.
-  //
-  // This field is not used to access any data, it's only used to take
-  // ownership. To keep the code streamlined, any time the pointer is needed,
-  // owned or not, it will go through the event_registration field above.
-  std::shared_ptr<EventRegistration> event_registration_ownership_ptr;
 };
 
 inline bool operator==(const Event& lhs, const Event& rhs) {

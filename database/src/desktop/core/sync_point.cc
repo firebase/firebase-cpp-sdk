@@ -74,7 +74,7 @@ std::vector<Event> SyncPoint::ApplyOperation(
 }
 
 std::vector<Event> SyncPoint::AddEventRegistration(
-    std::unique_ptr<EventRegistration> event_registration,
+    std::shared_ptr<EventRegistration> event_registration,
     const WriteTreeRef& writes_cache, const CacheNode& server_cache,
     PersistenceManagerInterface* persistence_manager) {
   const QuerySpec& query_spec = event_registration->query_spec();
@@ -112,9 +112,31 @@ std::vector<Event> SyncPoint::AddEventRegistration(
   }
 
   // The view is guaranteed to exist now.
-  std::vector<Event> results = view->GetInitialEvents(event_registration.get());
+  std::vector<Event> results = view->GetInitialEvents(event_registration);
   view->AddEventRegistration(std::move(event_registration));
   return results;
+}
+
+std::map<QueryParams, View>::iterator SyncPoint::PruneViewIfEmpty(
+    std::map<QueryParams, View>::iterator view_it,
+    std::vector<QuerySpec>* out_removed) {
+  if (view_it->second.IsEmpty()) {
+    // We'll deal with complete views later.
+    if (!QuerySpecLoadsAllData(view_it->second.query_spec())) {
+      out_removed->push_back(view_it->second.query_spec());
+    }
+    return views_.erase(view_it);
+  }
+  return ++view_it;
+}
+
+void SyncPoint::RecordLostCompleteView(bool had_complete_view,
+                                       const QuerySpec& query_spec,
+                                       std::vector<QuerySpec>* out_removed) {
+  if (had_complete_view && !HasCompleteView()) {
+    // We removed our last complete view.
+    out_removed->push_back(MakeDefaultQuerySpec(query_spec));
+  }
 }
 
 std::vector<Event> SyncPoint::RemoveEventRegistration(
@@ -128,37 +150,35 @@ std::vector<Event> SyncPoint::RemoveEventRegistration(
       View& view = iter->second;
       Extend(&cancel_events,
              view.RemoveEventRegistration(listener_ptr, cancel_error));
-      if (view.IsEmpty()) {
-        // We'll deal with complete views later.
-        if (!QuerySpecLoadsAllData(view.query_spec())) {
-          out_removed->push_back(view.query_spec());
-        }
-        iter = views_.erase(iter);
-      } else {
-        ++iter;
-      }
+      iter = PruneViewIfEmpty(iter, out_removed);
     }
   } else {
     // Remove the callback from the specific view.
-    View* view = MapGet(&views_, query_spec.params);
-    if (view) {
-      Extend(&cancel_events,
-             view->RemoveEventRegistration(listener_ptr, cancel_error));
-      if (view->IsEmpty()) {
-        // We'll deal with complete views later.
-        if (!QuerySpecLoadsAllData(query_spec)) {
-          out_removed->push_back(query_spec);
-        }
-        views_.erase(query_spec.params);
-      }
+    auto view_it = views_.find(query_spec.params);
+    if (view_it != views_.end()) {
+      Extend(&cancel_events, view_it->second.RemoveEventRegistration(
+                                 listener_ptr, cancel_error));
+      PruneViewIfEmpty(view_it, out_removed);
     }
   }
 
-  if (had_complete_view && !HasCompleteView()) {
-    // We removed our last complete view.
-    out_removed->push_back(MakeDefaultQuerySpec(query_spec));
-  }
+  RecordLostCompleteView(had_complete_view, query_spec, out_removed);
   return cancel_events;
+}
+
+void SyncPoint::RemoveEventRegistrationByInstance(
+    const EventRegistration* target, std::vector<QuerySpec>* out_removed) {
+  if (target == nullptr) {
+    return;
+  }
+  const QuerySpec query_spec = target->query_spec();
+  bool had_complete_view = HasCompleteView();
+  auto view_it = views_.find(query_spec.params);
+  if (view_it != views_.end() &&
+      view_it->second.RemoveEventRegistrationByInstance(target)) {
+    PruneViewIfEmpty(view_it, out_removed);
+  }
+  RecordLostCompleteView(had_complete_view, query_spec, out_removed);
 }
 
 std::vector<const View*> SyncPoint::GetIncompleteQueryViews() const {

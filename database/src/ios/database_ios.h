@@ -60,6 +60,12 @@ class DatabaseInternal {
 
   ~DatabaseInternal();
 
+  void Shutdown() {}
+
+  void set_owner_database(Database* _Nullable) {}
+
+  bool IsOnRepoSchedulerThread() const { return false; }
+
   // Get the firebase::App that this Database was created with.
   App* GetApp();
 

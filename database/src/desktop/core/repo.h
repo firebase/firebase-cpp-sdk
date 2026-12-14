@@ -17,7 +17,10 @@
 
 #include <stdint.h>
 
+#include <atomic>
 #include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "app/src/include/firebase/variant.h"
@@ -48,15 +51,27 @@ class Repo : public connection::PersistentConnectionEventHandler {
   typedef firebase::internal::SafeReferenceLock<Repo> ThisRefLock;
 
   Repo(App* app, DatabaseInternal* database, const char* url, Logger* logger,
-       bool persistence_enabled);
+       bool persistence_enabled, std::string api_client = "");
 
   ~Repo() override;
 
   connection::PersistentConnection* connection() { return connection_.get(); }
 
-  void AddEventCallback(std::unique_ptr<EventRegistration> event_registration);
+  void AddEventCallback(std::shared_ptr<EventRegistration> event_registration);
 
-  void RemoveEventCallback(void* listener_ptr, const QuerySpec& query_spec);
+  void RemoveEventCallback(
+      const std::shared_ptr<EventRegistration>& event_registration);
+
+  void RemoveEventCallbacks(
+      std::vector<std::shared_ptr<EventRegistration>> event_registrations);
+
+  // Stops connection, joins dedicated scheduler, unregisters App Check, and
+  // tears down SyncTrees (closing LevelDB). Idempotent.
+  void Shutdown();
+
+  bool is_initialized() const {
+    return initialized_.load(std::memory_order_acquire);
+  }
 
   void OnDisconnectSetValue(const SafeFutureHandle<void>& handle,
                             ReferenceCountedFutureImpl* ref_future,
@@ -110,7 +125,7 @@ class Repo : public connection::PersistentConnectionEventHandler {
 
   const std::string& url() const { return url_; }
 
-  static scheduler::Scheduler& scheduler() { return *s_scheduler_; }
+  scheduler::Scheduler& scheduler() { return *scheduler_; }
 
   ThisRef& this_ref() { return safe_this_; }
 
@@ -168,10 +183,8 @@ class Repo : public connection::PersistentConnectionEventHandler {
 
   SparseSnapshotTree on_disconnect_;
 
-  // The scheduler shared with every DatabaseInternal. It is designed to
-  // out-live any class which is using it, so that it is safe to use even in
-  // destructor.
-  static scheduler::Scheduler* s_scheduler_;
+  // Dedicated per-Repo scheduler, declared before connection_ and sync trees.
+  std::unique_ptr<scheduler::Scheduler> scheduler_;
 
   // Caches information about the connection to the host.
   connection::HostInfo host_info_;
@@ -180,6 +193,8 @@ class Repo : public connection::PersistentConnectionEventHandler {
   std::string url_;
 
   bool persistence_enabled_;
+
+  std::string api_client_;
 
   // Firebase websocket connection with wire protocol support
   std::unique_ptr<connection::PersistentConnection> connection_;
@@ -201,6 +216,11 @@ class Repo : public connection::PersistentConnectionEventHandler {
   ThisRef safe_this_;
 
   Logger* logger_;
+
+  std::atomic<std::thread::id> scheduler_thread_id_{};
+
+  std::atomic<bool> initialized_{false};
+  std::atomic<bool> shutdown_{false};
 };
 
 }  // namespace internal

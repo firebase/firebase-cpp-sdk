@@ -65,23 +65,17 @@ TEST(View, MoveConstructor) {
   View old_view(query_spec, initial_view_cache);
 
   // Add an event registration to make sure that it gets moved to the new View.
-  ValueEventRegistration* registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  // old_view now owns registration.
-  old_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration));
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  old_view.AddEventRegistration(registration);
 
   View new_view(std::move(old_view));
-
-  // The old cache should have its event registrations cleared out. If the
-  // registration was left behind in the old_view, this test will crash at the
-  // end due to double-deleting the registration.
 
   // The new cache should be exactly what the old one was.
   EXPECT_EQ(new_view.query_spec(), query_spec);
   EXPECT_EQ(new_view.view_cache(), initial_view_cache);
   EXPECT_THAT(new_view.event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {registration}));
+              Pointwise(SmartPtrRawPtrEq(), {registration.get()}));
 }
 
 TEST(View, MoveAssignment) {
@@ -95,31 +89,24 @@ TEST(View, MoveAssignment) {
   View old_view(query_spec, initial_view_cache);
 
   // Add an event registration to make sure that it gets moved to the new View.
-  ValueEventRegistration* registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  // old_view now owns registration.
-  old_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration));
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  old_view.AddEventRegistration(registration);
 
   // When we move the old_view into the new_view, make sure any existing
   // registrations are properly cleaned up and not leaked.
-  ValueEventRegistration* registration_to_be_deleted =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
+  auto registration_to_be_deleted =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
   View new_view((QuerySpec()), ViewCache(CacheNode(), CacheNode()));
-  new_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration_to_be_deleted));
+  new_view.AddEventRegistration(std::move(registration_to_be_deleted));
 
   new_view = std::move(old_view);
-
-  // The old cache should have its event registrations cleared out. If the
-  // registration was left behind in the old_view, this test will crash at the
-  // end due to double-deleting the registration.
 
   // The new cache should be exactly what the old one was.
   EXPECT_EQ(new_view.query_spec(), query_spec);
   EXPECT_EQ(new_view.view_cache(), initial_view_cache);
   EXPECT_THAT(new_view.event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {registration}));
+              Pointwise(SmartPtrRawPtrEq(), {registration.get()}));
 }
 
 // For Views, copies are actually moves, so this test is identical to the
@@ -135,23 +122,17 @@ TEST(View, CopyConstructor) {
   View old_view(query_spec, initial_view_cache);
 
   // Add an event registration to make sure that it gets moved to the new View.
-  ValueEventRegistration* registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  // old_view now owns registration.
-  old_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration));
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  old_view.AddEventRegistration(registration);
 
   View new_view(old_view);
-
-  // The old cache should have its event registrations cleared out. If the
-  // registration was left behind in the old_view, this test will crash at the
-  // end due to double-deleting the registration.
 
   // The new cache should be exactly what the old one was.
   EXPECT_EQ(new_view.query_spec(), query_spec);
   EXPECT_EQ(new_view.view_cache(), initial_view_cache);
   EXPECT_THAT(new_view.event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {registration}));
+              Pointwise(SmartPtrRawPtrEq(), {registration.get()}));
 }
 
 // For Views, copies are actually moves, so this test is identical to the
@@ -167,31 +148,24 @@ TEST(View, CopyAssignment) {
   View old_view(query_spec, initial_view_cache);
 
   // Add an event registration to make sure that it gets moved to the new View.
-  ValueEventRegistration* registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  // old_view now owns registration.
-  old_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration));
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  old_view.AddEventRegistration(registration);
 
   // When we move the old_view into the new_view, make sure any existing
   // registrations are properly cleaned up and not leaked.
-  ValueEventRegistration* registration_to_be_deleted =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
+  auto registration_to_be_deleted =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
   View new_view((QuerySpec()), ViewCache(CacheNode(), CacheNode()));
-  new_view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration_to_be_deleted));
+  new_view.AddEventRegistration(std::move(registration_to_be_deleted));
 
   new_view = old_view;
-
-  // The old cache should have its event registrations cleared out. If the
-  // registration was left behind in the old_view, this test will crash at the
-  // end due to double-deleting the registration.
 
   // The new cache should be exactly what the old one was.
   EXPECT_EQ(new_view.query_spec(), query_spec);
   EXPECT_EQ(new_view.view_cache(), initial_view_cache);
   EXPECT_THAT(new_view.event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {registration}));
+              Pointwise(SmartPtrRawPtrEq(), {registration.get()}));
 }
 
 TEST(View, GetCompleteServerCache_Empty) {
@@ -228,10 +202,9 @@ TEST(View, IsNotEmpty) {
   ViewCache initial_view_cache;
   View view(query_spec, initial_view_cache);
 
-  ValueEventRegistration* registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration));
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  view.AddEventRegistration(std::move(registration));
 
   EXPECT_FALSE(view.IsEmpty());
 }
@@ -249,28 +222,24 @@ TEST(View, AddEventRegistration) {
   ViewCache initial_view_cache;
   View view(query_spec, initial_view_cache);
 
-  ValueEventRegistration* registration1 =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  ValueEventRegistration* registration2 =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  ValueEventRegistration* registration3 =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  ValueEventRegistration* registration4 =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration1));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration2));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration3));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration4));
+  auto registration1 =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  auto registration2 =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  auto registration3 =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  auto registration4 =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
+  view.AddEventRegistration(registration1);
+  view.AddEventRegistration(registration2);
+  view.AddEventRegistration(registration3);
+  view.AddEventRegistration(registration4);
 
   std::vector<EventRegistration*> expected_registrations{
-      registration1,
-      registration2,
-      registration3,
-      registration4,
+      registration1.get(),
+      registration2.get(),
+      registration3.get(),
+      registration4.get(),
   };
 
   EXPECT_THAT(view.event_registrations(),
@@ -298,24 +267,24 @@ TEST(View, RemoveEventRegistration_RemoveOne) {
   DummyValueListener listener3;
   DummyValueListener listener4;
 
-  ValueEventRegistration* registration1 =
-      new ValueEventRegistration(nullptr, &listener1, QuerySpec());
-  ValueEventRegistration* registration2 =
-      new ValueEventRegistration(nullptr, &listener2, QuerySpec());
-  ValueEventRegistration* registration3 =
-      new ValueEventRegistration(nullptr, &listener3, QuerySpec());
-  ValueEventRegistration* registration4 =
-      new ValueEventRegistration(nullptr, &listener4, QuerySpec());
-  view.AddEventRegistration(std::unique_ptr<EventRegistration>(registration1));
-  view.AddEventRegistration(std::unique_ptr<EventRegistration>(registration2));
-  view.AddEventRegistration(std::unique_ptr<EventRegistration>(registration3));
-  view.AddEventRegistration(std::unique_ptr<EventRegistration>(registration4));
+  auto registration1 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener1, QuerySpec());
+  auto registration2 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener2, QuerySpec());
+  auto registration3 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener3, QuerySpec());
+  auto registration4 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener4, QuerySpec());
+  view.AddEventRegistration(registration1);
+  view.AddEventRegistration(registration2);
+  view.AddEventRegistration(registration3);
+  view.AddEventRegistration(registration4);
 
   std::vector<Event> expected_events{};
   std::vector<EventRegistration*> expected_registrations{
-      registration1,
-      registration2,
-      registration4,
+      registration1.get(),
+      registration2.get(),
+      registration4.get(),
   };
 
   EXPECT_THAT(
@@ -337,22 +306,18 @@ TEST(View, RemoveEventRegistration_RemoveAll) {
   DummyValueListener listener3;
   DummyValueListener listener4;
 
-  ValueEventRegistration* registration1 =
-      new ValueEventRegistration(nullptr, &listener1, QuerySpec());
-  ValueEventRegistration* registration2 =
-      new ValueEventRegistration(nullptr, &listener2, QuerySpec());
-  ValueEventRegistration* registration3 =
-      new ValueEventRegistration(nullptr, &listener3, QuerySpec());
-  ValueEventRegistration* registration4 =
-      new ValueEventRegistration(nullptr, &listener4, QuerySpec());
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration1));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration2));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration3));
-  view.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(registration4));
+  auto registration1 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener1, QuerySpec());
+  auto registration2 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener2, QuerySpec());
+  auto registration3 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener3, QuerySpec());
+  auto registration4 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener4, QuerySpec());
+  view.AddEventRegistration(registration1);
+  view.AddEventRegistration(registration2);
+  view.AddEventRegistration(registration3);
+  view.AddEventRegistration(registration4);
 
   std::vector<Event> results =
       view.RemoveEventRegistration(nullptr, kErrorDisconnected);
@@ -363,25 +328,21 @@ TEST(View, RemoveEventRegistration_RemoveAll) {
   EXPECT_EQ(results[0].event_registration, registration1);
   EXPECT_EQ(results[0].error, kErrorDisconnected);
   EXPECT_EQ(results[0].path, Path("test/path"));
-  EXPECT_EQ(results[0].event_registration_ownership_ptr.get(), registration1);
 
   EXPECT_EQ(results[1].type, kEventTypeError);
   EXPECT_EQ(results[1].event_registration, registration2);
   EXPECT_EQ(results[1].error, kErrorDisconnected);
   EXPECT_EQ(results[1].path, Path("test/path"));
-  EXPECT_EQ(results[1].event_registration_ownership_ptr.get(), registration2);
 
   EXPECT_EQ(results[2].type, kEventTypeError);
   EXPECT_EQ(results[2].event_registration, registration3);
   EXPECT_EQ(results[2].error, kErrorDisconnected);
   EXPECT_EQ(results[2].path, Path("test/path"));
-  EXPECT_EQ(results[2].event_registration_ownership_ptr.get(), registration3);
 
   EXPECT_EQ(results[3].type, kEventTypeError);
   EXPECT_EQ(results[3].event_registration, registration4);
   EXPECT_EQ(results[3].error, kErrorDisconnected);
   EXPECT_EQ(results[3].path, Path("test/path"));
-  EXPECT_EQ(results[3].event_registration_ownership_ptr.get(), registration4);
 }
 
 // View::ApplyOperation tests omitted. It just calls through to the functions
@@ -456,11 +417,12 @@ TEST(View, GetInitialEvents) {
   ViewCache initial_view_cache(cache, cache);
   View view(query_spec, initial_view_cache);
 
-  ValueEventRegistration registration(nullptr, nullptr, QuerySpec());
+  auto registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
 
-  std::vector<Event> results = view.GetInitialEvents(&registration);
+  std::vector<Event> results = view.GetInitialEvents(registration);
   std::vector<Event> expected_results{
-      Event(kEventTypeValue, &registration,
+      Event(kEventTypeValue, registration,
             DataSnapshotInternal(nullptr,
                                  Variant(std::map<Variant, Variant>{
                                      std::make_pair("foo", "bar"),

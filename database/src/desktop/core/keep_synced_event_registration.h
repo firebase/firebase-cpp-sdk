@@ -63,6 +63,12 @@ class KeepSyncedEventRegistration : public EventRegistration {
   // share a common base class.
   bool MatchesListener(const void* listener_ptr) const override;
 
+  ListenerKind listener_kind() const override {
+    return ListenerKind::kInternal;
+  }
+
+  const void* listener_key() const override { return nullptr; }
+
  private:
   // Instead of a listener, this keeps a pointer to the SyncTree. Since all
   // KeepSyncedEventRegistrations are the same, we just need a pointer that is

@@ -26,10 +26,12 @@ namespace connection {
 std::unique_ptr<WebSocketClientInterface> CreateWebSocketClient(
     const HostInfo& info, WebSocketClientEventHandler* delegate,
     const char* opt_last_session_id, Logger* logger,
-    scheduler::Scheduler* scheduler, const std::string& app_check_token) {
+    scheduler::Scheduler* scheduler, const std::string& app_check_token,
+    const std::string& api_client) {
   std::string uri = info.GetConnectionUrl(opt_last_session_id);
-  return std::make_unique<WebSocketClientImpl>(
-      uri, info.user_agent(), logger, scheduler, app_check_token, delegate);
+  return std::make_unique<WebSocketClientImpl>(uri, info.user_agent(), logger,
+                                               scheduler, app_check_token,
+                                               delegate, api_client);
 }
 
 }  // namespace connection

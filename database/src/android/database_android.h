@@ -52,6 +52,12 @@ class DatabaseInternal {
 
   ~DatabaseInternal();
 
+  void Shutdown() {}
+
+  void set_owner_database(Database*) {}
+
+  bool IsOnRepoSchedulerThread() const { return false; }
+
   App* GetApp() const;
 
   DatabaseReference GetReference() const;

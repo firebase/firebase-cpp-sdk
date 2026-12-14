@@ -15,6 +15,13 @@
 #ifndef FIREBASE_DATABASE_SRC_DESKTOP_CORE_EVENT_REGISTRATION_H_
 #define FIREBASE_DATABASE_SRC_DESKTOP_CORE_EVENT_REGISTRATION_H_
 
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "app/src/assert.h"
 #include "app/src/path.h"
 #include "database/src/common/query_spec.h"
 #include "database/src/desktop/view/change.h"
@@ -32,10 +39,24 @@ struct Event;
 // be passed to all event registrations at that location to see which if any
 // should respond to it, and if so, it will generate an appropriate event that
 // can be used to fire the event later.
-class EventRegistration {
+class EventRegistration
+    : public std::enable_shared_from_this<EventRegistration> {
  public:
+  // Indicates whether this EventRegistration has been removed from the
+  // database. A removed EventRegistration will not fire any incoming Events.
+  enum Status {
+    kRemoved,
+    kActive,
+  };
+
+  enum class ListenerKind {
+    kValue,
+    kChild,
+    kInternal,
+  };
+
   explicit EventRegistration(const QuerySpec& query_spec)
-      : status_(kActive), query_spec_(query_spec) {}
+      : query_spec_(query_spec) {}
 
   virtual ~EventRegistration();
 
@@ -47,6 +68,14 @@ class EventRegistration {
   virtual Event GenerateEvent(const Change& change,
                               const QuerySpec& query_spec) = 0;
 
+  // Returns true if this EventRegistration contains the given listener.
+  // Notes: This takes a void* because ValueListener and ChildListener do not
+  // share a common base class.
+  virtual bool MatchesListener(const void* listener_ptr) const = 0;
+
+  virtual ListenerKind listener_kind() const = 0;
+  virtual const void* listener_key() const = 0;
+
   // Execute the event. Generally this means consuming the Event data and using
   // it to trigger a Listener.
   void SafelyFireEvent(const Event& event);
@@ -54,45 +83,59 @@ class EventRegistration {
   // Cancel the event, passing along the given error code.
   void SafelyFireCancelEvent(Error error);
 
-  // Returns true if this EventRegistration contains the given listener.
-  // Notes: This takes a void* because ValueListener and ChildListener do not
-  // share a common base class.
-  virtual bool MatchesListener(const void* listener_ptr) const = 0;
+  // Marks status_ = kRemoved without blocking.
+  void MarkRemoved();
+
+  // Atomically sets status_ = kRemoved and returns true if any thread
+  // (including the calling thread) is currently inside a guarded callback.
+  bool MarkRemovedAndHasAnyActiveCallback();
+
+  // Returns true if any thread is currently inside a guarded callback.
+  bool HasAnyActiveCallback() const;
+
+  // Marks status_ = kRemoved and blocks until every thread OTHER than
+  // std::this_thread::get_id() exits SafelyFireEvent / SafelyFireCancelEvent.
+  void CancelAndWait();
+
+  // Returns the current status of this EventRegistration, indicating whether
+  // this registration has been removed from the database or not.
+  Status status() const;
+
+  bool IsRemoved() const;
 
   const QuerySpec& query_spec() const { return query_spec_; }
 
-  bool is_user_initiated() { return is_user_initiated_; }
+  bool is_user_initiated() const { return is_user_initiated_; }
 
   void set_is_user_initiated(bool is_user_initiated) {
     is_user_initiated_ = is_user_initiated;
   }
 
-  // Indicates whether this EventRegistration has been removed from the
-  // database. A removed EventRegistration will not fire any incoming Events.
-  enum Status {
-    kRemoved,
-    kActive,
-  };
-
-  // Returns the current status of this EventRegistration, indicating whether
-  // this registration has been removed from the database or not.
-  Status status() { return status_; }
-
-  // Set the status of this EventRegistration. When an EventRegistration is
-  // marked as kRemoved, it will no longer fire events.
-  void set_status(Status status) { status_ = status; }
-
  protected:
+  // Exception-free self-pointer lookup (-fno-exceptions safe).
+  std::shared_ptr<EventRegistration> SelfSharedPtr() {
+    std::shared_ptr<EventRegistration> self = weak_from_this().lock();
+    FIREBASE_DEV_ASSERT_MESSAGE(
+        self != nullptr, "EventRegistration must be owned by std::shared_ptr.");
+    return self;
+  }
+
   virtual void FireEvent(const Event& event) = 0;
 
   virtual void FireCancelEvent(Error error) = 0;
 
  private:
-  Status status_;
+  template <typename Fn>
+  void RunGuardedCallback(Fn&& fn);
+
+  mutable std::mutex state_mutex_;
+  std::condition_variable state_cv_;
+  Status status_ = kActive;
+  std::vector<std::thread::id> active_callback_threads_;
 
   QuerySpec query_spec_;
 
-  bool is_user_initiated_;
+  bool is_user_initiated_ = false;
 };
 
 }  // namespace internal

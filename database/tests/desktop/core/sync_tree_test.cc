@@ -110,13 +110,12 @@ TEST_F(SyncTreeTest, AddEventRegistration) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   EXPECT_TRUE(sync_tree_->IsEmpty());
   EXPECT_CALL(*persistence_manager_, SetQueryActive(query_spec));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
   EXPECT_FALSE(sync_tree_->IsEmpty());
 }
 
@@ -124,8 +123,8 @@ TEST_F(SyncTreeTest, ApplyListenComplete) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -133,8 +132,7 @@ TEST_F(SyncTreeTest, ApplyListenComplete) {
                           false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Applying a ListenComplete should tell the PersistenceManager that listening
   // on the given query is complete.
@@ -147,8 +145,8 @@ TEST_F(SyncTreeTest, ApplyServerMerge) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -163,8 +161,7 @@ TEST_F(SyncTreeTest, ApplyServerMerge) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   std::map<Path, Variant> changed_children{
@@ -196,8 +193,8 @@ TEST_F(SyncTreeTest, ApplyServerOverwrite) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -212,8 +209,7 @@ TEST_F(SyncTreeTest, ApplyServerOverwrite) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   std::map<Variant, Variant> changed_children{
@@ -247,8 +243,8 @@ TEST_F(SyncTreeTest, ApplyUserMerge) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -263,8 +259,7 @@ TEST_F(SyncTreeTest, ApplyUserMerge) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   CompoundWrite unresolved_children =
@@ -305,8 +300,8 @@ TEST_F(SyncTreeTest, ApplyUserOverwrite) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -321,8 +316,7 @@ TEST_F(SyncTreeTest, ApplyUserOverwrite) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   Variant unresolved_new_data(std::map<Variant, Variant>{
@@ -365,8 +359,8 @@ TEST_F(SyncTreeTest, AckUserWrite) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -381,8 +375,7 @@ TEST_F(SyncTreeTest, AckUserWrite) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   Variant unresolved_new_data(std::map<Variant, Variant>{
@@ -443,8 +436,8 @@ TEST_F(SyncTreeTest, AckUserWriteRevert) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -459,8 +452,7 @@ TEST_F(SyncTreeTest, AckUserWriteRevert) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   Variant unresolved_new_data(std::map<Variant, Variant>{
@@ -523,8 +515,8 @@ TEST_F(SyncTreeTest, RemoveAllWrites) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the
   // PersistenceManager, but we're mocking it so we set it up manually.
@@ -539,8 +531,7 @@ TEST_F(SyncTreeTest, RemoveAllWrites) {
                           true, false);
   EXPECT_CALL(*persistence_manager_, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree_->AddEventRegistration(event_registration);
 
   // Change one element in the database, and add one new one.
   Variant unresolved_new_data(std::map<Variant, Variant>{
@@ -612,22 +603,18 @@ TEST_F(SyncTreeTest, RemoveAllEventRegistrations) {
   MockChildListener listener2;
   MockValueListener listener3;
   MockChildListener listener4;
-  ValueEventRegistration* event_registration1 =
-      new ValueEventRegistration(nullptr, &listener1, query_spec1);
-  ChildEventRegistration* event_registration2 =
-      new ChildEventRegistration(nullptr, &listener2, query_spec2);
-  ValueEventRegistration* event_registration3 =
-      new ValueEventRegistration(nullptr, &listener3, query_spec3);
-  ChildEventRegistration* event_registration4 =
-      new ChildEventRegistration(nullptr, &listener4, query_spec4);
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration1));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(event_registration2));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration3));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(event_registration4));
+  auto event_registration1 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener1, query_spec1);
+  auto event_registration2 = std::make_shared<ChildEventRegistration>(
+      nullptr, &listener2, query_spec2);
+  auto event_registration3 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener3, query_spec3);
+  auto event_registration4 = std::make_shared<ChildEventRegistration>(
+      nullptr, &listener4, query_spec4);
+  sync_tree_->AddEventRegistration(event_registration1);
+  sync_tree_->AddEventRegistration(event_registration2);
+  sync_tree_->AddEventRegistration(event_registration3);
+  sync_tree_->AddEventRegistration(event_registration4);
 
   std::vector<Event> results;
   // This will not cause any calls to StopListening because the listener
@@ -649,14 +636,8 @@ TEST_F(SyncTreeTest, RemoveAllEventRegistrations) {
   results =
       sync_tree_->RemoveAllEventRegistrations(query_spec4, kErrorExpiredToken);
 
-  // I have to manually construct this because normally building an 'error'
-  // event requres that I pass in a std::unique_ptr.
-  Event expected_event;
-  expected_event.type = kEventTypeError;
-  expected_event.event_registration = event_registration4;
-  expected_event.snapshot = Optional<DataSnapshotInternal>();
-  expected_event.error = kErrorExpiredToken;
-  expected_event.path = Path("ddd/eee/fff");
+  Event expected_event(event_registration4, kErrorExpiredToken,
+                       Path("ddd/eee/fff"));
   EXPECT_EQ(results, std::vector<Event>{expected_event});
 }
 
@@ -676,22 +657,18 @@ TEST_F(SyncTreeTest, RemoveEventRegistration) {
   MockValueListener listener3;
   MockChildListener listener4;
   MockValueListener unassigned_listener;
-  ValueEventRegistration* event_registration1 =
-      new ValueEventRegistration(nullptr, &listener1, query_spec1);
-  ChildEventRegistration* event_registration2 =
-      new ChildEventRegistration(nullptr, &listener2, query_spec2);
-  ValueEventRegistration* event_registration3 =
-      new ValueEventRegistration(nullptr, &listener3, query_spec3);
-  ChildEventRegistration* event_registration4 =
-      new ChildEventRegistration(nullptr, &listener4, query_spec4);
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration1));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(event_registration2));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration3));
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(event_registration4));
+  auto event_registration1 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener1, query_spec1);
+  auto event_registration2 = std::make_shared<ChildEventRegistration>(
+      nullptr, &listener2, query_spec2);
+  auto event_registration3 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener3, query_spec3);
+  auto event_registration4 = std::make_shared<ChildEventRegistration>(
+      nullptr, &listener4, query_spec4);
+  sync_tree_->AddEventRegistration(event_registration1);
+  sync_tree_->AddEventRegistration(event_registration2);
+  sync_tree_->AddEventRegistration(event_registration3);
+  sync_tree_->AddEventRegistration(event_registration4);
 
   std::vector<Event> results;
   // This will not cause any calls to StopListening because the listener
@@ -723,14 +700,8 @@ TEST_F(SyncTreeTest, RemoveEventRegistration) {
   results = sync_tree_->RemoveEventRegistration(query_spec4, nullptr,
                                                 kErrorExpiredToken);
 
-  // I have to manually construct this because normally constructing an 'error'
-  // event requres that I pass in a std::unique_ptr.
-  Event expected_event;
-  expected_event.type = kEventTypeError;
-  expected_event.event_registration = event_registration4;
-  expected_event.snapshot = Optional<DataSnapshotInternal>();
-  expected_event.error = kErrorExpiredToken;
-  expected_event.path = Path("ddd/eee/fff");
+  Event expected_event(event_registration4, kErrorExpiredToken,
+                       Path("ddd/eee/fff"));
   EXPECT_EQ(results, std::vector<Event>{expected_event});
 }
 
@@ -743,10 +714,9 @@ TEST_F(SyncTreeDeathTest, RemoveEventRegistration) {
 #endif
   QuerySpec query_spec(Path("i/am/become/death"));
   MockChildListener listener;
-  ChildEventRegistration* event_registration =
-      new ChildEventRegistration(nullptr, &listener, query_spec);
-  sync_tree_->AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(event_registration));
+  auto event_registration =
+      std::make_shared<ChildEventRegistration>(nullptr, &listener, query_spec);
+  sync_tree_->AddEventRegistration(event_registration);
   EXPECT_DEATH(sync_tree_->RemoveEventRegistration(query_spec, &listener,
                                                    kErrorExpiredToken),
                DEATHTEST_SIGABRT);
@@ -776,8 +746,8 @@ TEST(SyncTree, CalcCompleteEventCache) {
   Path path("aaa/bbb/ccc");
   QuerySpec query_spec(path);
   MockValueListener listener;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
 
   // The initial cache node would normally be set up by the PersistenceManager,
   // but we're mocking it so we set it up manually.
@@ -793,8 +763,7 @@ TEST(SyncTree, CalcCompleteEventCache) {
   EXPECT_CALL(*persistence_manager, ServerCache(query_spec))
       .WillOnce(Return(initial_cache));
 
-  sync_tree.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(event_registration));
+  sync_tree.AddEventRegistration(event_registration);
 
   std::vector<WriteId> write_ids_to_exclude{1, 2, 3, 4};
   Variant expected_server_cache(std::map<Variant, Variant>{
@@ -824,6 +793,44 @@ TEST_F(SyncTreeTest, SetKeepSynchronized) {
 
   EXPECT_CALL(*persistence_manager_, SetQueryInactive(query_spec2));
   sync_tree_->SetKeepSynchronized(query_spec2, false);
+}
+
+TEST_F(SyncTreeTest, RemoveEventRegistrationByInstance) {
+  QuerySpec default_spec(Path("items"));
+  QueryParams limited_params;
+  limited_params.limit_first = 5;
+  QuerySpec limited_spec(Path("items"), limited_params);
+
+  MockValueListener listener_a;
+  MockChildListener listener_b;
+
+  auto reg_a_gen1 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener_a, default_spec);
+  auto reg_a_gen2 = std::make_shared<ValueEventRegistration>(
+      nullptr, &listener_a, default_spec);
+  auto reg_b = std::make_shared<ChildEventRegistration>(nullptr, &listener_b,
+                                                        limited_spec);
+
+  sync_tree_->AddEventRegistration(reg_a_gen1);
+  sync_tree_->AddEventRegistration(reg_a_gen2);
+  sync_tree_->AddEventRegistration(reg_b);
+
+  // Removing gen1 by exact instance leaves gen2 (same listener address) and
+  // reg_b (different view) intact without stopping listens.
+  EXPECT_CALL(*listen_provider_, StopListening(default_spec, Tag())).Times(0);
+  sync_tree_->RemoveEventRegistrationByInstance(reg_a_gen1.get());
+  EXPECT_FALSE(sync_tree_->IsEmpty());
+
+  // Removing gen2 empties the default view and stops listening on default_spec,
+  // while re-listening on uncovered limited_spec.
+  EXPECT_CALL(*listen_provider_, StopListening(default_spec, Tag())).Times(1);
+  sync_tree_->RemoveEventRegistrationByInstance(reg_a_gen2.get());
+  EXPECT_FALSE(sync_tree_->IsEmpty());
+
+  // Removing reg_b empties the SyncTree completely.
+  EXPECT_CALL(*listen_provider_, StopListening(limited_spec, Tag(1))).Times(1);
+  sync_tree_->RemoveEventRegistrationByInstance(reg_b.get());
+  EXPECT_TRUE(sync_tree_->IsEmpty());
 }
 
 }  // namespace

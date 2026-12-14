@@ -63,12 +63,18 @@ class View {
 
   // Adds the given registration to the list of registrations this view manages.
   // Adding a registration gives ownership of the registration to the view.
-  void AddEventRegistration(std::unique_ptr<EventRegistration> registration);
+  void AddEventRegistration(std::shared_ptr<EventRegistration> registration);
 
   // Removes an EventRegistration given the pointer to its listener. If no
   // listener_ptr is supplied, all registrations are removed.
+  // Used for KeepSyncedEventRegistration and server-initiated cancel_error.
   std::vector<Event> RemoveEventRegistration(void* listener_ptr,
                                              Error cancel_error);
+
+  // Erases only the registration where reg.get() == target. Returns true if
+  // an entry was erased. Never disturbs other listener kinds or re-added
+  // registrations at the same listener address.
+  bool RemoveEventRegistrationByInstance(const EventRegistration* target);
 
   // Apply an operation to the view. If available, you may specify a complete
   // server cache, otherwise the operation will only be applied to the data
@@ -82,7 +88,8 @@ class View {
 
   // Get the events that will be fired upon initializing a registration on this
   // View.
-  std::vector<Event> GetInitialEvents(EventRegistration* registration);
+  std::vector<Event> GetInitialEvents(
+      const std::shared_ptr<EventRegistration>& registration);
 
   // Return the QuerySpec associated this this View of the database.
   const QuerySpec& query_spec() const { return query_spec_; }
@@ -91,7 +98,7 @@ class View {
   const ViewCache& view_cache() const { return view_cache_; }
 
   // The EventRegistrations owned by this View of the database.
-  const std::vector<std::unique_ptr<EventRegistration>>& event_registrations()
+  const std::vector<std::shared_ptr<EventRegistration>>& event_registrations()
       const {
     return event_registrations_;
   }
@@ -107,14 +114,14 @@ class View {
   // Generate events from a list of changes for an EventRegistration. If no
   // EventRegistration is provided, Events for all EventRegistrations in this
   // View.
-  std::vector<Event> GenerateEvents(const std::vector<Change>& changes,
-                                    const IndexedVariant& event_cache,
-                                    EventRegistration* registration);
+  std::vector<Event> GenerateEvents(
+      const std::vector<Change>& changes, const IndexedVariant& event_cache,
+      const std::shared_ptr<EventRegistration>& registration);
 
   QuerySpec query_spec_;
   std::unique_ptr<ViewProcessor> view_processor_;
   ViewCache view_cache_;
-  std::vector<std::unique_ptr<EventRegistration>> event_registrations_;
+  std::vector<std::shared_ptr<EventRegistration>> event_registrations_;
 };
 
 }  // namespace internal

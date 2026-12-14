@@ -51,7 +51,14 @@ DisconnectionHandlerInternal::~DisconnectionHandlerInternal() {
 Future<void> DisconnectionHandlerInternal::Cancel() {
   SafeFutureHandle<void> handle =
       future()->SafeAlloc<void>(kDisconnectionHandlerFnCancel);
-  database_->repo()->OnDisconnectCancel(handle, future(), path_);
+  Repo* repo = database_->repo();
+  if (database_->is_shutting_down() || repo == nullptr ||
+      !repo->is_initialized()) {
+    future()->Complete(handle, kErrorUnavailable,
+                       GetErrorMessage(kErrorUnavailable));
+  } else {
+    repo->OnDisconnectCancel(handle, future(), path_);
+  }
   return MakeFuture(future(), handle);
 }
 
@@ -63,8 +70,14 @@ Future<void> DisconnectionHandlerInternal::CancelLastResult() {
 Future<void> DisconnectionHandlerInternal::RemoveValue() {
   SafeFutureHandle<void> handle =
       future()->SafeAlloc<void>(kDisconnectionHandlerFnRemoveValue);
-  database_->repo()->OnDisconnectSetValue(handle, future(), path_,
-                                          Variant::Null());
+  Repo* repo = database_->repo();
+  if (database_->is_shutting_down() || repo == nullptr ||
+      !repo->is_initialized()) {
+    future()->Complete(handle, kErrorUnavailable,
+                       GetErrorMessage(kErrorUnavailable));
+  } else {
+    repo->OnDisconnectSetValue(handle, future(), path_, Variant::Null());
+  }
   return MakeFuture(future(), handle);
 }
 
@@ -80,7 +93,14 @@ Future<void> DisconnectionHandlerInternal::SetValue(Variant value) {
     future()->Complete(handle, kErrorConflictingOperationInProgress,
                        kErrorMsgConflictSetValue);
   } else {
-    database_->repo()->OnDisconnectSetValue(handle, future(), path_, value);
+    Repo* repo = database_->repo();
+    if (database_->is_shutting_down() || repo == nullptr ||
+        !repo->is_initialized()) {
+      future()->Complete(handle, kErrorUnavailable,
+                         GetErrorMessage(kErrorUnavailable));
+    } else {
+      repo->OnDisconnectSetValue(handle, future(), path_, value);
+    }
   }
   return MakeFuture(future(), handle);
 }
@@ -102,10 +122,17 @@ Future<void> DisconnectionHandlerInternal::SetValueAndPriority(
     future()->Complete(handle, kErrorInvalidVariantType,
                        kErrorMsgInvalidVariantForPriority);
   } else {
-    Variant data = Variant::EmptyMap();
-    data.map()[kVirtualChildKeyValue] = value;
-    data.map()[kVirtualChildKeyPriority] = priority;
-    database_->repo()->OnDisconnectSetValue(handle, future(), path_, data);
+    Repo* repo = database_->repo();
+    if (database_->is_shutting_down() || repo == nullptr ||
+        !repo->is_initialized()) {
+      future()->Complete(handle, kErrorUnavailable,
+                         GetErrorMessage(kErrorUnavailable));
+    } else {
+      Variant data = Variant::EmptyMap();
+      data.map()[kVirtualChildKeyValue] = value;
+      data.map()[kVirtualChildKeyPriority] = priority;
+      repo->OnDisconnectSetValue(handle, future(), path_, data);
+    }
   }
   return MakeFuture(future(), handle);
 }
@@ -122,7 +149,14 @@ Future<void> DisconnectionHandlerInternal::UpdateChildren(Variant values) {
     future()->Complete(handle, kErrorInvalidVariantType,
                        kErrorMsgInvalidVariantForUpdateChildren);
   } else {
-    database_->repo()->OnDisconnectUpdate(handle, future(), path_, values);
+    Repo* repo = database_->repo();
+    if (database_->is_shutting_down() || repo == nullptr ||
+        !repo->is_initialized()) {
+      future()->Complete(handle, kErrorUnavailable,
+                         GetErrorMessage(kErrorUnavailable));
+    } else {
+      repo->OnDisconnectUpdate(handle, future(), path_, values);
+    }
   }
   return MakeFuture(future(), handle);
 }

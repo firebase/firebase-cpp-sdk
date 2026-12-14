@@ -106,8 +106,8 @@ class PersistentConnection : public ConnectionEventHandler {
  public:
   explicit PersistentConnection(App* app, const HostInfo& info,
                                 PersistentConnectionEventHandler* event_handler,
-                                scheduler::Scheduler* scheduler,
-                                Logger* logger);
+                                scheduler::Scheduler* scheduler, Logger* logger,
+                                const std::string& api_client = "");
   ~PersistentConnection();
 
   // PersistentConnection is neither copyable nor movable.
@@ -175,6 +175,14 @@ class PersistentConnection : public ConnectionEventHandler {
   // Cancel all OnDisconnect operation at the given path.
   // This should only be called from scheduler thread.
   void OnDisconnectCancel(const Path& path, ResponsePtr response);
+
+  // Schedule Interrupt() on the scheduler thread under PersistentConnection's
+  // own SafeReference lock. Safe to call from any thread.
+  void ScheduleInterrupt();
+
+  // Schedule Resume() on the scheduler thread under PersistentConnection's
+  // own SafeReference lock. Safe to call from any thread.
+  void ScheduleResume();
 
   // Disconnect to server manually.  This is used when Database::GoOffline()
   // This should only be called from scheduler thread.
@@ -344,7 +352,7 @@ class PersistentConnection : public ConnectionEventHandler {
   };
 
   static void OnTokenFutureComplete(
-      ThisRef safe_ref, PendingToken PersistentConnection::*token_member,
+      ThisRef safe_ref, PendingToken PersistentConnection::* token_member,
       const Future<std::string>& result_data);
   void HandleTokenFutures(uint64_t get_token_attempt);
   void ClearPendingTokenFutures();
@@ -522,6 +530,8 @@ class PersistentConnection : public ConnectionEventHandler {
 
   // Host info for websocket url
   const HostInfo host_info_;
+
+  const std::string api_client_;
 
   PersistentConnectionEventHandler* event_handler_;
 

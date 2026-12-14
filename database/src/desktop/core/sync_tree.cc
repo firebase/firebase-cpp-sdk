@@ -46,7 +46,10 @@ using callback::NewCallback;
 namespace database {
 namespace internal {
 
-bool SyncTree::IsEmpty() { return sync_point_tree_.IsEmpty(); }
+bool SyncTree::IsEmpty() {
+  return !sync_point_tree_.ContainsMatchingValue(
+      [](const SyncPoint& sync_point) { return !sync_point.IsEmpty(); });
+}
 
 std::vector<Event> SyncTree::AckUserWrite(WriteId write_id, AckStatus revert,
                                           Persist persist,
@@ -100,7 +103,7 @@ std::vector<Event> SyncTree::AckUserWrite(WriteId write_id, AckStatus revert,
 }
 
 std::vector<Event> SyncTree::AddEventRegistration(
-    std::unique_ptr<EventRegistration> event_registration) {
+    std::shared_ptr<EventRegistration> event_registration) {
   std::vector<Event> events;
 
   persistence_manager_->RunInTransaction([&, this]() -> bool {
@@ -529,7 +532,7 @@ void SyncTree::SetKeepSynchronized(const QuerySpec& query_spec,
       keep_synced_queries_.find(query_spec) != keep_synced_queries_.end();
   if (keep_synchronized && !contains) {
     AddEventRegistration(
-        std::make_unique<KeepSyncedEventRegistration>(this, query_spec));
+        std::make_shared<KeepSyncedEventRegistration>(this, query_spec));
     keep_synced_queries_.insert(query_spec);
   } else if (!keep_synchronized && contains) {
     RemoveEventRegistration(query_spec, this, kErrorNone);
@@ -602,6 +605,34 @@ static void CollectDistinctViewsForSubTree(Tree<SyncPoint>* subtree,
 
 std::vector<Event> SyncTree::RemoveEventRegistration(
     const QuerySpec& query_spec, void* listener_ptr, Error cancel_error) {
+  return RemoveEventRegistrationInternal(
+      query_spec, cancel_error, /*match_all_views_on_default=*/true,
+      [&query_spec, listener_ptr, cancel_error](
+          SyncPoint* sync_point, std::vector<QuerySpec>* out_removed) {
+        return sync_point->RemoveEventRegistration(query_spec, listener_ptr,
+                                                   cancel_error, out_removed);
+      });
+}
+
+void SyncTree::RemoveEventRegistrationByInstance(
+    const EventRegistration* target) {
+  if (target == nullptr) {
+    return;
+  }
+  const QuerySpec query_spec = target->query_spec();
+  RemoveEventRegistrationInternal(
+      query_spec, kErrorNone, /*match_all_views_on_default=*/false,
+      [target](SyncPoint* sync_point, std::vector<QuerySpec>* out_removed) {
+        sync_point->RemoveEventRegistrationByInstance(target, out_removed);
+        return std::vector<Event>();
+      });
+}
+
+std::vector<Event> SyncTree::RemoveEventRegistrationInternal(
+    const QuerySpec& query_spec, Error cancel_error,
+    bool match_all_views_on_default,
+    const std::function<std::vector<Event>(
+        SyncPoint*, std::vector<QuerySpec>*)>& remove_from_sync_point) {
   std::vector<Event> cancel_events;
   persistence_manager_->RunInTransaction([&]() {
     // Find the sync_point first. Then deal with whether or not it has matching
@@ -613,11 +644,10 @@ std::vector<Event> SyncTree::RemoveEventRegistration(
     // does *not* affect all queries at that location. So this check must be for
     // QuerySpecIsDefault(), and not QuerySpecLoadsAllData().
     if (maybe_sync_point != nullptr &&
-        (QuerySpecIsDefault(query_spec) ||
+        ((match_all_views_on_default && QuerySpecIsDefault(query_spec)) ||
          maybe_sync_point->ViewExistsForQuery(query_spec))) {
       std::vector<QuerySpec> removed;
-      cancel_events = maybe_sync_point->RemoveEventRegistration(
-          query_spec, listener_ptr, cancel_error, &removed);
+      cancel_events = remove_from_sync_point(maybe_sync_point, &removed);
       if (maybe_sync_point->IsEmpty()) {
         Tree<SyncPoint>* subtree = sync_point_tree_.GetChild(query_spec.path);
         if (subtree) subtree->value().reset();

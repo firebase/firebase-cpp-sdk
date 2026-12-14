@@ -23,6 +23,7 @@
 #include <stack>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "app/src/app_common.h"
 #include "app/src/assert.h"
@@ -40,8 +41,6 @@
 #include "database/src/include/firebase/database/database_reference.h"
 
 namespace firebase {
-
-using callback::NewCallback;
 
 namespace database {
 namespace internal {
@@ -80,14 +79,9 @@ GetPersistenceEnabledMap() {
 
 }  // namespace
 
-SingleValueListener::SingleValueListener(DatabaseInternal* database,
-                                         const QuerySpec& query_spec,
-                                         ReferenceCountedFutureImpl* future,
+SingleValueListener::SingleValueListener(ReferenceCountedFutureImpl* future,
                                          SafeFutureHandle<DataSnapshot> handle)
-    : database_(database),
-      query_spec_(query_spec),
-      future_(future),
-      handle_(handle) {}
+    : future_(future), handle_(handle) {}
 
 SingleValueListener::~SingleValueListener() {}
 
@@ -107,14 +101,24 @@ DatabaseInternal::DatabaseInternal(App* app)
 
 DatabaseInternal::DatabaseInternal(App* app, const char* url)
     : app_(app),
-      future_manager_(),
       cleanup_(),
+      future_manager_(),
+      listener_mutex_(),
+      listener_registry_(),
+      name_generator_(),
       database_url_(url),
       constructor_url_(url),
+      api_client_(),
+      persistence_enabled_(false),
       logger_(app_common::FindAppLoggerByName(app->name())),
+      repo_mutex_(),
+      repo_cv_(),
+      repo_initializing_(false),
       repo_(nullptr) {
   assert(app);
   assert(url);
+  const char* ua = App::GetUserAgent();
+  api_client_ = ua ? ua : "";
 
   {
     // Restore persistence_enabled_ for this (App, URL) if it was configured
@@ -137,13 +141,66 @@ DatabaseInternal::DatabaseInternal(App* app, const char* url)
 }
 
 DatabaseInternal::~DatabaseInternal() {
-  cleanup_.CleanupAll();
+  Shutdown();
+  {
+    MutexLock db_ref_lock(DatabaseReferenceConstructorMutex());
+    cleanup_.CleanupAll();
+  }
 
   // If initialization failed, there is nothing to clean up.
   if (app_ == nullptr) return;
 
   app_->function_registry()->CallFunction(
       ::firebase::internal::FnAuthStopTokenListener, app_, nullptr, nullptr);
+}
+
+void DatabaseInternal::Shutdown() {
+  shutting_down_.store(true, std::memory_order_release);
+  owner_database_.store(nullptr, std::memory_order_release);
+
+  Repo* repo_to_shutdown = nullptr;
+  {
+    std::unique_lock<std::mutex> lock(repo_mutex_);
+    repo_cv_.wait(lock, [this]() { return !repo_initializing_; });
+    repo_to_shutdown = repo_.get();
+  }
+
+  if (repo_to_shutdown != nullptr) {
+    repo_to_shutdown->Shutdown();
+  }
+
+  std::unique_ptr<Repo> repo_to_delete;
+  {
+    std::lock_guard<std::mutex> lock(repo_mutex_);
+    repo_to_delete = std::move(repo_);
+  }
+  repo_to_delete.reset();
+
+  {
+    MutexLock lock(listener_mutex_);
+    for (auto& spec_entry : listener_registry_.value_registrations) {
+      for (auto& kv : spec_entry.second) {
+        if (kv.second) {
+          kv.second->MarkRemoved();
+        }
+      }
+    }
+    for (auto& spec_entry : listener_registry_.child_registrations) {
+      for (auto& kv : spec_entry.second) {
+        if (kv.second) {
+          kv.second->MarkRemoved();
+        }
+      }
+    }
+    for (auto& entry : listener_registry_.draining) {
+      if (entry.registration) {
+        entry.registration->MarkRemoved();
+      }
+    }
+    listener_registry_.value_registrations.clear();
+    listener_registry_.child_registrations.clear();
+    listener_registry_.draining.clear();
+  }
 }
 
 App* DatabaseInternal::GetApp() { return app_; }
@@ -188,39 +245,55 @@ DatabaseReference DatabaseInternal::GetReferenceFromUrl(const char* url) {
 }
 
 void DatabaseInternal::GoOffline() {
+  if (is_shutting_down()) {
+    return;
+  }
   EnsureRepo();
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref) {
-        Repo::ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->connection()->Interrupt();
-        }
-      },
-      repo_->this_ref()));
+  Repo* r = repo();
+  if (r == nullptr || !r->is_initialized()) {
+    return;
+  }
+  Repo::ThisRef repo_ref = r->this_ref();
+  Repo::ThisRefLock lock(&repo_ref);
+  Repo* locked_repo = lock.GetReference();
+  if (locked_repo != nullptr && locked_repo->connection() != nullptr) {
+    locked_repo->connection()->ScheduleInterrupt();
+  }
 }
 
 void DatabaseInternal::GoOnline() {
+  if (is_shutting_down()) {
+    return;
+  }
   EnsureRepo();
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref) {
-        Repo::ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->connection()->Resume();
-        }
-      },
-      repo_->this_ref()));
+  Repo* r = repo();
+  if (r == nullptr || !r->is_initialized()) {
+    return;
+  }
+  Repo::ThisRef repo_ref = r->this_ref();
+  Repo::ThisRefLock lock(&repo_ref);
+  Repo* locked_repo = lock.GetReference();
+  if (locked_repo != nullptr && locked_repo->connection() != nullptr) {
+    locked_repo->connection()->ScheduleResume();
+  }
 }
 
 void DatabaseInternal::PurgeOutstandingWrites() {
+  if (is_shutting_down()) {
+    return;
+  }
   EnsureRepo();
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref) {
-        Repo::ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->PurgeOutstandingWrites();
-        }
-      },
-      repo_->this_ref()));
+  Repo* r = repo();
+  if (r == nullptr || !r->is_initialized()) {
+    return;
+  }
+  r->scheduler().Schedule([ref = r->this_ref()]() mutable {
+    Repo::ThisRefLock lock(&ref);
+    Repo* locked_repo = lock.GetReference();
+    if (locked_repo != nullptr) {
+      locked_repo->PurgeOutstandingWrites();
+    }
+  });
 }
 
 static std::string* g_sdk_version = nullptr;
@@ -234,9 +307,9 @@ const char* DatabaseInternal::GetSdkVersion() {
 void DatabaseInternal::SetPersistenceEnabled(bool enabled) {
   AppPersistenceState* state_to_register = nullptr;
   {
-    MutexLock lock(repo_mutex_);
+    std::lock_guard<std::mutex> lock(repo_mutex_);
     // Only set persistence if the repo has not yet been initialized.
-    if (repo_) {
+    if (repo_ || repo_initializing_) {
       return;
     }
     persistence_enabled_ = enabled;
@@ -275,118 +348,292 @@ LogLevel DatabaseInternal::log_level() const { return logger_.GetLogLevel(); }
 
 bool DatabaseInternal::RegisterValueListener(
     const internal::QuerySpec& spec, ValueListener* listener,
-    ValueListenerCleanupData cleanup_data) {
+    std::shared_ptr<EventRegistration> registration) {
+  if (listener == nullptr || registration == nullptr) {
+    return false;
+  }
   MutexLock lock(listener_mutex_);
-  if (value_listeners_by_query_.Register(spec, listener)) {
-    auto found = cleanup_value_listener_lookup_.find(listener);
-    if (found == cleanup_value_listener_lookup_.end()) {
-      cleanup_value_listener_lookup_.insert(
-          std::make_pair(listener, std::move(cleanup_data)));
-    }
-    return true;
+  if (is_shutting_down()) {
+    return false;
   }
-  return false;
-}
-
-bool DatabaseInternal::UnregisterValueListener(const internal::QuerySpec& spec,
-                                               ValueListener* listener) {
-  EventRegistration* registration =
-      ActiveEventRegistration(spec, (void*)listener);
-  if (registration) {
-    registration->set_status(EventRegistration::kRemoved);
-  }
-
-  MutexLock lock(listener_mutex_);
-  if (value_listeners_by_query_.Unregister(spec, listener)) {
-    auto found = cleanup_value_listener_lookup_.find(listener);
-    if (found != cleanup_value_listener_lookup_.end()) {
-      // ValueListenerCleanupData& cleanup_data = found->second;
-      cleanup_value_listener_lookup_.erase(found);
-    }
-    return true;
-  }
-  return false;
-}
-
-void DatabaseInternal::UnregisterAllValueListeners(
-    const internal::QuerySpec& spec) {
-  std::vector<ValueListener*> listeners;
-  if (value_listeners_by_query_.Get(spec, &listeners)) {
-    for (ValueListener* listener : listeners) {
-      UnregisterValueListener(spec, listener);
-    }
-  }
+  auto& listeners = listener_registry_.value_registrations[spec];
+  auto result = listeners.emplace(listener, std::move(registration));
+  return result.second;
 }
 
 bool DatabaseInternal::RegisterChildListener(
     const internal::QuerySpec& spec, ChildListener* listener,
-    ChildListenerCleanupData cleanup_data) {
-  MutexLock lock(listener_mutex_);
-  if (child_listeners_by_query_.Register(spec, listener)) {
-    auto found = cleanup_child_listener_lookup_.find(listener);
-    if (found == cleanup_child_listener_lookup_.end()) {
-      cleanup_child_listener_lookup_.insert(
-          std::make_pair(listener, std::move(cleanup_data)));
-    }
-    return true;
+    std::shared_ptr<EventRegistration> registration) {
+  if (listener == nullptr || registration == nullptr) {
+    return false;
   }
-  return false;
+  MutexLock lock(listener_mutex_);
+  if (is_shutting_down()) {
+    return false;
+  }
+  auto& listeners = listener_registry_.child_registrations[spec];
+  auto result = listeners.emplace(listener, std::move(registration));
+  return result.second;
 }
 
-bool DatabaseInternal::UnregisterChildListener(const internal::QuerySpec& spec,
-                                               ChildListener* listener) {
-  MutexLock lock(listener_mutex_);
-  if (child_listeners_by_query_.Unregister(spec, listener)) {
-    auto found = cleanup_child_listener_lookup_.find(listener);
-    if (found != cleanup_child_listener_lookup_.end()) {
-      cleanup_child_listener_lookup_.erase(found);
+template <typename ListenerT>
+void DatabaseInternal::RemoveSingleListener(
+    std::map<QuerySpec,
+             std::map<ListenerT*, std::shared_ptr<EventRegistration>>>&
+        registrations_map,
+    EventRegistration::ListenerKind kind, const QuerySpec& spec,
+    ListenerT* listener) {
+  std::shared_ptr<EventRegistration> extracted;
+  bool has_active_callback = false;
+  std::vector<std::shared_ptr<EventRegistration>> to_wait;
+
+  {
+    MutexLock lock(listener_mutex_);
+    auto spec_it = registrations_map.find(spec);
+    if (spec_it != registrations_map.end()) {
+      auto listener_it = spec_it->second.find(listener);
+      if (listener_it != spec_it->second.end()) {
+        extracted = std::move(listener_it->second);
+        spec_it->second.erase(listener_it);
+        if (spec_it->second.empty()) {
+          registrations_map.erase(spec_it);
+        }
+        has_active_callback = extracted->MarkRemovedAndHasAnyActiveCallback();
+      }
     }
-    return true;
+
+    const void* listener_key = static_cast<const void*>(listener);
+    for (const auto& entry : listener_registry_.draining) {
+      if (entry.kind == kind && entry.query_spec == spec &&
+          entry.listener_ptr == listener_key) {
+        to_wait.push_back(entry.registration);
+      }
+    }
+
+    if (extracted && has_active_callback) {
+      listener_registry_.draining.push_back(
+          ActiveListenerRegistry::DrainingEntry{kind, spec, listener_key,
+                                                extracted});
+      to_wait.push_back(extracted);
+    }
   }
-  return false;
+
+  for (const auto& reg : to_wait) {
+    reg->CancelAndWait();
+  }
+
+  if (extracted && !is_shutting_down()) {
+    Repo* r = repo();
+    if (r != nullptr && r->is_initialized()) {
+      r->scheduler().Schedule([ref = r->this_ref(), reg = extracted]() mutable {
+        Repo::ThisRefLock lock(&ref);
+        Repo* locked_repo = lock.GetReference();
+        if (locked_repo != nullptr) {
+          locked_repo->RemoveEventCallback(reg);
+        }
+      });
+    }
+  }
+
+  if (has_active_callback) {
+    PruneDrainingRegistration(extracted);
+  }
 }
 
-void DatabaseInternal::UnregisterAllChildListeners(
+template <typename ListenerT>
+void DatabaseInternal::RemoveAllListeners(
+    std::map<QuerySpec,
+             std::map<ListenerT*, std::shared_ptr<EventRegistration>>>&
+        registrations_map,
+    EventRegistration::ListenerKind kind, const QuerySpec& spec) {
+  std::vector<std::shared_ptr<EventRegistration>> extracted;
+  std::vector<std::shared_ptr<EventRegistration>> inserted_draining;
+  std::vector<std::shared_ptr<EventRegistration>> to_wait;
+
+  {
+    MutexLock lock(listener_mutex_);
+    auto spec_it = registrations_map.find(spec);
+    if (spec_it != registrations_map.end()) {
+      extracted.reserve(spec_it->second.size());
+      for (auto& kv : spec_it->second) {
+        extracted.push_back(std::move(kv.second));
+      }
+      registrations_map.erase(spec_it);
+    }
+
+    for (const auto& entry : listener_registry_.draining) {
+      if (entry.kind == kind && entry.query_spec == spec) {
+        to_wait.push_back(entry.registration);
+      }
+    }
+
+    for (const auto& reg : extracted) {
+      if (reg->MarkRemovedAndHasAnyActiveCallback()) {
+        listener_registry_.draining.push_back(
+            ActiveListenerRegistry::DrainingEntry{kind, spec,
+                                                  reg->listener_key(), reg});
+        inserted_draining.push_back(reg);
+        to_wait.push_back(reg);
+      }
+    }
+  }
+
+  for (const auto& reg : to_wait) {
+    reg->CancelAndWait();
+  }
+
+  if (!extracted.empty() && !is_shutting_down()) {
+    Repo* r = repo();
+    if (r != nullptr && r->is_initialized()) {
+      r->scheduler().Schedule(
+          [ref = r->this_ref(), regs = std::move(extracted)]() mutable {
+            Repo::ThisRefLock lock(&ref);
+            Repo* locked_repo = lock.GetReference();
+            if (locked_repo != nullptr) {
+              locked_repo->RemoveEventCallbacks(std::move(regs));
+            }
+          });
+    }
+  }
+
+  for (const auto& reg : inserted_draining) {
+    PruneDrainingRegistration(reg);
+  }
+}
+
+void DatabaseInternal::RemoveValueListener(const internal::QuerySpec& spec,
+                                           ValueListener* listener) {
+  RemoveSingleListener(listener_registry_.value_registrations,
+                       EventRegistration::ListenerKind::kValue, spec, listener);
+}
+
+void DatabaseInternal::RemoveAllValueListeners(
     const internal::QuerySpec& spec) {
-  std::vector<ChildListener*> listeners;
-  if (child_listeners_by_query_.Get(spec, &listeners)) {
-    for (ChildListener* listener : listeners) {
-      UnregisterChildListener(spec, listener);
-    }
-  }
+  RemoveAllListeners(listener_registry_.value_registrations,
+                     EventRegistration::ListenerKind::kValue, spec);
 }
 
-void DatabaseInternal::AddEventRegistration(
-    const QuerySpec& query_spec, void* listener_ptr,
-    EventRegistration* event_registration) {
-  event_registration_lookup_[query_spec][listener_ptr].push_back(
-      event_registration);
+void DatabaseInternal::RemoveChildListener(const internal::QuerySpec& spec,
+                                           ChildListener* listener) {
+  RemoveSingleListener(listener_registry_.child_registrations,
+                       EventRegistration::ListenerKind::kChild, spec, listener);
 }
 
-EventRegistration* DatabaseInternal::ActiveEventRegistration(
-    const QuerySpec& query_spec, void* listener_ptr) {
-  auto* listener_registration_map =
-      MapGet(&event_registration_lookup_, query_spec);
-  if (!listener_registration_map) {
-    return nullptr;
+void DatabaseInternal::RemoveAllChildListeners(
+    const internal::QuerySpec& spec) {
+  RemoveAllListeners(listener_registry_.child_registrations,
+                     EventRegistration::ListenerKind::kChild, spec);
+}
+
+bool DatabaseInternal::BeginServerCancel(
+    const std::shared_ptr<EventRegistration>& reg) {
+  if (!reg) {
+    return false;
   }
-  auto* registration_vector = MapGet(listener_registration_map, listener_ptr);
-  if (!registration_vector) {
-    return nullptr;
+  const EventRegistration::ListenerKind kind = reg->listener_kind();
+  if (kind == EventRegistration::ListenerKind::kInternal) {
+    return false;
   }
-  for (auto* registration : *registration_vector) {
-    if (registration->status() == EventRegistration::kActive) {
-      return registration;
+  const QuerySpec& spec = reg->query_spec();
+  const void* key = reg->listener_key();
+  MutexLock lock(listener_mutex_);
+  if (kind == EventRegistration::ListenerKind::kValue) {
+    auto spec_it = listener_registry_.value_registrations.find(spec);
+    if (spec_it == listener_registry_.value_registrations.end()) {
+      return false;
     }
+    auto* listener = static_cast<ValueListener*>(const_cast<void*>(key));
+    auto listener_it = spec_it->second.find(listener);
+    if (listener_it == spec_it->second.end() ||
+        listener_it->second.get() != reg.get()) {
+      return false;
+    }
+    spec_it->second.erase(listener_it);
+    if (spec_it->second.empty()) {
+      listener_registry_.value_registrations.erase(spec_it);
+    }
+  } else if (kind == EventRegistration::ListenerKind::kChild) {
+    auto spec_it = listener_registry_.child_registrations.find(spec);
+    if (spec_it == listener_registry_.child_registrations.end()) {
+      return false;
+    }
+    auto* listener = static_cast<ChildListener*>(const_cast<void*>(key));
+    auto listener_it = spec_it->second.find(listener);
+    if (listener_it == spec_it->second.end() ||
+        listener_it->second.get() != reg.get()) {
+      return false;
+    }
+    spec_it->second.erase(listener_it);
+    if (spec_it->second.empty()) {
+      listener_registry_.child_registrations.erase(spec_it);
+    }
+  } else {
+    return false;
   }
-  return nullptr;
+
+  listener_registry_.draining.push_back(
+      ActiveListenerRegistry::DrainingEntry{kind, spec, key, reg});
+  return true;
+}
+
+void DatabaseInternal::FinishServerCancel(
+    const std::shared_ptr<EventRegistration>& reg) {
+  PruneDrainingRegistration(reg);
+}
+
+void DatabaseInternal::PruneDrainingRegistration(
+    const std::shared_ptr<EventRegistration>& reg) {
+  if (!reg ||
+      reg->listener_kind() == EventRegistration::ListenerKind::kInternal) {
+    return;
+  }
+  MutexLock lock(listener_mutex_);
+  if (reg->HasAnyActiveCallback()) {
+    return;
+  }
+  auto& draining = listener_registry_.draining;
+  draining.erase(
+      std::remove_if(
+          draining.begin(), draining.end(),
+          [&reg](const ActiveListenerRegistry::DrainingEntry& entry) {
+            return entry.registration.get() == reg.get();
+          }),
+      draining.end());
+}
+
+size_t DatabaseInternal::DrainingRegistrationCountForTesting() {
+  MutexLock lock(listener_mutex_);
+  return listener_registry_.draining.size();
 }
 
 void DatabaseInternal::EnsureRepo() {
-  MutexLock lock(repo_mutex_);
-  if (!repo_) {
-    repo_ = std::make_unique<Repo>(app_, this, database_url_.c_str(), &logger_,
-                                   persistence_enabled_);
+  bool persistence_enabled = false;
+  {
+    std::unique_lock<std::mutex> lock(repo_mutex_);
+    repo_cv_.wait(lock, [this]() { return !repo_initializing_; });
+    if (repo_ != nullptr || is_shutting_down()) {
+      return;
+    }
+    repo_initializing_ = true;
+    persistence_enabled = persistence_enabled_;
+  }
+
+  // Construct Repo outside repo_mutex_ because HostInfo acquires g_app_mutex,
+  // while ~App() holds g_app_mutex when invoking DatabaseInternal::Shutdown().
+  auto new_repo =
+      std::make_unique<Repo>(app_, this, database_url_.c_str(), &logger_,
+                             persistence_enabled, api_client_);
+  {
+    std::lock_guard<std::mutex> lock(repo_mutex_);
+    if (!is_shutting_down()) {
+      repo_ = std::move(new_repo);
+    }
+    repo_initializing_ = false;
+    repo_cv_.notify_all();
+  }
+  if (new_repo != nullptr) {
+    new_repo->Shutdown();
+    new_repo.reset();
   }
 }
 

@@ -363,6 +363,11 @@ FutureHandle ReferenceCountedFutureImpl::AllocInternal(
   // Backings get deleted in ReleaseFuture() and ~ReferenceCountedFutureImpl().
   FutureBackingData* backing = new FutureBackingData(data, delete_data_fn);
 
+  // Declare before lock so any displaced previous last result releases
+  // strictly after mutex_ is unlocked, preventing payload destructors from
+  // running while holding ReferenceCountedFutureImpl::mutex_.
+  FutureBase previous_last_result;
+
   // Allocate a unique handle and insert the new backing into the map.
   // Note that it's theoretically possible to have a handle collision if we
   // allocate four billion more handles before releasing one. We ignore this
@@ -377,6 +382,7 @@ FutureHandle ReferenceCountedFutureImpl::AllocInternal(
   if (0 <= fn_idx && fn_idx < static_cast<int>(last_results_.size())) {
     FIREBASE_FUTURE_TRACE("API: Future handle %d (fn %d) --> %08x", handle.id(),
                           fn_idx, &last_results_[fn_idx]);
+    previous_last_result = std::move(last_results_[fn_idx]);
     last_results_[fn_idx] = FutureBase(this, handle);
   }
   FIREBASE_FUTURE_TRACE("API: Alloc complete.");
@@ -491,32 +497,37 @@ void ReferenceCountedFutureImpl::ReferenceFuture(const FutureHandle& handle) {
 }
 
 void ReferenceCountedFutureImpl::ReleaseFuture(const FutureHandle& handle) {
-  MutexLock lock(mutex_);
-  FIREBASE_FUTURE_TRACE("API: Release future %d", (int)handle.id());
+  FutureBackingData* backing_to_delete = nullptr;
+  {
+    MutexLock lock(mutex_);
+    FIREBASE_FUTURE_TRACE("API: Release future %d", (int)handle.id());
 
-  // If a Future exists with a handle, then the backing should still exist for
-  // it, too. However it might be possible during the deallocate phase when
-  // FutureBase and FutureHandle and FutureProxyManager are still having
-  // dependencies.
-  auto it = backings_.find(handle.id());
-  if (it == backings_.end()) {
-    return;
+    // If a Future exists with a handle, then the backing should still exist for
+    // it, too. However it might be possible during the deallocate phase when
+    // FutureBase and FutureHandle and FutureProxyManager are still having
+    // dependencies.
+    auto it = backings_.find(handle.id());
+    if (it == backings_.end()) {
+      return;
+    }
+
+    // Decrement the reference count.
+    FutureBackingData* backing = it->second;
+    FIREBASE_ASSERT(backing->reference_count > 0);
+    backing->reference_count--;
+
+    FIREBASE_FUTURE_TRACE("API: Release handle %d, ref count %d", handle.id(),
+                          BackingFromHandle(handle.id())->reference_count);
+
+    // If asynchronous call is no longer referenced, detach the backing struct
+    // and delete it outside mutex_ so payload destructors (e.g. DataSnapshot
+    // unregistering from CleanupNotifier) never run under mutex_.
+    if (backing->reference_count == 0) {
+      backings_.erase(it);
+      backing_to_delete = backing;
+    }
   }
-
-  // Decrement the reference count.
-  FutureBackingData* backing = it->second;
-  FIREBASE_ASSERT(backing->reference_count > 0);
-  backing->reference_count--;
-
-  FIREBASE_FUTURE_TRACE("API: Release handle %d, ref count %d", handle.id(),
-                        BackingFromHandle(handle.id())->reference_count);
-
-  // If asynchronous call is no longer referenced, delete the backing struct.
-  if (backing->reference_count == 0) {
-    backings_.erase(it);
-    delete backing;
-    backing = nullptr;
-  }
+  delete backing_to_delete;
 }
 
 FutureStatus ReferenceCountedFutureImpl::GetFutureStatus(

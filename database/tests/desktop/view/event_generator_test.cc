@@ -14,6 +14,7 @@
 
 #include "database/src/desktop/view/event_generator.h"
 
+#include <memory>
 #include <vector>
 
 #include "app/src/include/firebase/variant.h"
@@ -44,23 +45,21 @@ class EventGeneratorTest : public testing::Test {
     });
     event_cache_ = IndexedVariant(data_cache_, query_spec_.params);
     value_registration_ =
-        new ValueEventRegistration(nullptr, nullptr, QuerySpec());
+        std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
     child_registration_ =
-        new ChildEventRegistration(nullptr, nullptr, QuerySpec());
-    event_registrations_ = std::vector<std::unique_ptr<EventRegistration>>();
-    event_registrations_.push_back(
-        std::move(std::unique_ptr<EventRegistration>(value_registration_)));
-    event_registrations_.push_back(
-        std::move(std::unique_ptr<EventRegistration>(child_registration_)));
+        std::make_shared<ChildEventRegistration>(nullptr, nullptr, QuerySpec());
+    event_registrations_ = std::vector<std::shared_ptr<EventRegistration>>();
+    event_registrations_.push_back(value_registration_);
+    event_registrations_.push_back(child_registration_);
   }
 
  protected:
   QuerySpec query_spec_;
   Variant data_cache_;
   IndexedVariant event_cache_;
-  ValueEventRegistration* value_registration_;
-  ChildEventRegistration* child_registration_;
-  std::vector<std::unique_ptr<EventRegistration>> event_registrations_;
+  std::shared_ptr<ValueEventRegistration> value_registration_;
+  std::shared_ptr<ChildEventRegistration> child_registration_;
+  std::vector<std::shared_ptr<EventRegistration>> event_registrations_;
 };
 
 class EventGeneratorDeathTest : public EventGeneratorTest {};

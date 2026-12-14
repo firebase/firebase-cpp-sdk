@@ -21,7 +21,6 @@
 #include "app/rest/transport_builder.h"
 #include "app/rest/transport_curl.h"
 #include "app/rest/util.h"
-#include "app/src/callback.h"
 #include "app/src/function_registry.h"
 #include "app/src/semaphore.h"
 #include "app/src/thread.h"
@@ -37,8 +36,6 @@
 #include "database/src/desktop/util_desktop.h"
 
 namespace firebase {
-
-using callback::NewCallback;
 
 namespace database {
 namespace internal {
@@ -106,8 +103,17 @@ QueryInternal::QueryInternal(const QueryInternal& internal)
 }
 
 QueryInternal& QueryInternal::operator=(const QueryInternal& internal) {
+  if (this == &internal) {
+    return *this;
+  }
+  if (database_) {
+    database_->future_manager().ReleaseFutureApi(&future_api_id_);
+  }
   database_ = internal.database_;
   query_spec_ = internal.query_spec_;
+  if (database_) {
+    database_->future_manager().AllocFutureApi(&future_api_id_, kQueryFnCount);
+  }
   return *this;
 }
 
@@ -118,182 +124,208 @@ QueryInternal::QueryInternal(QueryInternal&& internal)
     database_->future_manager().MoveFutureApi(&internal.future_api_id_,
                                               &future_api_id_);
   }
+  internal.database_ = nullptr;
 }
 
 QueryInternal& QueryInternal::operator=(QueryInternal&& internal) {
+  if (this == &internal) {
+    return *this;
+  }
+  if (database_) {
+    database_->future_manager().ReleaseFutureApi(&future_api_id_);
+  }
   database_ = internal.database_;
   query_spec_ = std::move(internal.query_spec_);
   if (database_) {
     database_->future_manager().MoveFutureApi(&internal.future_api_id_,
                                               &future_api_id_);
   }
+  internal.database_ = nullptr;
   return *this;
 }
 
-QueryInternal::~QueryInternal() {}
+QueryInternal::~QueryInternal() {
+  if (database_) {
+    database_->future_manager().ReleaseFutureApi(&future_api_id_);
+  }
+}
 
 class SingleValueEventRegistration : public ValueEventRegistration {
  public:
   SingleValueEventRegistration(DatabaseInternal* database,
+                               Repo::ThisRef repo_ref,
                                std::unique_ptr<SingleValueListener> listener,
                                const QuerySpec& query_spec)
       : ValueEventRegistration(database, listener.get(), query_spec),
-        active_(true),
-        database_(database),
+        repo_ref_(std::move(repo_ref)),
         listener_(std::move(listener)) {}
 
+  ListenerKind listener_kind() const override {
+    return ListenerKind::kInternal;
+  }
+  const void* listener_key() const override { return nullptr; }
+
   void FireEvent(const Event& event) override {
-    if (active_) {
-      active_ = false;
-      ValueEventRegistration::FireEvent(event);
-      CleanUp();
-    }
+    MarkRemoved();
+    ScheduleRemoval();
+    ValueEventRegistration::FireEvent(event);
   }
 
   void FireCancelEvent(Error error) override {
-    if (active_) {
-      active_ = false;
-      ValueEventRegistration::FireCancelEvent(error);
-      CleanUp();
-    }
+    MarkRemoved();
+    ScheduleRemoval();
+    ValueEventRegistration::FireCancelEvent(error);
   }
 
  private:
-  void CleanUp() {
-    // Remove the listener associated with this event registration.
-    // This will immediately mark this registration as removed, and schedule the
-    // registration to be removed and deleted from the sync tree. Because the
-    // registration owns the Listener, the listener will be cleaned up safely as
-    // well.
-    QueryInternal query(database_, query_spec());
-    query.RemoveValueListener(listener_.get());
+  void ScheduleRemoval() {
+    std::shared_ptr<EventRegistration> self = SelfSharedPtr();
+    Repo::ThisRef ref = repo_ref_;
+    Repo::ThisRefLock lock(&ref);
+    Repo* repo = lock.GetReference();
+    if (repo != nullptr && repo->is_initialized()) {
+      repo->scheduler().Schedule([ref, self = std::move(self)]() mutable {
+        Repo::ThisRefLock inner_lock(&ref);
+        Repo* locked_repo = inner_lock.GetReference();
+        if (locked_repo != nullptr) {
+          locked_repo->RemoveEventCallback(self);
+        }
+      });
+    }
   }
 
-  bool active_;
-  DatabaseInternal* database_;
+  Repo::ThisRef repo_ref_;
   std::unique_ptr<SingleValueListener> listener_;
 };
 
 Future<DataSnapshot> QueryInternal::GetValue() {
+  if (database_ == nullptr) {
+    return Future<DataSnapshot>();
+  }
   SafeFutureHandle<DataSnapshot> handle =
       query_future()->SafeAlloc<DataSnapshot>(kQueryFnGetValue,
                                               DataSnapshot(nullptr));
-  auto listener = std::make_unique<SingleValueListener>(database_, query_spec_,
-                                                        query_future(), handle);
-  void* listener_ptr = listener.get();
-  AddEventRegistration(std::make_unique<SingleValueEventRegistration>(
-                           database_, std::move(listener), query_spec_),
-                       listener_ptr);
+  Repo* repo = database_->repo();
+  if (database_->is_shutting_down() || repo == nullptr ||
+      !repo->is_initialized()) {
+    query_future()->Complete(handle, kErrorUnavailable,
+                             GetErrorMessage(kErrorUnavailable));
+    return MakeFuture(query_future(), handle);
+  }
+  auto listener = std::make_unique<SingleValueListener>(query_future(), handle);
+  auto registration = std::make_shared<SingleValueEventRegistration>(
+      database_, repo->this_ref(), std::move(listener), query_spec_);
+  ScheduleAddEventRegistration(std::move(registration));
   return MakeFuture(query_future(), handle);
 }
 
 Future<DataSnapshot> QueryInternal::GetValueLastResult() {
+  if (database_ == nullptr) {
+    return Future<DataSnapshot>();
+  }
   return static_cast<const Future<DataSnapshot>&>(
       query_future()->LastResult(kQueryFnGetValue));
 }
 
 void QueryInternal::AddValueListener(ValueListener* listener) {
-  ValueListenerCleanupData cleanup_data(query_spec_);
-  AddEventRegistration(std::make_unique<ValueEventRegistration>(
-                           database_, listener, query_spec_),
-                       static_cast<void*>(listener));
-  database_->RegisterValueListener(query_spec_, listener,
-                                   std::move(cleanup_data));
+  if (listener == nullptr || database_ == nullptr ||
+      database_->is_shutting_down()) {
+    return;
+  }
+  Repo* repo = database_->repo();
+  if (repo == nullptr || !repo->is_initialized()) {
+    return;
+  }
+  auto registration = std::make_shared<ValueEventRegistration>(
+      database_, listener, query_spec_);
+  if (!database_->RegisterValueListener(query_spec_, listener, registration)) {
+    if (!database_->is_shutting_down()) {
+      database_->logger()->LogWarning(
+          "Query::AddValueListener (URL = %s): You may not register the same "
+          "ValueListener more than once on the same Query.",
+          query_spec_.path.c_str());
+    }
+    return;
+  }
+  ScheduleAddEventRegistration(std::move(registration));
 }
 
 void QueryInternal::RemoveValueListener(ValueListener* listener) {
-  RemoveEventRegistration(listener, query_spec_);
-  database_->UnregisterValueListener(query_spec_, listener);
+  if (database_ == nullptr) {
+    return;
+  }
+  if (listener == nullptr) {
+    RemoveAllValueListeners();
+    return;
+  }
+  database_->RemoveValueListener(query_spec_, listener);
 }
 
 void QueryInternal::RemoveAllValueListeners() {
-  RemoveEventRegistration(static_cast<void*>(nullptr), query_spec_);
-  database_->UnregisterAllValueListeners(query_spec_);
-}
-
-void QueryInternal::AddEventRegistration(
-    std::unique_ptr<EventRegistration> registration, void* listener_ptr) {
-  database_->AddEventRegistration(query_spec_, listener_ptr,
-                                  registration.get());
-  // NewCallback() does not allow you to pass in a move-only object
-  // such as the unique_ptr above. To avoid the need for that, we can
-  // wrap the unique_ptr into a shared_ptr. This will allow us to
-  // safely pass it to the callback, which will then release the pointer
-  // from the unique_ptr and create its own unique_ptr.
-  //
-  // This guarantees that the pointer is always owned by something: either the
-  // shared_ptr created here, or (once it's removed from the inner unique_ptr)
-  // the newly-created unique_ptr in the callback.
-  //
-  // TODO(b/289284829): Refactor NewCallback to support move semantics for
-  // callback arguments.
-  std::shared_ptr<std::unique_ptr<EventRegistration>> reg_wrapped =
-      std::make_shared<std::unique_ptr<EventRegistration>>(
-          std::move(registration));
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref,
-         std::shared_ptr<std::unique_ptr<EventRegistration>> reg_ptr_shared) {
-        Repo::ThisRefLock lock(&ref);
-        // Transfer ownership of the internal pointer to a new unique_ptr.
-        EventRegistration* reg_ptr = reg_ptr_shared->release();
-        std::unique_ptr<EventRegistration> reg(reg_ptr);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->AddEventCallback(std::move(reg));
-        }
-      },
-      database_->repo()->this_ref(), reg_wrapped));
-}
-
-void QueryInternal::RemoveEventRegistration(void* listener_ptr,
-                                            const QuerySpec& query_spec) {
-  // When a listener is removed, immediately invalidate its event registration
-  // before scheduling it for removal from the database. From the point of view
-  // of the main thread, it has now been removed and no more callbacks should be
-  // called on it. This prevents race conditions that would make it impossible
-  // to know when it is safe to delete a listener pointer.
-  auto* registration =
-      database_->ActiveEventRegistration(query_spec, listener_ptr);
-  if (registration) {
-    registration->set_status(EventRegistration::kRemoved);
+  if (database_ == nullptr) {
+    return;
   }
+  database_->RemoveAllValueListeners(query_spec_);
+}
 
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref, void* listener_ptr, QuerySpec query_spec) {
+void QueryInternal::ScheduleAddEventRegistration(
+    std::shared_ptr<EventRegistration> registration) {
+  if (database_ == nullptr || database_->is_shutting_down()) {
+    return;
+  }
+  Repo* repo = database_->repo();
+  if (repo == nullptr || !repo->is_initialized()) {
+    return;
+  }
+  repo->scheduler().Schedule(
+      [ref = repo->this_ref(), reg = std::move(registration)]() mutable {
         Repo::ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->RemoveEventCallback(listener_ptr, query_spec);
+        Repo* locked_repo = lock.GetReference();
+        if (locked_repo != nullptr) {
+          locked_repo->AddEventCallback(std::move(reg));
         }
-      },
-      database_->repo()->this_ref(), listener_ptr, query_spec));
-}
-
-void QueryInternal::RemoveEventRegistration(ValueListener* listener,
-                                            const QuerySpec& query_spec) {
-  RemoveEventRegistration(static_cast<void*>(listener), query_spec);
-}
-
-void QueryInternal::RemoveEventRegistration(ChildListener* listener,
-                                            const QuerySpec& query_spec) {
-  RemoveEventRegistration(static_cast<void*>(listener), query_spec);
+      });
 }
 
 void QueryInternal::AddChildListener(ChildListener* listener) {
-  ChildListenerCleanupData cleanup_data(query_spec_);
-  AddEventRegistration(std::make_unique<ChildEventRegistration>(
-                           database_, listener, query_spec_),
-                       static_cast<void*>(listener));
-  database_->RegisterChildListener(query_spec_, listener,
-                                   std::move(cleanup_data));
+  if (listener == nullptr || database_ == nullptr ||
+      database_->is_shutting_down()) {
+    return;
+  }
+  Repo* repo = database_->repo();
+  if (repo == nullptr || !repo->is_initialized()) {
+    return;
+  }
+  auto registration = std::make_shared<ChildEventRegistration>(
+      database_, listener, query_spec_);
+  if (!database_->RegisterChildListener(query_spec_, listener, registration)) {
+    if (!database_->is_shutting_down()) {
+      database_->logger()->LogWarning(
+          "Query::AddChildListener (URL = %s): You may not register the same "
+          "ChildListener more than once on the same Query.",
+          query_spec_.path.c_str());
+    }
+    return;
+  }
+  ScheduleAddEventRegistration(std::move(registration));
 }
 
 void QueryInternal::RemoveChildListener(ChildListener* listener) {
-  RemoveEventRegistration(listener, query_spec_);
-  database_->UnregisterChildListener(query_spec_, listener);
+  if (database_ == nullptr) {
+    return;
+  }
+  if (listener == nullptr) {
+    RemoveAllChildListeners();
+    return;
+  }
+  database_->RemoveChildListener(query_spec_, listener);
 }
 
 void QueryInternal::RemoveAllChildListeners() {
-  RemoveEventRegistration(static_cast<void*>(nullptr), query_spec_);
-  database_->UnregisterAllChildListeners(query_spec_);
+  if (database_ == nullptr) {
+    return;
+  }
+  database_->RemoveAllChildListeners(query_spec_);
 }
 
 DatabaseReferenceInternal* QueryInternal::GetReference() {
@@ -301,15 +333,21 @@ DatabaseReferenceInternal* QueryInternal::GetReference() {
 }
 
 void QueryInternal::SetKeepSynchronized(bool keep_synchronized) {
-  Repo::scheduler().Schedule(NewCallback(
-      [](Repo::ThisRef ref, QuerySpec query_spec, bool keep_synchronized) {
-        Repo::ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          lock.GetReference()->SetKeepSynchronized(query_spec,
-                                                   keep_synchronized);
-        }
-      },
-      database_->repo()->this_ref(), query_spec_, keep_synchronized));
+  if (database_ == nullptr || database_->is_shutting_down()) {
+    return;
+  }
+  Repo* repo = database_->repo();
+  if (repo == nullptr || !repo->is_initialized()) {
+    return;
+  }
+  repo->scheduler().Schedule([ref = repo->this_ref(), query_spec = query_spec_,
+                              keep_synchronized]() mutable {
+    Repo::ThisRefLock lock(&ref);
+    Repo* locked_repo = lock.GetReference();
+    if (locked_repo != nullptr) {
+      locked_repo->SetKeepSynchronized(query_spec, keep_synchronized);
+    }
+  });
 }
 
 QueryInternal* QueryInternal::OrderByChild(const char* path) {

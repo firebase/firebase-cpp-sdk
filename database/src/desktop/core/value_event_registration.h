@@ -49,6 +49,12 @@ class ValueEventRegistration : public EventRegistration {
 
   bool MatchesListener(const void* listener_ptr) const override;
 
+  ListenerKind listener_kind() const override { return ListenerKind::kValue; }
+
+  const void* listener_key() const override {
+    return static_cast<const void*>(listener_);
+  }
+
  private:
   DatabaseInternal* database_;
   ValueListener* listener_;

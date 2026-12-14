@@ -34,7 +34,7 @@ namespace internal {
 std::vector<Event> GenerateEventsForChanges(
     const QuerySpec& query_spec, const std::vector<Change>& changes,
     const IndexedVariant& event_cache,
-    const std::vector<std::unique_ptr<EventRegistration>>& event_registrations);
+    const std::vector<std::shared_ptr<EventRegistration>>& event_registrations);
 
 }  // namespace internal
 }  // namespace database

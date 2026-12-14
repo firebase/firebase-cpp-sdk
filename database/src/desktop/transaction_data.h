@@ -27,6 +27,7 @@
 #include "app/src/path.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "database/src/common/query_spec.h"
+#include "database/src/desktop/core/event_registration.h"
 #include "database/src/include/firebase/database/listener.h"
 #include "database/src/include/firebase/database/transaction.h"
 
@@ -59,14 +60,14 @@ struct TransactionData {
   };
 
   // This constructor is primarily used for testing
-  TransactionData() : delete_context(nullptr), outstanding_listener(nullptr) {}
+  TransactionData() : delete_context(nullptr), event_registration() {}
 
   // Constructor to capture all data for a RunTransaction request
   TransactionData(const SafeFutureHandle<DataSnapshot>& handle,
                   ReferenceCountedFutureImpl* ref_future, const Path& path,
                   DoTransactionWithContext function, void* context,
                   void (*delete_context)(void*), bool trigger_local_events,
-                  std::unique_ptr<ValueListener> outstanding_listener)
+                  std::shared_ptr<EventRegistration> event_registration)
       : future_handle(handle),
         ref_future(ref_future),
         path(path),
@@ -74,7 +75,7 @@ struct TransactionData {
         context(context),
         delete_context(delete_context),
         trigger_local_events(trigger_local_events),
-        outstanding_listener(std::move(outstanding_listener)),
+        event_registration(std::move(event_registration)),
         status(kStatusInitializing),
         retry_count(0) {}
 
@@ -103,8 +104,8 @@ struct TransactionData {
   // Not sure what this is.  Should be related to SyncTree
   bool trigger_local_events;
 
-  // Reference to the listener for this transaction to keep local cache fresh
-  std::unique_ptr<ValueListener> outstanding_listener;
+  // Internal registration for this transaction to keep local cache fresh.
+  std::shared_ptr<EventRegistration> event_registration;
 
   // Transaction order to ensure transactions are rerun in order.
   uint64_t transaction_order;

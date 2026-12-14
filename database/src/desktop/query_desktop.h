@@ -100,37 +100,15 @@ class QueryInternal {
   // Get the Future for the QueryInternal.
   ReferenceCountedFutureImpl* query_future();
 
-  void AddEventRegistration(std::unique_ptr<EventRegistration> registration,
-                            void* listener_ptr);
-
-  void RemoveEventRegistration(void* listener_ptr, const QuerySpec& query_spec);
-  void RemoveEventRegistration(ValueListener* listener,
-                               const QuerySpec& query_spec);
-  void RemoveEventRegistration(ChildListener* listener,
-                               const QuerySpec& query_spec);
-
-  ValueListener* value_listener_;
+  void ScheduleAddEventRegistration(
+      std::shared_ptr<EventRegistration> registration);
 
   // The memory location of this member variable is used to look up our
   // ReferenceCountedFutureImpl. We can't use "this" because QueryInternal and
   // DatabaseReferenceInternal require two separate ReferenceCountedFutureImpl
   // instances, but have the same "this" pointer as one is a subclass of the
   // other.
-  int future_api_id_;
-};
-
-struct ValueListenerCleanupData {
-  explicit ValueListenerCleanupData(const QuerySpec& query_spec)
-      : query_spec(query_spec) {}
-
-  QuerySpec query_spec;
-};
-
-struct ChildListenerCleanupData {
-  explicit ChildListenerCleanupData(const QuerySpec& query_spec)
-      : query_spec(query_spec) {}
-
-  QuerySpec query_spec;
+  int future_api_id_ = 0;
 };
 
 }  // namespace internal

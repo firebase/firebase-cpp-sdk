@@ -27,7 +27,6 @@
 #include "app/rest/curl/tls_policy.h"
 #include "app/src/app_common.h"
 #include "app/src/assert.h"
-#include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "curl/curl.h"
 
@@ -80,7 +79,8 @@ constexpr int kMaxFramesPerReceivePass = 256;
 WebSocketClientImpl::WebSocketClientImpl(
     const std::string& uri, const std::string& user_agent, Logger* logger,
     scheduler::Scheduler* scheduler, const std::string& app_check_token,
-    WebSocketClientEventHandler* handler /*=nullptr*/)
+    WebSocketClientEventHandler* handler /*=nullptr*/,
+    const std::string& api_client /*=""*/)
     : uri_(uri),
       handler_(handler),
       multi_(nullptr),
@@ -100,6 +100,7 @@ WebSocketClientImpl::WebSocketClientImpl(
       frame_in_progress_(false),
       current_send_offset_(0),
       user_agent_(user_agent),
+      api_client_(api_client),
       app_check_token_mutex_(Mutex::kModeNonRecursive),
       app_check_token_(app_check_token),
       logger_(logger),
@@ -377,10 +378,9 @@ void WebSocketClientImpl::ConnectOnLoop(int timeout_ms) {
     return;
   }
 
-  const char* api_client = App::GetUserAgent();
-  if (api_client != nullptr && api_client[0] != '\0') {
+  if (!api_client_.empty()) {
     std::string api_client_header =
-        std::string(app_common::kApiClientHeader) + ": " + api_client;
+        std::string(app_common::kApiClientHeader) + ": " + api_client_;
     if (!append_header(api_client_header.c_str())) {
       OnError();
       return;

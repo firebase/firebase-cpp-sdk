@@ -57,7 +57,8 @@ std::atomic<uint32_t> Connection::next_log_id_(0);
 Connection::Connection(scheduler::Scheduler* scheduler, const HostInfo& info,
                        const char* opt_last_session_id,
                        ConnectionEventHandler* event_handler, Logger* logger,
-                       const std::string& app_check_token)
+                       const std::string& app_check_token,
+                       const std::string& api_client)
     : safe_this_(this),
       event_handler_(event_handler),
       scheduler_(scheduler),
@@ -77,7 +78,7 @@ Connection::Connection(scheduler::Scheduler* scheduler, const HostInfo& info,
 
   // Create web socket client regardless of its implementation
   client_ = CreateWebSocketClient(host_info_, this, opt_last_session_id, logger,
-                                  scheduler, app_check_token);
+                                  scheduler, app_check_token, api_client);
 }
 
 Connection::~Connection() {
@@ -88,14 +89,12 @@ Connection::~Connection() {
   // Destroy the client so that no more event will be triggered from this point.
   client_.reset(nullptr);
 
-  // Cancel the keep_alive_handler_.  The handle is not thread-safe, so cancel
-  // in worker thread.
-  scheduler_->Schedule(new callback::CallbackValue1<scheduler::RequestHandle>(
-      keep_alive_handler_, [](scheduler::RequestHandle handler) {
-        if (handler.IsValid() && !handler.IsCancelled()) {
-          FIREBASE_DEV_ASSERT(handler.Cancel());
-        }
-      }));
+  // Cancel keep_alive_handler_ directly. RequestHandle::Cancel() is
+  // thread-safe under RequestStatusBlock::mutex, and ClearReference() above
+  // guarantees no concurrent OnOpen() is writing keep_alive_handler_.
+  if (keep_alive_handler_.IsValid() && !keep_alive_handler_.IsCancelled()) {
+    keep_alive_handler_.Cancel();
+  }
 }
 
 void Connection::Open() {
@@ -417,11 +416,16 @@ void Connection::OnConnectionShutdown(const std::string& reason) {
   logger_->LogDebug("%s Connection shutdown command received. Shutting down...",
                     log_id_.c_str());
 
+  ConnectionRef self = safe_this_;
   event_handler_->OnKill(reason);
 
-  // OnKill can result in the client being torn down, so check for that.
-  if (client_) {
-    Close(kDisconnectReasonShutdownMessage);
+  // OnKill can destroy this Connection synchronously (via
+  // PersistentConnection::OnDisconnect -> realtime_.reset()), so re-validate
+  // self before accessing any member.
+  ConnectionRefLock self_lock(&self);
+  Connection* connection = self_lock.GetReference();
+  if (connection != nullptr && connection->client_) {
+    connection->Close(kDisconnectReasonShutdownMessage);
   }
 }
 

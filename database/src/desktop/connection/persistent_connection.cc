@@ -113,12 +113,14 @@ std::string GetDebugQuerySpecString(const QuerySpec& query_spec) {
 PersistentConnection::PersistentConnection(
     App* app, const HostInfo& info,
     PersistentConnectionEventHandler* event_handler,
-    scheduler::Scheduler* scheduler, Logger* logger)
+    scheduler::Scheduler* scheduler, Logger* logger,
+    const std::string& api_client)
     : pending_get_token_attempt_(0),
       app_(app),
       safe_this_(this),
       scheduler_(scheduler),
       host_info_(info),
+      api_client_(api_client),
       event_handler_(event_handler),
       realtime_(nullptr),
       connection_state_(kDisconnected),
@@ -493,6 +495,24 @@ void PersistentConnection::OnDisconnectCancel(const Path& path,
   }
 }
 
+void PersistentConnection::ScheduleInterrupt() {
+  scheduler_->Schedule([ref = safe_this_]() mutable {
+    ThisRefLock lock(&ref);
+    if (auto* connection = lock.GetReference()) {
+      connection->Interrupt();
+    }
+  });
+}
+
+void PersistentConnection::ScheduleResume() {
+  scheduler_->Schedule([ref = safe_this_]() mutable {
+    ThisRefLock lock(&ref);
+    if (auto* connection = lock.GetReference()) {
+      connection->Resume();
+    }
+  });
+}
+
 void PersistentConnection::Interrupt() { InterruptInternal(kInterruptManual); }
 
 void PersistentConnection::Resume() { ResumeInternal(kInterruptManual); }
@@ -624,7 +644,7 @@ void PersistentConnection::TryScheduleReconnect() {
 }
 
 void PersistentConnection::OnTokenFutureComplete(
-    ThisRef safe_ref, PendingToken PersistentConnection::*token_member,
+    ThisRef safe_ref, PendingToken PersistentConnection::* token_member,
     const Future<std::string>& result_data) {
   ThisRefLock outer_lock(&safe_ref);
   auto* connection = outer_lock.GetReference();
@@ -769,7 +789,7 @@ void PersistentConnection::OpenNetworkConnection() {
   realtime_ = std::make_unique<Connection>(
       scheduler_, host_info_,
       last_session_id_.empty() ? nullptr : last_session_id_.c_str(), this,
-      logger_, app_check_token_);
+      logger_, app_check_token_, api_client_);
   realtime_->Open();
 }
 

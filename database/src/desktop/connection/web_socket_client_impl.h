@@ -62,7 +62,8 @@ class WebSocketClientImpl : public WebSocketClientInterface {
   WebSocketClientImpl(const std::string& uri, const std::string& user_agent,
                       Logger* logger, scheduler::Scheduler* scheduler,
                       const std::string& app_check_token,
-                      WebSocketClientEventHandler* handler = nullptr);
+                      WebSocketClientEventHandler* handler = nullptr,
+                      const std::string& api_client = "");
   ~WebSocketClientImpl() override;
 
   // WebSocketClientImpl is neither copyable nor movable.
@@ -205,6 +206,10 @@ class WebSocketClientImpl : public WebSocketClientInterface {
 
   // User agent used when opening the connection.
   std::string user_agent_;
+
+  // Snapshotted App::GetUserAgent() value for X-Goog-Api-Client header so the
+  // I/O thread never acquires g_app_mutex during ~App().
+  const std::string api_client_;
 
   // Mutex guarding app_check_token_ (written from the scheduler thread, read
   // on the I/O thread when connecting).

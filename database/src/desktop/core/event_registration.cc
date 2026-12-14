@@ -14,39 +14,85 @@
 
 #include "database/src/desktop/core/event_registration.h"
 
+#include <algorithm>
+#include <mutex>
+#include <thread>
+
 namespace firebase {
 namespace database {
 namespace internal {
 
 EventRegistration::~EventRegistration() {}
 
-void EventRegistration::SafelyFireEvent(const Event& event) {
-  // Ensure that the listener has not already been removed.
-  //
-  // The main thread may remove listeners at any time, so we should not call any
-  // callbacks on a listener that has been removed. This does not protect
-  // callbacks that are currently running when the listener is removed: those
-  // must handled by a mutex from within the callback.
-  if (status_ == kRemoved) {
-    return;
+template <typename Fn>
+void EventRegistration::RunGuardedCallback(Fn&& fn) {
+  const std::thread::id self_tid = std::this_thread::get_id();
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (status_ == kRemoved) {
+      return;
+    }
+    active_callback_threads_.push_back(self_tid);
   }
 
-  FireEvent(event);
+  struct CallbackExitGuard {
+    EventRegistration* reg;
+    std::thread::id tid;
+    ~CallbackExitGuard() {
+      std::lock_guard<std::mutex> lock(reg->state_mutex_);
+      auto it = std::find(reg->active_callback_threads_.begin(),
+                          reg->active_callback_threads_.end(), tid);
+      if (it != reg->active_callback_threads_.end()) {
+        reg->active_callback_threads_.erase(it);
+      }
+      reg->state_cv_.notify_all();
+    }
+  } exit_guard{this, self_tid};
+
+  fn();
+}
+
+void EventRegistration::SafelyFireEvent(const Event& event) {
+  RunGuardedCallback([this, &event]() { FireEvent(event); });
 }
 
 void EventRegistration::SafelyFireCancelEvent(Error error) {
-  // Ensure that the listener has not already been removed.
-  //
-  // The main thread may remove listeners at any time, so we should not call any
-  // callbacks on a listener that has been removed. This does not protect
-  // callbacks that are currently running when the listener is removed: those
-  // must handled by a mutex from within the callback.
-  if (status_ == kRemoved) {
-    return;
-  }
-
-  FireCancelEvent(error);
+  RunGuardedCallback([this, error]() { FireCancelEvent(error); });
 }
+
+void EventRegistration::MarkRemoved() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  status_ = kRemoved;
+}
+
+bool EventRegistration::MarkRemovedAndHasAnyActiveCallback() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  status_ = kRemoved;
+  return !active_callback_threads_.empty();
+}
+
+bool EventRegistration::HasAnyActiveCallback() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return !active_callback_threads_.empty();
+}
+
+void EventRegistration::CancelAndWait() {
+  const std::thread::id self_tid = std::this_thread::get_id();
+  std::unique_lock<std::mutex> lock(state_mutex_);
+  status_ = kRemoved;
+  state_cv_.wait(lock, [this, self_tid]() {
+    return std::none_of(
+        active_callback_threads_.begin(), active_callback_threads_.end(),
+        [self_tid](std::thread::id tid) { return tid != self_tid; });
+  });
+}
+
+EventRegistration::Status EventRegistration::status() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return status_;
+}
+
+bool EventRegistration::IsRemoved() const { return status() == kRemoved; }
 
 }  // namespace internal
 }  // namespace database

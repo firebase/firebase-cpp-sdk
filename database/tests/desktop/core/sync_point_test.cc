@@ -67,12 +67,11 @@ TEST_F(SyncPointTest, IsNotEmpty) {
   WriteTree writes_cache;
   WriteTreeRef writes_cache_ref(Path(), &writes_cache);
   CacheNode server_cache;
-  ValueEventRegistration* event_registration =
-      new ValueEventRegistration(nullptr, nullptr, QuerySpec());
+  auto event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, QuerySpec());
 
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<EventRegistration>(event_registration), writes_cache_ref,
-      server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(event_registration, writes_cache_ref,
+                                   server_cache, &persistence_manager_);
 
   EXPECT_FALSE(sync_point_.IsEmpty());
 }
@@ -105,17 +104,17 @@ TEST_F(SyncPointTest, AddEventRegistration) {
   QueryParams child_params;
   child_params.start_at_value = 111;
   QuerySpec child_spec(path, child_params);
-  ValueEventRegistration* value_event_registration =
-      new ValueEventRegistration(nullptr, nullptr, value_spec);
-  ChildEventRegistration* child_event_registration =
-      new ChildEventRegistration(nullptr, nullptr, child_spec);
+  auto value_event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, value_spec);
+  auto child_event_registration =
+      std::make_shared<ChildEventRegistration>(nullptr, nullptr, child_spec);
 
   std::vector<Event> value_events = sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(value_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
+      value_event_registration, writes_cache_ref, server_cache,
+      &persistence_manager_);
   std::vector<Event> child_events = sync_point_.AddEventRegistration(
-      std::unique_ptr<ChildEventRegistration>(child_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
+      child_event_registration, writes_cache_ref, server_cache,
+      &persistence_manager_);
 
   std::vector<const View*> view_results = sync_point_.GetIncompleteQueryViews();
 
@@ -141,13 +140,13 @@ TEST_F(SyncPointTest, AddEventRegistration) {
             ViewCache(expected_value_local_cache, expected_server_cache));
 
   EXPECT_THAT(view_results[0]->event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {value_event_registration}));
+              Pointwise(SmartPtrRawPtrEq(), {value_event_registration.get()}));
 
   EXPECT_EQ(view_results[1]->query_spec(), child_spec);
   EXPECT_EQ(view_results[1]->view_cache(),
             ViewCache(expected_child_local_cache, expected_server_cache));
   EXPECT_THAT(view_results[1]->event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {child_event_registration}));
+              Pointwise(SmartPtrRawPtrEq(), {child_event_registration.get()}));
 }
 
 TEST_F(SyncPointTest, RemoveEventRegistration_FromCompleteView) {
@@ -172,19 +171,18 @@ TEST_F(SyncPointTest, RemoveEventRegistration_FromCompleteView) {
   WriteTree writes_cache;
   WriteTreeRef writes_cache_ref(Path(), &writes_cache);
 
-  ValueEventRegistration* value_event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
-  ValueEventRegistration* another_value_event_registration =
-      new ValueEventRegistration(nullptr, &another_listener,
-                                 another_query_spec);
+  auto value_event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
+  auto another_value_event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &another_listener,
+                                               another_query_spec);
 
   // Add some EventRegistrations...
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(value_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(another_value_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(value_event_registration, writes_cache_ref,
+                                   server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(another_value_event_registration,
+                                   writes_cache_ref, server_cache,
+                                   &persistence_manager_);
 
   // ...And then remove one of them.
   std::vector<QuerySpec> removed_specs;
@@ -210,7 +208,7 @@ TEST_F(SyncPointTest, RemoveEventRegistration_FromCompleteView) {
   EXPECT_EQ(view->query_spec(), query_spec);
   EXPECT_EQ(view->view_cache(), expected_view_cache);
   EXPECT_THAT(view->event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {value_event_registration}));
+              Pointwise(SmartPtrRawPtrEq(), {value_event_registration.get()}));
 }
 
 TEST_F(SyncPointTest, RemoveEventRegistration_FromIncompleteView) {
@@ -232,19 +230,18 @@ TEST_F(SyncPointTest, RemoveEventRegistration_FromIncompleteView) {
   WriteTree writes_cache;
   WriteTreeRef writes_cache_ref(Path(), &writes_cache);
 
-  ValueEventRegistration* value_event_registration =
-      new ValueEventRegistration(nullptr, &listener, query_spec);
-  ValueEventRegistration* another_value_event_registration =
-      new ValueEventRegistration(nullptr, &another_listener,
-                                 another_query_spec);
+  auto value_event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &listener, query_spec);
+  auto another_value_event_registration =
+      std::make_shared<ValueEventRegistration>(nullptr, &another_listener,
+                                               another_query_spec);
 
   // Add some EventRegistrations...
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(value_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(another_value_event_registration),
-      writes_cache_ref, server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(value_event_registration, writes_cache_ref,
+                                   server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(another_value_event_registration,
+                                   writes_cache_ref, server_cache,
+                                   &persistence_manager_);
 
   // ...And then remove one of them.
   std::vector<QuerySpec> removed_specs;
@@ -270,7 +267,7 @@ TEST_F(SyncPointTest, RemoveEventRegistration_FromIncompleteView) {
   EXPECT_EQ(view->query_spec(), query_spec);
   EXPECT_EQ(view->view_cache(), expected_view_cache);
   EXPECT_THAT(view->event_registrations(),
-              Pointwise(SmartPtrRawPtrEq(), {value_event_registration}));
+              Pointwise(SmartPtrRawPtrEq(), {value_event_registration.get()}));
 }
 
 TEST_F(SyncPointTest, GetCompleteServerCache) {
@@ -298,18 +295,15 @@ TEST_F(SyncPointTest, GetCompleteServerCache) {
   WriteTree writes_cache;
   WriteTreeRef writes_cache_ref(Path(), &writes_cache);
 
-  ValueEventRegistration* apples_event_registration =
-      new ValueEventRegistration(nullptr, &apples_listener, apples_query_spec);
-  ValueEventRegistration* bananas_event_registration =
-      new ValueEventRegistration(nullptr, &bananas_listener,
-                                 bananas_query_spec);
+  auto apples_event_registration = std::make_shared<ValueEventRegistration>(
+      nullptr, &apples_listener, apples_query_spec);
+  auto bananas_event_registration = std::make_shared<ValueEventRegistration>(
+      nullptr, &bananas_listener, bananas_query_spec);
 
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(apples_event_registration),
-      writes_cache_ref, apples_server_cache, &persistence_manager_);
-  sync_point_.AddEventRegistration(
-      std::unique_ptr<ValueEventRegistration>(bananas_event_registration),
-      writes_cache_ref, bananas_server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(apples_event_registration, writes_cache_ref,
+                                   apples_server_cache, &persistence_manager_);
+  sync_point_.AddEventRegistration(bananas_event_registration, writes_cache_ref,
+                                   bananas_server_cache, &persistence_manager_);
 
   QueryParams carrots_query_params;
   carrots_query_params.equal_to_value = "Carrots";
@@ -343,7 +337,7 @@ TEST_F(SyncPointTest, GetCompleteView_FromQuerySpecThatLoadsAllData) {
   CacheNode good_server_cache(IndexedVariant(Variant("good"), good_params),
                               true, true);
   sync_point_.AddEventRegistration(
-      std::make_unique<ValueEventRegistration>(nullptr, nullptr, good_spec),
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, good_spec),
       write_tree_ref, good_server_cache, &persistence_manager_);
 
   // Values to feed to AddEventRegistration that will not result in an
@@ -355,7 +349,7 @@ TEST_F(SyncPointTest, GetCompleteView_FromQuerySpecThatLoadsAllData) {
   CacheNode incorrect_server_cache(IndexedVariant(Variant("bad"), bad_params),
                                    true, true);
   sync_point_.AddEventRegistration(
-      std::make_unique<ValueEventRegistration>(nullptr, nullptr, bad_spec),
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, bad_spec),
       write_tree_ref, incorrect_server_cache, &persistence_manager_);
 
   const View* result = sync_point_.GetCompleteView();
@@ -378,7 +372,7 @@ TEST_F(SyncPointTest, GetCompleteView_FromQuerySpecThatDoesNotLoadsAllData) {
   CacheNode incorrect_server_cache(IndexedVariant(Variant("bad"), bad_params),
                                    true, true);
   sync_point_.AddEventRegistration(
-      std::make_unique<ValueEventRegistration>(nullptr, nullptr, bad_spec),
+      std::make_shared<ValueEventRegistration>(nullptr, nullptr, bad_spec),
       write_tree_ref, incorrect_server_cache, &persistence_manager_);
 
   EXPECT_EQ(sync_point_.GetCompleteView(), nullptr);

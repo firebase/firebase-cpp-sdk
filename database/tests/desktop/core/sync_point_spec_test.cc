@@ -135,13 +135,13 @@ class TestEventRegistration : public EventRegistration {
   Event GenerateEvent(const Change& change,
                       const QuerySpec& query_spec) override {
     if (change.event_type == kEventTypeValue) {
-      return Event(kEventTypeValue, this,
+      return Event(kEventTypeValue, SelfSharedPtr(),
                    DataSnapshotInternal(
                        nullptr, change.indexed_variant.variant(),
                        QuerySpec(query_spec.path.GetChild(change.child_key),
                                  change.indexed_variant.query_params())));
     } else {
-      return Event(change.event_type, this,
+      return Event(change.event_type, SelfSharedPtr(),
                    DataSnapshotInternal(
                        nullptr, change.indexed_variant.variant(),
                        QuerySpec(query_spec.path.GetChild(change.child_key),
@@ -161,6 +161,12 @@ class TestEventRegistration : public EventRegistration {
   bool MatchesListener(const void* listener_ptr) const override {
     return static_cast<const void*>(this) == listener_ptr;
   }
+
+  ListenerKind listener_kind() const override {
+    return ListenerKind::kInternal;
+  }
+
+  const void* listener_key() const override { return nullptr; }
 };
 
 std::unique_ptr<QueryInternal> ParseQuery(
@@ -234,7 +240,7 @@ void SyncTreeTest::RunTest(const test_data::TestCase* test_spec,
 
   int current_write_id = 0;
 
-  std::map<int, EventRegistration*> registrations;
+  std::map<int, std::shared_ptr<EventRegistration>> registrations;
   for (const test_data::Step* spec : *test_spec->steps()) {
     if (spec->comment()) {
       logger_.LogInfo(" > %s", spec->comment()->c_str());
@@ -252,31 +258,32 @@ void SyncTreeTest::RunTest(const test_data::TestCase* test_spec,
         if (spec->params()) {
           query = ParseQuery(std::move(query), spec->params());
         }
-        EventRegistration* event_registration = nullptr;
+        std::shared_ptr<EventRegistration> event_registration;
         int callback_id = spec->callbackId();
         if (callback_id != 0 && registrations.count(callback_id) != 0) {
-          event_registration = new TestEventRegistration(
+          event_registration = std::make_shared<TestEventRegistration>(
               registrations[callback_id]->query_spec());
         } else {
-          event_registration = new TestEventRegistration(query->query_spec());
+          event_registration =
+              std::make_shared<TestEventRegistration>(query->query_spec());
           if (callback_id != 0) {
             registrations[callback_id] = event_registration;
           }
         }
-        std::vector<Event> actual = sync_tree_->AddEventRegistration(
-            std::unique_ptr<EventRegistration>(event_registration));
+        std::vector<Event> actual =
+            sync_tree_->AddEventRegistration(std::move(event_registration));
         EXPECT_THAT(actual, Pointwise(EventEq(), expected));
         break;
       }
       case test_data::StepType_unlisten: {
-        EventRegistration* event_registration = nullptr;
         int callback_id = spec->callbackId();
         EXPECT_TRUE(callback_id != 0 && registrations.count(callback_id) != 0);
-        event_registration = registrations[callback_id];
+        std::shared_ptr<EventRegistration> event_registration =
+            registrations[callback_id];
         ASSERT_NE(event_registration, nullptr);
         std::vector<Event> actual = sync_tree_->RemoveEventRegistration(
             event_registration->query_spec(),
-            static_cast<void*>(event_registration), kErrorNone);
+            static_cast<void*>(event_registration.get()), kErrorNone);
         EXPECT_THAT(actual, Pointwise(EventEq(), expected));
         break;
       }
@@ -367,8 +374,10 @@ void SyncTreeTest::RunOne(const char* name) {
 }
 
 TEST(EventEqTest, Matcher) {
-  TestEventRegistration event_registration((QuerySpec()));
-  TestEventRegistration another_event_registration((QuerySpec()));
+  auto event_registration =
+      std::make_shared<TestEventRegistration>(QuerySpec());
+  auto another_event_registration =
+      std::make_shared<TestEventRegistration>(QuerySpec());
 
   QueryParams query_params;
   QueryParams different_query_params;
@@ -382,22 +391,22 @@ TEST(EventEqTest, Matcher) {
 
   // These events should all be considered equal, even if they differ in a few
   // specific ways.
-  Event event(kEventTypeValue, &event_registration, snapshot, "previous");
-  Event same_event(kEventTypeValue, &event_registration, snapshot, "previous");
+  Event event(kEventTypeValue, event_registration, snapshot, "previous");
+  Event same_event(kEventTypeValue, event_registration, snapshot, "previous");
   Event different_registration_event(
-      kEventTypeValue, &another_event_registration, snapshot, "previous");
-  Event different_query_params_event(kEventTypeValue, &event_registration,
+      kEventTypeValue, another_event_registration, snapshot, "previous");
+  Event different_query_params_event(kEventTypeValue, event_registration,
                                      snapshot, "previous");
 
   // These events should not be considered equal, as they each differ in
   // important, critical ways.
-  Event null_snapshot_event(kEventTypeValue, &event_registration, snapshot,
+  Event null_snapshot_event(kEventTypeValue, event_registration, snapshot,
                             "previous");
   null_snapshot_event.snapshot = Optional<DataSnapshotInternal>();
-  Event different_snapshot_value_event(kEventTypeValue, &event_registration,
+  Event different_snapshot_value_event(kEventTypeValue, event_registration,
                                        snapshot_with_different_value,
                                        "previous");
-  Event different_prevname_event(kEventTypeValue, &event_registration, snapshot,
+  Event different_prevname_event(kEventTypeValue, event_registration, snapshot,
                                  "next");
 
   EXPECT_THAT(std::make_tuple(event, same_event), EventEq());

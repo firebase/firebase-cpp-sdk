@@ -26,13 +26,20 @@ namespace internal {
 
 void InfoListenProvider::StartListening(const QuerySpec& query_spec,
                                         const Tag& tag) {
-  repo_->scheduler().Schedule([this, query_spec]() {
-    const Variant& value = VariantGetChild(info_data_, query_spec.path);
-    if (!VariantIsEmpty(value)) {
-      repo_->PostEvents(
-          sync_tree_->ApplyServerOverwrite(query_spec.path, value));
-    }
-  });
+  (void)tag;
+  repo_->scheduler().Schedule(
+      [this, ref = repo_->this_ref(), query_spec]() mutable {
+        Repo::ThisRefLock lock(&ref);
+        Repo* repo = lock.GetReference();
+        if (repo == nullptr) {
+          return;
+        }
+        const Variant& value = VariantGetChild(info_data_, query_spec.path);
+        if (!VariantIsEmpty(value)) {
+          repo->PostEvents(
+              sync_tree_->ApplyServerOverwrite(query_spec.path, value));
+        }
+      });
 }
 
 void InfoListenProvider::StopListening(const QuerySpec& query_spec,
