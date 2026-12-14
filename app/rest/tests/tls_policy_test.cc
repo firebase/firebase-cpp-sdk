@@ -59,6 +59,26 @@ TEST_F(TlsPolicyTest, ApplyTlsPolicyReportsSetoptFailure) {
   EXPECT_NE(ApplyTlsPolicy(nullptr), CURLE_OK);
 }
 
+TEST_F(TlsPolicyTest, RevokeBestEffortSslOptionsAreAcceptedByLibcurl) {
+  // ApplyTlsPolicy() sets CURLSSLOPT_REVOKE_BEST_EFFORT on Windows for both
+  // origin and HTTPS proxy legs. Pin the libcurl contract across all platforms
+  // that both options accept the bitmask cleanly (and idempotently).
+  UniqueEasy easy(curl_easy_init());
+  ASSERT_NE(easy, nullptr);
+  CURLcode first_error = CURLE_OK;
+  const auto revoke_best_effort =
+      static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT);  // NOLINT
+  ApplyOpt(easy.get(), CURLOPT_SSL_OPTIONS, revoke_best_effort, &first_error);
+  ApplyOpt(easy.get(), CURLOPT_PROXY_SSL_OPTIONS, revoke_best_effort,
+           &first_error);
+  EXPECT_EQ(first_error, CURLE_OK);
+  // Setting the options a second time on the same handle must remain valid.
+  ApplyOpt(easy.get(), CURLOPT_SSL_OPTIONS, revoke_best_effort, &first_error);
+  ApplyOpt(easy.get(), CURLOPT_PROXY_SSL_OPTIONS, revoke_best_effort,
+           &first_error);
+  EXPECT_EQ(first_error, CURLE_OK);
+}
+
 TEST_F(TlsPolicyTest, CachedPathsAreStable) {
   // The cached accessors must return the same pointer on every call so libcurl
   // never observes a dangling or changing string.

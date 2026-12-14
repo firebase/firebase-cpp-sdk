@@ -43,11 +43,15 @@ namespace curl {
 //        resolved at *runtime* by LinuxCaBundlePath() and
 //        LinuxCaDirectoryPath() rather than the path libcurl detected on the
 //        build machine.
-//    Revocation checking is whatever the TLS backend does by default; the SDK
-//    does not configure it.
-//  * The same verification, version floor and CA location are applied to the
-//    TLS leg to an HTTPS proxy (CURLOPT_PROXY_*), if one is configured through
-//    libcurl's proxy environment variables.
+//    Revocation checking on Windows uses CURLSSLOPT_REVOKE_BEST_EFFORT so
+//    Schannel still checks revocation when CRL/OCSP endpoints are reachable
+//    and rejects revoked certificates, while tolerating missing or offline
+//    revocation endpoints (such as enterprise TLS-inspecting proxies that omit
+//    CRL distribution points, matching Apple SecTrust's best-effort behavior
+//    on macOS). Other backends use their default behavior.
+//  * The same verification, version floor, revocation options and CA location
+//    are applied to the TLS leg to an HTTPS proxy (CURLOPT_PROXY_*), if one is
+//    configured through libcurl's proxy environment variables.
 //
 // Returns the first non-CURLE_OK result from curl_easy_setopt(), or CURLE_OK.
 CURLcode ApplyTlsPolicy(CURL* easy);

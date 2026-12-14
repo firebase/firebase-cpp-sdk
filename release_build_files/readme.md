@@ -615,6 +615,13 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Windows Desktop): Enabled best-effort Schannel certificate
+      revocation checking (`CURLSSLOPT_REVOKE_BEST_EFFORT`) for REST and
+      Realtime Database WebSocket connections (including HTTPS proxy legs) so
+      TLS handshakes no longer fail behind enterprise TLS-inspecting proxies
+      that omit CRL/OCSP endpoints or when revocation servers are offline,
+      while still rejecting revoked certificates when endpoints are reachable.
+      ([#1963](https://github.com/firebase/firebase-cpp-sdk/issues/1963))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

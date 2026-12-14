@@ -85,6 +85,21 @@ CURLcode ApplyTlsPolicy(CURL* easy) {
   ApplyOpt(easy, CURLOPT_PROXY_SSLVERSION,
            static_cast<long>(CURL_SSLVERSION_TLSv1_2),  // NOLINT
            &first_error);
+#if defined(_WIN32)
+  // Configure Windows Schannel for best-effort certificate revocation checking
+  // on both origin and HTTPS proxy connections. Revocation is still checked
+  // and revoked certificates are still rejected when CRL/OCSP endpoints are
+  // reachable, while missing or offline revocation endpoints (for example,
+  // enterprise TLS-inspecting proxies that omit CRL distribution points,
+  // producing CRYPT_E_NO_REVOCATION_CHECK / CRYPT_E_REVOCATION_OFFLINE) do not
+  // abort the handshake.
+  ApplyOpt(easy, CURLOPT_SSL_OPTIONS,
+           static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT),  // NOLINT
+           &first_error);
+  ApplyOpt(easy, CURLOPT_PROXY_SSL_OPTIONS,
+           static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT),  // NOLINT
+           &first_error);
+#endif  // defined(_WIN32)
 #ifdef FIREBASE_SSL_CAPATH
   // Explicitly setting CURLOPT_CAINFO (even to nullptr) marks
   // ssl.custom_cafile = TRUE inside libcurl, which stops it from substituting
