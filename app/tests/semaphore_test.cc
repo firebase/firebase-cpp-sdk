@@ -84,6 +84,44 @@ TEST(SemaphoreTest, TimedWait) {
       0.20 * firebase::internal::kMillisecondsPerSecond);
 }
 
+TEST(SemaphoreTest, TimedWaitZeroTimeout) {
+  firebase::Semaphore sem(0);
+
+  EXPECT_FALSE(sem.TimedWait(0));
+
+  sem.Post();
+  EXPECT_TRUE(sem.TimedWait(0));
+  EXPECT_FALSE(sem.TimedWait(0));
+}
+
+TEST(SemaphoreTest, TimedWaitAlreadySignaled) {
+  firebase::Semaphore sem(1);
+
+  int64_t start_ms = firebase::internal::GetTimestamp();
+  EXPECT_TRUE(sem.TimedWait(firebase::internal::kMillisecondsPerSecond));
+  int64_t finish_ms = firebase::internal::GetTimestamp();
+
+  EXPECT_LT(finish_ms - start_ms,
+            firebase::internal::kMillisecondsPerSecond / 2);
+}
+
+TEST(SemaphoreTest, DestroyWithPositiveInitialCount) {
+  {
+    firebase::Semaphore untouched(3);
+  }
+  {
+    firebase::Semaphore partially_consumed(3);
+    EXPECT_TRUE(partially_consumed.TryWait());
+  }
+  {
+    firebase::Semaphore fully_consumed(3);
+    EXPECT_TRUE(fully_consumed.TryWait());
+    EXPECT_TRUE(fully_consumed.TryWait());
+    EXPECT_TRUE(fully_consumed.TryWait());
+    EXPECT_FALSE(fully_consumed.TryWait());
+  }
+}
+
 #if FIREBASE_PLATFORM_ANDROID || FIREBASE_PLATFORM_LINUX
 // Use a global variable for `sigusr1_received` because there is no way to pass
 // a context to the signal handler (https://stackoverflow.com/q/64713130).

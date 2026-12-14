@@ -143,7 +143,7 @@ set(app_android_SRCS
     src/uuid.cc)
 set(app_ios_SRCS
     src/app_ios.mm
-    src/util_apple.mm
+    src/semaphore_apple.cc
     src/util_ios.mm
     src/uuid_ios_darwin.mm)
 
@@ -197,8 +197,8 @@ else()
         src/secure/user_secure_darwin_internal.mm
         src/filesystem_apple.mm
         src/locale_apple.mm
-        src/uuid_ios_darwin.mm
-        src/util_apple.mm)
+        src/semaphore_apple.cc
+        src/uuid_ios_darwin.mm)
   else()
     # Linux requires libsecret.
     pkg_check_modules(LIBSECRET libsecret-1)
@@ -252,7 +252,6 @@ set(utility_common_HDRS
     src/no_destructor.h
     src/optional.h
     src/path.h
-    src/pthread_condvar.h
     src/reference_count.h
     src/reference_counted_future_impl.h
     src/scheduler.h

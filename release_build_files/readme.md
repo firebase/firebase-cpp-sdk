@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (macOS, iOS, tvOS): Replaced POSIX named semaphores (`sem_open`)
+      with Grand Central Dispatch (`dispatch_semaphore_t`) in `Semaphore`,
+      fixing macOS App Sandbox failures (high CPU utilization or name-length
+      crashes) and removing the need to set `FBAppGroupEntitlementName` in
+      `Info.plist`.
+      ([#1045](https://github.com/firebase/firebase-cpp-sdk/issues/1045))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
