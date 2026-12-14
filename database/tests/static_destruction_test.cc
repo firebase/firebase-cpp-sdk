@@ -66,6 +66,7 @@ TEST(DatabaseStaticDestructionTest, DatabaseOwnedByStaticIsDestroyedAfterMain) {
   g_exit_time_owner.database.reset(
       Database::GetInstance(g_exit_time_owner.app.get()));
   ASSERT_NE(g_exit_time_owner.database, nullptr);
+  g_exit_time_owner.database->set_persistence_enabled(true);
 
   g_exit_time_owner.app_destroyed_first.reset(
       App::Create(TestAppOptions(), "app_destroyed_first"));

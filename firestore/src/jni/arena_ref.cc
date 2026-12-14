@@ -22,6 +22,7 @@
 
 #include "app/src/assert.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "firestore/src/jni/env.h"
 #include "firestore/src/jni/loader.h"
 #include "firestore/src/jni/object.h"
@@ -69,9 +70,10 @@ class ObjectArena {
   ObjectArena& operator=(const ObjectArena&) = delete;
   ObjectArena& operator=(ObjectArena&&) = delete;
 
-  // Delete the destructor to prevent the global singleton instance from being
-  // deleted.
-  ~ObjectArena() = delete;
+  // Defaulted because std::is_constructible<ObjectArena> requires an accessible
+  // non-deleted destructor; NoDestructor<ObjectArena> ensures the file-local
+  // singleton is never destroyed.
+  ~ObjectArena() = default;
 
   // Initialize the global singleton instance of this class.
   // This function must be invoked prior to invoking any other static or
@@ -119,17 +121,17 @@ class ObjectArena {
     env.get()->CallStaticVoidMethod(java_class_, remove_, id);
   }
 
- private:
-  // Make the constructor private so that instances cannot be created, except
-  // for the global singleton instance.
+  // Public so NoDestructor<ObjectArena> can construct the file-local singleton.
   ObjectArena() = default;
 
+ private:
   static ObjectArena& GetOrCreateSingletonInstance() {
-    // Create the global singleton instance on the heap so that the destructor
-    // is never invoked. This avoids potential use-after-free issues on
-    // application shutdown where some other static object's destructor tries to
-    // use the global singleton instance _after_ its destructor has run.
-    static auto* instance = new ObjectArena;
+    // Store the global singleton instance in NoDestructor so that its
+    // destructor is never invoked without leaking a heap allocation. This
+    // avoids potential use-after-free issues on application shutdown where some
+    // other static object's destructor tries to use the global singleton
+    // instance _after_ its destructor has run.
+    static NoDestructor<ObjectArena> instance;
     return *instance;
   }
 

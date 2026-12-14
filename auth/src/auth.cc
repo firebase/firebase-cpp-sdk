@@ -56,20 +56,21 @@ DEFINE_FIREBASE_VERSION_STRING(FirebaseAuth);
 // The global map of Apps to Auths. Each App can have at most one Auth,
 // and an Auth requires an App. So, the user acquires the Auth via an App
 // reference.
+// The mutex is wrapped in NoDestructor so it outlives static teardown; the map
+// itself is lazily allocated on insert and deleted when empty so no CRT heap
+// nodes (such as MSVC std::map sentinel/proxy nodes) remain allocated at exit.
 // TODO(jsanmiya): Ensure all the Auths are destroyed on shutdown.
-// Function-local static wrapped in NoDestructor so it is constructed on first
-// use and never destroyed; an Auth owned by a static (e.g. a static
-// std::unique_ptr<Auth>) can still remove itself during process exit.
-static std::map<App*, Auth*>& Auths() {
-  static NoDestructor<std::map<App*, Auth*>> auths;
-  return *auths;
+static std::map<App*, Auth*>* g_auths = nullptr;
+static Mutex& AuthsMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
 }
-Mutex* g_auths_mutex = new Mutex();
 
-// Must be called with *g_auths_mutex held.
+// Must be called with AuthsMutex() held.
 static Auth* FindAuthLocked(App* app) {
-  std::map<App*, Auth*>::iterator it = Auths().find(app);
-  if (it != Auths().end()) {
+  if (g_auths == nullptr) return nullptr;
+  std::map<App*, Auth*>::iterator it = g_auths->find(app);
+  if (it != g_auths->end()) {
     return it->second;
   }
   return nullptr;
@@ -77,7 +78,7 @@ static Auth* FindAuthLocked(App* app) {
 
 // static
 Auth* Auth::GetAuth(App* app, InitResult* init_result_out) {
-  MutexLock lock(*g_auths_mutex);
+  MutexLock lock(AuthsMutex());
   // Return the Auth if it already exists.
   Auth* existing_auth = FindAuthLocked(app);
   if (existing_auth) {
@@ -98,7 +99,10 @@ Auth* Auth::GetAuth(App* app, InitResult* init_result_out) {
 
   // Stick it in the global map so we remember it, and can delete it on
   // shutdown.
-  Auths()[app] = auth;
+  if (g_auths == nullptr) {
+    g_auths = new std::map<App*, Auth*>();
+  }
+  (*g_auths)[app] = auth;
 
   if (init_result_out) *init_result_out = kInitResultSuccess;
   return auth;
@@ -106,7 +110,7 @@ Auth* Auth::GetAuth(App* app, InitResult* init_result_out) {
 
 // static
 Auth* Auth::FindAuth(App* app) {
-  MutexLock lock(*g_auths_mutex);
+  MutexLock lock(AuthsMutex());
   return FindAuthLocked(app);
 }
 
@@ -137,7 +141,7 @@ Auth::Auth(App* app, void* auth_impl) : auth_data_(new AuthData) {
 }
 
 void Auth::DeleteInternal() {
-  MutexLock lock(*g_auths_mutex);
+  MutexLock lock(AuthsMutex());
 
   if (!auth_data_) return;
 
@@ -157,15 +161,19 @@ void Auth::DeleteInternal() {
 
   int num_auths_remaining = 0;
   {
-    // Remove `this` from the Auths map by its owning App key.
-    std::map<App*, Auth*>& auths = Auths();
-    auto it = auths.find(auth_data_->app);
-    if (it != auths.end()) {
-      LogDebug("Deleting Auth %p for App %p", this, it->first);
-      auths.erase(it);
+    // Remove `this` from the g_auths map by its owning App key.
+    if (g_auths != nullptr) {
+      auto it = g_auths->find(auth_data_->app);
+      if (it != g_auths->end()) {
+        LogDebug("Deleting Auth %p for App %p", this, it->first);
+        g_auths->erase(it);
+      }
+      num_auths_remaining = static_cast<int>(g_auths->size());
+      if (g_auths->empty()) {
+        delete g_auths;
+        g_auths = nullptr;
+      }
     }
-
-    num_auths_remaining = auths.size();
   }
 
   auth_data_->ClearListeners();

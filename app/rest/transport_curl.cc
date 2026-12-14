@@ -28,6 +28,7 @@
 #include "app/src/assert.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/include/firebase/internal/platform.h"
+#include "app/src/no_destructor.h"
 #include "app/src/semaphore.h"
 #include "app/src/thread.h"
 #include "app/src/util.h"
@@ -323,12 +324,15 @@ CurlThread* g_curl_thread = nullptr;
 int g_initialize_count = 0;
 
 // Mutex for Curl initialization.
-Mutex* g_initialize_mutex = new Mutex();
+Mutex& InitializeMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
 
 }  // namespace
 
 void InitTransportCurl() {
-  MutexLock lock(*g_initialize_mutex);
+  MutexLock lock(InitializeMutex());
   if (g_initialize_count == 0) {
     // Initialize curl.
     curl::AcquireCurlGlobal();
@@ -341,7 +345,7 @@ void InitTransportCurl() {
 }
 
 void CleanupTransportCurl() {
-  MutexLock lock(*g_initialize_mutex);
+  MutexLock lock(InitializeMutex());
   assert(g_initialize_count > 0);
   g_initialize_count--;
   if (g_initialize_count == 0) {

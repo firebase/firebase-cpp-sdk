@@ -26,6 +26,7 @@
 #include "app/src/include/firebase/internal/platform.h"
 #include "app/src/include/firebase/version.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "app/src/util.h"
 #include "firestore/src/common/compiler_info.h"
 #include "firestore/src/common/exception_common.h"
@@ -92,11 +93,14 @@ FirestoreMap::key_type MakeKey(App* app, std::string database_id) {
   return std::make_pair(app, std::move(database_id));
 }
 
-Mutex* g_firestores_lock = new Mutex();
+Mutex& FirestoresLock() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
 FirestoreMap* g_firestores = nullptr;
 
 // Ensures that the cache is initialized.
-// Prerequisite: `g_firestores_lock` must be locked before calling this
+// Prerequisite: `FirestoresLock()` must be locked before calling this
 // function.
 FirestoreMap* FirestoreCache() {
   if (!g_firestores) {
@@ -105,7 +109,7 @@ FirestoreMap* FirestoreCache() {
   return g_firestores;
 }
 
-// Prerequisite: `g_firestores_lock` must be locked before calling this
+// Prerequisite: `FirestoresLock()` must be locked before calling this
 // function.
 Firestore* FindFirestoreInCache(App* app,
                                 const std::string& database_id,
@@ -182,7 +186,7 @@ Firestore* Firestore::GetInstance(App* app,
   ValidateApp(app);
   ValidateDatabase(db_name);
 
-  MutexLock lock(*g_firestores_lock);
+  MutexLock lock(FirestoresLock());
   Firestore* from_cache = FindFirestoreInCache(app, db_name, init_result_out);
   if (from_cache) {
     return from_cache;
@@ -198,7 +202,7 @@ Firestore* Firestore::CreateFirestore(App* app,
   SIMPLE_HARD_ASSERT(internal != nullptr,
                      "Provided FirestoreInternal must not be null.");
 
-  MutexLock lock(*g_firestores_lock);
+  MutexLock lock(FirestoresLock());
 
   const std::string& database_id = internal->database_name();
   Firestore* from_cache =
@@ -258,7 +262,7 @@ Firestore::Firestore(FirestoreInternal* internal)
 Firestore::~Firestore() { DeleteInternal(); }
 
 void Firestore::DeleteInternal() {
-  MutexLock lock(*g_firestores_lock);
+  MutexLock lock(FirestoresLock());
 
   if (!internal_) return;
 

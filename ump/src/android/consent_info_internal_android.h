@@ -51,8 +51,6 @@ void ReleaseClasses(JNIEnv* env);
 
 namespace internal {
 ::firebase::Mutex& CachedUmpEmbeddedFilesMutex();
-extern std::vector<::firebase::internal::EmbeddedFile>*
-    g_cached_ump_embedded_files;
 
 class ConsentInfoInternalAndroid : public ConsentInfoInternal {
  public:

@@ -18,6 +18,7 @@
 #include "app/src/app_ios.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/future.h"
+#include "app/src/no_destructor.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/util.h"
 #include "database/src/include/firebase/database/database_reference.h"
@@ -93,12 +94,10 @@ void DatabaseInternal::GoOnline() { [impl() goOnline]; }
 
 void DatabaseInternal::PurgeOutstandingWrites() { [impl() purgeOutstandingWrites]; }
 
-static std::string* g_sdk_version = nullptr;
 const char* DatabaseInternal::GetSdkVersion() {
-  if (g_sdk_version == nullptr) {
-    g_sdk_version = new std::string([[FIRDatabase sdkVersion] UTF8String]);
-  }
-  return g_sdk_version->c_str();
+  static const NoDestructor<std::string> sdk_version(
+      [[FIRDatabase sdkVersion] UTF8String]);
+  return sdk_version->c_str();
 }
 
 void DatabaseInternal::SetPersistenceEnabled(bool enabled) {

@@ -20,16 +20,27 @@
 
 #include <algorithm>
 
+#include "app/src/no_destructor.h"
+
 namespace firebase {
 
-Mutex *CleanupNotifier::cleanup_notifiers_by_owner_mutex_ = new Mutex();
-std::map<void *, CleanupNotifier *>
-    *CleanupNotifier::cleanup_notifiers_by_owner_;
+namespace {
+
+// Guards CleanupNotifier::owners_ and
+// CleanupNotifier::cleanup_notifiers_by_owner_.
+Mutex& CleanupNotifiersByOwnerMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
+
+}  // namespace
+
+std::map<void*, CleanupNotifier*>* CleanupNotifier::cleanup_notifiers_by_owner_;
 
 CleanupNotifier::CleanupNotifier() : cleaned_up_(false) {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   if (!cleanup_notifiers_by_owner_) {
-    cleanup_notifiers_by_owner_ = new std::map<void *, CleanupNotifier *>();
+    cleanup_notifiers_by_owner_ = new std::map<void*, CleanupNotifier*>();
   }
 }
 
@@ -37,7 +48,7 @@ CleanupNotifier::~CleanupNotifier() {
   CleanupAll();
   UnregisterAllOwners();
   {
-    MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+    MutexLock lock(CleanupNotifiersByOwnerMutex());
     if (cleanup_notifiers_by_owner_ && cleanup_notifiers_by_owner_->empty()) {
       delete cleanup_notifiers_by_owner_;
       cleanup_notifiers_by_owner_ = nullptr;
@@ -45,7 +56,7 @@ CleanupNotifier::~CleanupNotifier() {
   }
 }
 
-void CleanupNotifier::RegisterObject(void *object, CleanupCallback callback) {
+void CleanupNotifier::RegisterObject(void* object, CleanupCallback callback) {
   MutexLock lock(mutex_);
   auto i = callbacks_.find(object);
   if (i != callbacks_.end()) {
@@ -55,7 +66,7 @@ void CleanupNotifier::RegisterObject(void *object, CleanupCallback callback) {
   }
 }
 
-void CleanupNotifier::UnregisterObject(void *object) {
+void CleanupNotifier::UnregisterObject(void* object) {
   MutexLock lock(mutex_);
   callbacks_.erase(object);
 }
@@ -64,7 +75,7 @@ void CleanupNotifier::CleanupAll() {
   MutexLock lock(mutex_);
   if (!cleaned_up_) {
     while (callbacks_.begin() != callbacks_.end()) {
-      std::pair<void *, CleanupCallback> object_and_callback =
+      std::pair<void*, CleanupCallback> object_and_callback =
           *callbacks_.begin();
       object_and_callback.second(object_and_callback.first);
       UnregisterObject(object_and_callback.first);
@@ -74,14 +85,14 @@ void CleanupNotifier::CleanupAll() {
 }
 
 void CleanupNotifier::UnregisterAllOwners() {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   while (owners_.begin() != owners_.end()) {
     UnregisterOwner(this, owners_[0]);
   }
 }
 
-void CleanupNotifier::RegisterOwner(CleanupNotifier *notifier, void *owner) {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+void CleanupNotifier::RegisterOwner(CleanupNotifier* notifier, void* owner) {
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   assert(cleanup_notifiers_by_owner_);
   auto it = cleanup_notifiers_by_owner_->find(owner);
   if (it != cleanup_notifiers_by_owner_->end()) UnregisterOwner(it);
@@ -89,28 +100,28 @@ void CleanupNotifier::RegisterOwner(CleanupNotifier *notifier, void *owner) {
   notifier->owners_.push_back(owner);
 }
 
-void CleanupNotifier::UnregisterOwner(CleanupNotifier *notifier, void *owner) {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+void CleanupNotifier::UnregisterOwner(CleanupNotifier* notifier, void* owner) {
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   assert(cleanup_notifiers_by_owner_);
   auto it = cleanup_notifiers_by_owner_->find(owner);
   if (it != cleanup_notifiers_by_owner_->end()) UnregisterOwner(it);
 }
 
 void CleanupNotifier::UnregisterOwner(
-    std::map<void *, CleanupNotifier *>::iterator it) {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+    std::map<void*, CleanupNotifier*>::iterator it) {
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   assert(cleanup_notifiers_by_owner_);
-  void *owner = it->first;
-  CleanupNotifier *notifier = it->second;
+  void* owner = it->first;
+  CleanupNotifier* notifier = it->second;
   cleanup_notifiers_by_owner_->erase(it);
-  auto *owners = &notifier->owners_;
+  auto* owners = &notifier->owners_;
   auto owner_it = std::find(owners->begin(), owners->end(), owner);
   assert(owner_it != owners->end());
   owners->erase(owner_it);
 }
 
-CleanupNotifier *CleanupNotifier::FindByOwner(void *owner) {
-  MutexLock lock(*cleanup_notifiers_by_owner_mutex_);
+CleanupNotifier* CleanupNotifier::FindByOwner(void* owner) {
+  MutexLock lock(CleanupNotifiersByOwnerMutex());
   if (!cleanup_notifiers_by_owner_) return nullptr;
   auto it = cleanup_notifiers_by_owner_->find(owner);
   return it != cleanup_notifiers_by_owner_->end() ? it->second : nullptr;

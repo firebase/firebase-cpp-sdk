@@ -62,6 +62,21 @@ TEST(MessagingStaticDestructionTest, ListenerOwnedByStaticIsRemovedAfterMain) {
   options.set_api_key("not_a_real_api_key");
   options.set_project_id("static-destruction-test");
   options.set_messaging_sender_id("1234567890");
+
+  // Verify Terminate() clears the listener on its own without requiring an
+  // explicit SetListener(nullptr), before arming g_exit_time_owner for
+  // post-main teardown.
+  {
+    std::unique_ptr<App> scoped_app(App::Create(options));
+    ASSERT_NE(scoped_app, nullptr);
+
+    NoOpListener scoped_listener;
+    ASSERT_EQ(Initialize(*scoped_app, &scoped_listener), kInitResultSuccess);
+    EXPECT_EQ(SetListener(&scoped_listener), &scoped_listener);
+    Terminate();
+    EXPECT_EQ(SetListener(nullptr), nullptr);
+  }
+
   g_exit_time_owner.app.reset(App::Create(options));
   ASSERT_NE(g_exit_time_owner.app, nullptr);
 

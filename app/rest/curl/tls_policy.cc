@@ -26,6 +26,9 @@
 #include <string>
 
 #include "app/rest/curl/curl_handles.h"
+#ifdef FIREBASE_SSL_CAPATH
+#include "app/src/no_destructor.h"
+#endif  // FIREBASE_SSL_CAPATH
 
 namespace firebase {
 namespace rest {
@@ -142,11 +145,9 @@ const char* LinuxCaBundlePath() {
   // Probed once per process: the answer is a property of the host, this runs
   // on every REST request and WebSocket connect, and copying the getenv()
   // result avoids handing libcurl a pointer into the environment block.
-  static const std::string* const kBundlePath = []() -> const std::string* {
-    std::string path = internal::ResolveLinuxCaBundlePath();
-    return path.empty() ? nullptr : new std::string(path);
-  }();
-  return kBundlePath != nullptr ? kBundlePath->c_str() : nullptr;
+  static const NoDestructor<std::string> kBundlePath(
+      internal::ResolveLinuxCaBundlePath());
+  return kBundlePath->empty() ? nullptr : kBundlePath->c_str();
 #else
   return nullptr;
 #endif  // FIREBASE_SSL_CAPATH
@@ -154,11 +155,9 @@ const char* LinuxCaBundlePath() {
 
 const char* LinuxCaDirectoryPath() {
 #ifdef FIREBASE_SSL_CAPATH
-  static const std::string* const kDirectoryPath = []() -> const std::string* {
-    std::string path = internal::ResolveLinuxCaDirectoryPath();
-    return path.empty() ? nullptr : new std::string(path);
-  }();
-  return kDirectoryPath != nullptr ? kDirectoryPath->c_str() : nullptr;
+  static const NoDestructor<std::string> kDirectoryPath(
+      internal::ResolveLinuxCaDirectoryPath());
+  return kDirectoryPath->empty() ? nullptr : kDirectoryPath->c_str();
 #else
   return nullptr;
 #endif  // FIREBASE_SSL_CAPATH

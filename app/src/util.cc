@@ -19,6 +19,7 @@
 #include <assert.h>
 
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -35,6 +36,7 @@
 #endif  // FIREBASE_PLATFORM_DESKTOP
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/util.h"
 
@@ -176,24 +178,37 @@ Future<void> ModuleInitializer::InitializeLastResult() {
       data_->future_impl.LastResult(kModuleInitializerInitialize));
 }
 
-std::map<std::string, AppCallback*>* AppCallback::callbacks_;
-Mutex* AppCallback::callbacks_mutex_ = new Mutex();
+namespace {
+
+// Mutex which controls access to AppCallback::callbacks_head_ during
+// notification.
+Mutex& AppCallbacksMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
+
+// Mutex which controls access to StaticFutureData::s_future_datas_.
+Mutex& StaticFuturesMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
+
+}  // namespace
+
+AppCallback* AppCallback::callbacks_head_ = nullptr;
 
 void AppCallback::NotifyAllAppCreated(
     firebase::App* app, std::map<std::string, InitResult>* results) {
   if (results) results->clear();
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return;
-  for (std::map<std::string, AppCallback*>::const_iterator it =
-           callbacks_->begin();
-       it != callbacks_->end(); ++it) {
-    const AppCallback* callback = it->second;
+  MutexLock lock(AppCallbacksMutex());
+  for (const AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
     // Register libraries whether or not the callback is enabled, since most
     // modules are not auto-initialized but should still be reported.
     callback->RegisterLibrary();
     if (callback->enabled()) {
       InitResult result = callback->NotifyAppCreated(app);
-      if (results) (*results)[it->first] = result;
+      if (results) (*results)[callback->module_name()] = result;
     }
   }
 }
@@ -207,103 +222,110 @@ void AppCallback::RegisterLibrary() const {
 }
 
 void AppCallback::NotifyAllAppDestroyed(firebase::App* app) {
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return;
-  for (std::map<std::string, AppCallback*>::const_iterator it =
-           callbacks_->begin();
-       it != callbacks_->end(); ++it) {
-    const AppCallback* callback = it->second;
+  MutexLock lock(AppCallbacksMutex());
+  for (const AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
     if (callback->enabled()) callback->NotifyAppDestroyed(app);
   }
 }
 
 // Determine whether a module callback is enabled, by name.
 bool AppCallback::GetEnabledByName(const char* name) {
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return false;
-  std::map<std::string, AppCallback*>::const_iterator it =
-      callbacks_->find(std::string(name));
-  if (it == callbacks_->end()) {
-    return false;
+  MutexLock lock(AppCallbacksMutex());
+  for (const AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
+    if (strcmp(callback->module_name(), name) == 0) {
+      return callback->enabled();
+    }
   }
-  return it->second->enabled();
+  return false;
 }
 
 // Enable a module callback by name.
 void AppCallback::SetEnabledByName(const char* name, bool enable) {
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return;
-  std::map<std::string, AppCallback*>::const_iterator it =
-      callbacks_->find(std::string(name));
-  if (it == callbacks_->end()) {
-    LogDebug("App initializer %s not found, failed to enable.", name);
-    return;
+  MutexLock lock(AppCallbacksMutex());
+  for (AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
+    if (strcmp(callback->module_name(), name) == 0) {
+      LogDebug("%s app initializer %s", name,
+               enable ? "Enabling" : "Disabling");
+      callback->set_enabled(enable);
+      return;
+    }
   }
-  LogDebug("%s app initializer %s", name, enable ? "Enabling" : "Disabling");
-  it->second->set_enabled(enable);
+  LogDebug("App initializer %s not found, failed to enable.", name);
 }
 
 void AppCallback::SetEnabledAll(bool enable) {
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return;
+  MutexLock lock(AppCallbacksMutex());
   LogDebug("%s all app initializers", enable ? "Enabling" : "Disabling");
-  for (std::map<std::string, AppCallback*>::const_iterator it =
-           callbacks_->begin();
-       it != callbacks_->end(); ++it) {
-    LogDebug("%s %s", enable ? "Enable" : "Disable", it->second->module_name());
-    it->second->set_enabled(enable);
+  for (AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
+    LogDebug("%s %s", enable ? "Enable" : "Disable", callback->module_name());
+    callback->set_enabled(enable);
   }
 }
 
 void AppCallback::ResetAllToDefaults() {
-  MutexLock lock(*callbacks_mutex_);
-  if (!callbacks_) return;
-  for (auto& entry : *callbacks_) {
-    entry.second->enabled_ = entry.second->enabled_by_default_;
-    entry.second->library_registration_enabled_ = true;
+  MutexLock lock(AppCallbacksMutex());
+  for (AppCallback* callback = callbacks_head_; callback != nullptr;
+       callback = callback->next_) {
+    callback->enabled_ = callback->enabled_by_default_;
+    callback->library_registration_enabled_ = true;
   }
 }
 
 void AppCallback::AddCallback(AppCallback* callback) {
-  if (!callbacks_) {
-    callbacks_ = new std::map<std::string, AppCallback*>();
+  AppCallback** curr = &callbacks_head_;
+  while (*curr != nullptr) {
+    int cmp = strcmp((*curr)->module_name(), callback->module_name());
+    if (cmp == 0) {
+      LogWarning(
+          "%s is already registered for callbacks on app initialization,  "
+          "ignoring.",
+          callback->module_name());
+      return;
+    }
+    if (cmp > 0) {
+      break;
+    }
+    curr = &(*curr)->next_;
   }
-  std::string name = callback->module_name();
-  if (callbacks_->find(name) != callbacks_->end()) {
-    LogWarning(
-        "%s is already registered for callbacks on app initialization,  "
-        "ignoring.",
-        name.c_str());
-  } else {
-    LogDebug("Registered app initializer %s (enabled: %d)", name.c_str(),
-             callback->enabled() ? 1 : 0);
-    (*callbacks_)[name] = callback;
-  }
+  LogDebug("Registered app initializer %s (enabled: %d)",
+           callback->module_name(), callback->enabled() ? 1 : 0);
+  callback->next_ = *curr;
+  *curr = callback;
 }
 
-Mutex* StaticFutureData::s_futures_mutex_ = new Mutex();
 std::map<const void*, StaticFutureData*>* StaticFutureData::s_future_datas_;
 
 // static
 void StaticFutureData::CleanupFutureDataForModule(
     const void* module_identifier) {
-  MutexLock lock(*s_futures_mutex_);
-
-  if (s_future_datas_ == nullptr) return;
-
-  auto it = s_future_datas_->find(module_identifier);
-  if (it != s_future_datas_->end()) {
-    StaticFutureData* existing_data = it->second;
-    if (existing_data != nullptr) delete existing_data;
-
-    s_future_datas_->erase(it);
+  StaticFutureData* existing_data = nullptr;
+  {
+    MutexLock lock(StaticFuturesMutex());
+    if (s_future_datas_ == nullptr) return;
+    auto it = s_future_datas_->find(module_identifier);
+    if (it != s_future_datas_->end()) {
+      existing_data = it->second;
+      s_future_datas_->erase(it);
+      if (s_future_datas_->empty()) {
+        delete s_future_datas_;
+        s_future_datas_ = nullptr;
+      }
+    }
   }
+  // Delete outside StaticFuturesMutex() so OnCompletion callback capture
+  // destructors cannot re-enter CleanupFutureDataForModule() or
+  // GetFutureDataForModule() while the map entry is still present.
+  delete existing_data;
 }
 
 // static
 StaticFutureData* StaticFutureData::GetFutureDataForModule(
     const void* module_identifier, int num_functions) {
-  MutexLock lock(*s_futures_mutex_);
+  MutexLock lock(StaticFuturesMutex());
 
   if (s_future_datas_ == nullptr) {
     s_future_datas_ = new std::map<const void*, StaticFutureData*>;

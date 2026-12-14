@@ -18,6 +18,7 @@
 
 #include "app/src/include/firebase/app.h"
 #include "app/tests/include/firebase/app_for_testing.h"
+#include "database/src/include/firebase/database/common.h"
 #include "gtest/gtest.h"
 
 namespace firebase {
@@ -217,6 +218,39 @@ TEST_F(DatabaseDesktopTest, PersistenceEnabledClearedWhenAppDestroyed) {
     DatabaseInternal db(recreated_app.get());
     EXPECT_FALSE(db.persistence_enabled());
   }
+}
+
+TEST_F(DatabaseDesktopTest, PersistenceMapFreedWhenEmptyAndReinitialized) {
+  {
+    DatabaseInternal db(app_.get());
+    db.SetPersistenceEnabled(true);
+    EXPECT_TRUE(db.persistence_enabled());
+  }
+  // Destroy the only App so the persistence map becomes empty and is freed.
+  app_.reset();
+
+  AppOptions options = firebase::testing::MockAppOptions();
+  options.set_database_url(kDefaultDatabaseUrl);
+  app_.reset(firebase::testing::CreateApp(options));
+  ASSERT_NE(app_, nullptr);
+  {
+    DatabaseInternal db(app_.get());
+    EXPECT_FALSE(db.persistence_enabled());
+    db.SetPersistenceEnabled(true);
+    EXPECT_TRUE(db.persistence_enabled());
+  }
+}
+
+TEST_F(DatabaseDesktopTest, SdkVersionAndServerTimestampAreStable) {
+  DatabaseInternal db(app_.get());
+  EXPECT_STREQ(db.GetSdkVersion(), "Firebase Realtime Database 0.0.1");
+  const Variant& ts1 = ServerTimestamp();
+  const Variant& ts2 = ServerTimestamp();
+  EXPECT_EQ(&ts1, &ts2);
+  ASSERT_TRUE(ts1.is_map());
+  auto it = ts1.map().find(Variant(".sv"));
+  ASSERT_NE(it, ts1.map().end());
+  EXPECT_EQ(it->second, Variant("timestamp"));
 }
 
 }  // namespace

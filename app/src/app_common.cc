@@ -279,7 +279,10 @@ class LibraryRegistry {
 };
 
 // Guards g_apps and g_default_app.
-static Mutex* g_app_mutex = new Mutex();
+static Mutex& AppMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
 static std::map<std::string, std::unique_ptr<AppData>>* g_apps = nullptr;
 static App* g_default_app = nullptr;
 LibraryRegistry* LibraryRegistry::library_registry_ = nullptr;
@@ -289,7 +292,7 @@ App* AddApp(App* app, std::map<std::string, InitResult>* results) {
   assert(app);
   App* existing_app = FindAppByName(app->name());
   FIREBASE_ASSERT_RETURN(nullptr, !existing_app);
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (IsDefaultAppName(app->name())) {
     assert(!g_default_app);
     g_default_app = app;
@@ -320,7 +323,7 @@ App* AddApp(App* app, std::map<std::string, InitResult>* results) {
 
 App* FindAppByName(const char* name) {
   assert(name);
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps) {
     auto it = g_apps->find(std::string(name));
     if (it == g_apps->end()) return nullptr;
@@ -336,7 +339,7 @@ App* GetAnyApp() {
     return g_default_app;
   }
 
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps && !g_apps->empty()) {
     return g_apps->begin()->second->app;
   }
@@ -346,7 +349,7 @@ App* GetAnyApp() {
 std::vector<App*> GetAllApps() {
   std::vector<App*> result;
   App* const default_app = GetDefaultApp();
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps) {
     for (auto it = g_apps->begin(); it != g_apps->end(); ++it) {
       if (it->second->app != default_app) result.push_back(it->second->app);
@@ -358,7 +361,7 @@ std::vector<App*> GetAllApps() {
 
 void RemoveApp(App* app) {
   assert(app);
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps) {
     auto it = g_apps->find(std::string(app->name()));
     bool last_app = false;
@@ -393,7 +396,7 @@ void RemoveApp(App* app) {
 void DestroyAllApps() {
   std::vector<App*> apps_to_delete;
   App* const default_app = GetDefaultApp();
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps) {
     for (auto it = g_apps->begin(); it != g_apps->end(); ++it) {
       if (it->second->app != default_app)
@@ -415,7 +418,7 @@ bool IsDefaultAppName(const char* name) {
 }
 
 void RegisterLibrary(const char* library, const char* version) {
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   LibraryRegistry* registry = LibraryRegistry::Initialize();
   if (registry->RegisterLibrary(library, version)) {
     registry->UpdateUserAgent();
@@ -423,7 +426,7 @@ void RegisterLibrary(const char* library, const char* version) {
 }
 
 void RegisterLibrariesFromUserAgent(const char* user_agent) {
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   LibraryRegistry* registry = LibraryRegistry::Initialize();
   // Copy the string into a vector so that we can safely mutate the string.
   std::vector<char> user_agent_vector(user_agent,
@@ -451,7 +454,7 @@ void RegisterLibrariesFromUserAgent(const char* user_agent) {
 }
 
 void RegisterSdkUsage(void* platform_resource) {
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
 
   // Only register libraries when no C++ apps was created before.
   if (!LibraryRegistry::IsCommonLibraryRegistered()) {
@@ -473,12 +476,12 @@ void RegisterSdkUsage(void* platform_resource) {
 }
 
 const char* GetUserAgent() {
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   return LibraryRegistry::Initialize()->GetUserAgent();
 }
 
 std::string GetLibraryVersion(const char* library) {
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   return LibraryRegistry::Initialize()->GetLibraryVersion(library);
 }
 
@@ -488,7 +491,7 @@ void GetOuterMostSdkAndVersion(std::string* sdk, std::string* version) {
   sdk->clear();
   version->clear();
 
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   // Set of library versions to query in order of outer wrapper to inner.
   // We're only retrieving the outer-most SDK version here as we can only send
   // one component as part of the user agent string to the storage backend.
@@ -512,7 +515,7 @@ void GetOuterMostSdkAndVersion(std::string* sdk, std::string* version) {
 // Find a logger associated with an app by app name.
 Logger* FindAppLoggerByName(const char* name) {
   assert(name);
-  MutexLock lock(*g_app_mutex);
+  MutexLock lock(AppMutex());
   if (g_apps) {
     auto it = g_apps->find(std::string(name));
     if (it == g_apps->end()) return nullptr;

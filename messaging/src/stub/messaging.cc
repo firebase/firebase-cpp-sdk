@@ -140,6 +140,7 @@ void Terminate() {
   int ret = pthread_join(g_message_thread, nullptr);
   FIREBASE_ASSERT(ret == 0);
 #endif  // FIREBASE_MESSAGING_TEST_ENABLED
+  SetListener(nullptr);
   FutureData::Destroy();
   g_initialized = false;
 }

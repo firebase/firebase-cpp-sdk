@@ -42,20 +42,14 @@ namespace remote_config {
 
 // The global map of Apps to RemoteConfigs.
 //
-// The map and its mutex are function-local statics wrapped in NoDestructor,
-// so they are constructed on first use and never destroyed. That keeps them
-// out of static initialization and destruction entirely: they are ready no
-// matter which translation unit's initializers run first, and a RemoteConfig
-// owned by a static (e.g. a static std::unique_ptr<RemoteConfig>) can still be
-// destroyed safely after this file's globals would otherwise have been torn
-// down by the C++ runtime. The mutex in particular could never be destroyed
-// safely, since another thread may be about to lock it.
+// The mutex is a function-local static wrapped in NoDestructor so it is ready
+// in any initialization order and never destroyed before static-owned
+// RemoteConfig instances tear down. The map itself is lazily allocated on
+// insert and deleted when empty so no CRT heap nodes (such as MSVC std::map
+// sentinel/proxy nodes) remain allocated at exit.
 using RemoteConfigMap = std::map<App*, RemoteConfig*>;
 
-static RemoteConfigMap& RemoteConfigs() {
-  static NoDestructor<RemoteConfigMap> remote_configs;
-  return *remote_configs;
-}
+static RemoteConfigMap* g_remote_configs = nullptr;
 
 static Mutex& RemoteConfigsMutex() {
   static NoDestructor<Mutex> mutex;
@@ -64,8 +58,9 @@ static Mutex& RemoteConfigsMutex() {
 
 // Must be called with RemoteConfigsMutex() held.
 static RemoteConfig* FindRemoteConfigLocked(App* app) {
-  RemoteConfigMap::iterator it = RemoteConfigs().find(app);
-  if (it != RemoteConfigs().end()) {
+  if (g_remote_configs == nullptr) return nullptr;
+  RemoteConfigMap::iterator it = g_remote_configs->find(app);
+  if (it != g_remote_configs->end()) {
     return it->second;
   }
   return nullptr;
@@ -97,7 +92,10 @@ RemoteConfig* RemoteConfig::GetInstance(App* app) {
       rc->DeleteInternal();
     });
 
-    RemoteConfigs()[app] = rc;
+    if (g_remote_configs == nullptr) {
+      g_remote_configs = new RemoteConfigMap();
+    }
+    (*g_remote_configs)[app] = rc;
     return rc;
   }
 
@@ -131,8 +129,14 @@ void RemoteConfig::DeleteInternal() {
   delete internal_;
   internal_ = nullptr;
 
-  // Remove rc from the RemoteConfigs map.
-  RemoteConfigs().erase(app());
+  // Remove rc from g_remote_configs and free the map when empty.
+  if (g_remote_configs != nullptr) {
+    g_remote_configs->erase(app());
+    if (g_remote_configs->empty()) {
+      delete g_remote_configs;
+      g_remote_configs = nullptr;
+    }
+  }
 }
 
 RemoteConfig::RemoteConfig(App* app) {

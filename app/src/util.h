@@ -55,7 +55,9 @@ namespace firebase {
 #else  // !FIREBASE_PLATFORM_ANDROID
 // No-ops on other platforms. Consume the variables to prevent warnings.
 #define FIREBASE_UTIL_RETURN_FAILURE_IF_GOOGLE_PLAY_UNAVAILABLE(x) \
-  { (void)(x); }
+  {                                                                \
+    (void)(x);                                                     \
+  }
 #define FIREBASE_UTIL_RETURN_NULL_IF_GOOGLE_PLAY_UNAVAILABLE(x, y) \
   {                                                                \
     (void)(x);                                                     \
@@ -212,13 +214,13 @@ class AppCallback {
   // Whether the library is registered when an App is created. This is true
   // until the callback is explicitly disabled with set_enabled().
   bool library_registration_enabled_ = true;
+  // Next registered callback in the intrusive list sorted by module_name_.
+  AppCallback* next_ = nullptr;
 
-  // Global set of callbacks.
-  static std::map<std::string, AppCallback*>* callbacks_;
-  // Mutex which controls access to callbacks during notification.
-  // NOTE: This violates Google's C++ style guide as we do not have access to
-  // module initializers in //base so this replicates part of that behavior.
-  static Mutex* callbacks_mutex_;
+  // Head of the global intrusive list of callbacks, sorted by module_name_.
+  // Avoids heap allocations during static initialization that would otherwise
+  // stay live until process exit.
+  static AppCallback* callbacks_head_;
 };
 
 // Register app callbacks for a module.
@@ -297,9 +299,6 @@ class StaticFutureData {
 
  private:
   ReferenceCountedFutureImpl api_;
-
-  // Mutex which controls access to s_future_datas_
-  static Mutex* s_futures_mutex_;
 
   // Static storage of StaticFutureDatas per module.  Keyed on a void pointer
   // that should be declared in the module to serve as a unique identifier.

@@ -27,6 +27,7 @@
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/include/firebase/version.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "app/src/util.h"
 #include "app/src/util_ios.h"
 
@@ -358,13 +359,16 @@ void SetFirConfigurationLoggerLevel(FIRLoggerLevel level) {
 }
 
 // Guards g_partial_apps.
-static Mutex* g_partial_apps_mutex = new Mutex();
+static Mutex& PartialAppsMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
+}
 // Stores partially initialized apps, indexed by app name
 static std::map<std::string, App*>* g_partial_apps;
 
 App* FindPartialAppByName(const char* name) {
   assert(name);
-  MutexLock lock(*g_partial_apps_mutex);
+  MutexLock lock(PartialAppsMutex());
   if (g_partial_apps) {
     auto it = g_partial_apps->find(std::string(name));
     if (it == g_partial_apps->end()) {
@@ -376,7 +380,7 @@ App* FindPartialAppByName(const char* name) {
 }
 
 void AddPartialApp(App* app) {
-  MutexLock lock(*g_partial_apps_mutex);
+  MutexLock lock(PartialAppsMutex());
   if (!g_partial_apps) {
     g_partial_apps = new std::map<std::string, App*>();
   }
@@ -384,7 +388,7 @@ void AddPartialApp(App* app) {
 }
 
 void RemovePartialApp(App* app) {
-  MutexLock lock(*g_partial_apps_mutex);
+  MutexLock lock(PartialAppsMutex());
   if (g_partial_apps) {
     auto it = g_partial_apps->find(std::string(app->name()));
     if (it != g_partial_apps->end()) {

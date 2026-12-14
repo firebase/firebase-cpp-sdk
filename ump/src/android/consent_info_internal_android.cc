@@ -44,8 +44,12 @@ static firebase::Mutex& InstanceMutex() {
   static NoDestructor<::firebase::Mutex> cached_ump_embedded_files_mutex;
   return *cached_ump_embedded_files_mutex;
 }
-std::vector<::firebase::internal::EmbeddedFile>* g_cached_ump_embedded_files =
-    nullptr;
+static std::vector<::firebase::internal::EmbeddedFile>&
+CachedUmpEmbeddedFiles() {
+  static NoDestructor<std::vector<::firebase::internal::EmbeddedFile>> files;
+  return *files;
+}
+static bool g_cached_ump_embedded_files_initialized = false;
 
 // clang-format off
 #define CONSENTINFOHELPER_METHODS(X)                                            \
@@ -277,19 +281,18 @@ ConsentInfoInternalAndroid::ConsentInfoInternalAndroid(JNIEnv* env,
   // Ensure we only load these files once.
   {
     MutexLock lock(::firebase::ump::internal::CachedUmpEmbeddedFilesMutex());
-    if (::firebase::ump::internal::g_cached_ump_embedded_files == nullptr) {
-      ::firebase::ump::internal::g_cached_ump_embedded_files =
-          new std::vector<firebase::internal::EmbeddedFile>();
-      *::firebase::ump::internal::g_cached_ump_embedded_files =
+    if (!::firebase::ump::internal::g_cached_ump_embedded_files_initialized) {
+      ::firebase::ump::internal::CachedUmpEmbeddedFiles() =
           util::CacheEmbeddedFiles(env, activity,
                                    firebase::internal::EmbeddedFile::ToVector(
                                        firebase_ump::ump_resources_filename,
                                        firebase_ump::ump_resources_data,
                                        firebase_ump::ump_resources_size));
+      ::firebase::ump::internal::g_cached_ump_embedded_files_initialized = true;
     }
   }
   const std::vector<firebase::internal::EmbeddedFile>& embedded_files =
-      *::firebase::ump::internal::g_cached_ump_embedded_files;
+      ::firebase::ump::internal::CachedUmpEmbeddedFiles();
 
   if (!(consent_info_helper::CacheClassFromFiles(env, activity,
                                                  &embedded_files) != nullptr &&

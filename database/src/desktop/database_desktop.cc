@@ -29,6 +29,7 @@
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/future.h"
+#include "app/src/no_destructor.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/variant_util.h"
 #include "database/src/desktop/core/indexed_variant.h"
@@ -66,17 +67,16 @@ std::string NormalizeDatabaseUrl(const std::string& url) {
   return std::string(parser.secure ? "https://" : "http://") + normalized_host;
 }
 
-// Leaf lock guarding GetPersistenceEnabledMap(). Never acquire another lock
-// while holding g_persistence_enabled_mutex. Intentionally leaked so it
-// outlives static teardown.
-Mutex* g_persistence_enabled_mutex = new Mutex();
-
-std::unordered_map<App*, std::unique_ptr<AppPersistenceState>>*
-GetPersistenceEnabledMap() {
-  static auto* persistence_enabled_map =
-      new std::unordered_map<App*, std::unique_ptr<AppPersistenceState>>();
-  return persistence_enabled_map;
+// Leaf lock guarding g_persistence_enabled_map. Never acquire another lock
+// while holding PersistenceEnabledMutex().
+Mutex& PersistenceEnabledMutex() {
+  static NoDestructor<Mutex> mutex;
+  return *mutex;
 }
+
+// Lazily allocated on SetPersistenceEnabled() and freed when empty.
+std::unordered_map<App*, std::unique_ptr<AppPersistenceState>>*
+    g_persistence_enabled_map = nullptr;
 
 }  // namespace
 
@@ -119,14 +119,15 @@ DatabaseInternal::DatabaseInternal(App* app, const char* url)
   {
     // Restore persistence_enabled_ for this (App, URL) if it was configured
     // on a prior Database instance.
-    MutexLock lock(*g_persistence_enabled_mutex);
-    auto* persistence_map = GetPersistenceEnabledMap();
-    auto app_it = persistence_map->find(app_);
-    if (app_it != persistence_map->end()) {
-      const auto& by_url = app_it->second->by_url;
-      auto url_it = by_url.find(NormalizeDatabaseUrl(database_url_));
-      if (url_it != by_url.end()) {
-        persistence_enabled_ = url_it->second;
+    MutexLock lock(PersistenceEnabledMutex());
+    if (g_persistence_enabled_map != nullptr) {
+      auto app_it = g_persistence_enabled_map->find(app_);
+      if (app_it != g_persistence_enabled_map->end()) {
+        const auto& by_url = app_it->second->by_url;
+        auto url_it = by_url.find(NormalizeDatabaseUrl(database_url_));
+        if (url_it != by_url.end()) {
+          persistence_enabled_ = url_it->second;
+        }
       }
     }
   }
@@ -223,12 +224,8 @@ void DatabaseInternal::PurgeOutstandingWrites() {
       repo_->this_ref()));
 }
 
-static std::string* g_sdk_version = nullptr;
 const char* DatabaseInternal::GetSdkVersion() {
-  if (g_sdk_version == nullptr) {
-    g_sdk_version = new std::string("Firebase Realtime Database 0.0.1");
-  }
-  return g_sdk_version->c_str();
+  return "Firebase Realtime Database 0.0.1";
 }
 
 void DatabaseInternal::SetPersistenceEnabled(bool enabled) {
@@ -240,28 +237,37 @@ void DatabaseInternal::SetPersistenceEnabled(bool enabled) {
       return;
     }
     persistence_enabled_ = enabled;
-    MutexLock persistence_lock(*g_persistence_enabled_mutex);
-    auto* persistence_map = GetPersistenceEnabledMap();
-    auto it = persistence_map->find(app_);
-    if (it == persistence_map->end()) {
+    MutexLock persistence_lock(PersistenceEnabledMutex());
+    if (g_persistence_enabled_map == nullptr) {
+      g_persistence_enabled_map =
+          new std::unordered_map<App*, std::unique_ptr<AppPersistenceState>>();
+    }
+    auto it = g_persistence_enabled_map->find(app_);
+    if (it == g_persistence_enabled_map->end()) {
       auto state = std::make_unique<AppPersistenceState>(app_);
       state_to_register = state.get();
-      it = persistence_map->emplace(app_, std::move(state)).first;
+      it = g_persistence_enabled_map->emplace(app_, std::move(state)).first;
     }
     it->second->by_url[NormalizeDatabaseUrl(database_url_)] = enabled;
   }
 
-  // Register cleanup outside repo_mutex_ and g_persistence_enabled_mutex so
+  // Register cleanup outside repo_mutex_ and PersistenceEnabledMutex() so
   // CleanupNotifier::CleanupAll() (which holds its own mutex while invoking
-  // callbacks) cannot invert lock order with g_persistence_enabled_mutex.
+  // callbacks) cannot invert lock order with PersistenceEnabledMutex().
   if (state_to_register != nullptr) {
     CleanupNotifier* app_notifier = CleanupNotifier::FindByOwner(app_);
     if (app_notifier != nullptr) {
       app_notifier->RegisterObject(state_to_register, [](void* object) {
         auto* state = static_cast<AppPersistenceState*>(object);
         App* app = state->app;
-        MutexLock lock(*g_persistence_enabled_mutex);
-        GetPersistenceEnabledMap()->erase(app);
+        MutexLock lock(PersistenceEnabledMutex());
+        if (g_persistence_enabled_map != nullptr) {
+          g_persistence_enabled_map->erase(app);
+          if (g_persistence_enabled_map->empty()) {
+            delete g_persistence_enabled_map;
+            g_persistence_enabled_map = nullptr;
+          }
+        }
       });
     }
   }

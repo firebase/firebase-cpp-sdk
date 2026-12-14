@@ -20,6 +20,7 @@
 #include <mutex>
 
 #include "app/src/assert.h"
+#include "app/src/no_destructor.h"
 
 #if defined(_MSC_VER)
 #pragma comment(lib, "advapi32.lib")
@@ -36,15 +37,19 @@ namespace curl {
 
 namespace {
 
-// Heap-allocated and never freed so ReleaseCurlGlobal() stays safe during
-// static destruction (e.g. an App held in a global), matching util.cc.
-std::mutex* const g_curl_global_mutex = new std::mutex();
+// Function-local static wrapped in NoDestructor so ReleaseCurlGlobal() stays
+// safe during static destruction (e.g. an App held in a global) without
+// leaking a heap allocation.
+std::mutex& CurlGlobalMutex() {
+  static NoDestructor<std::mutex> mutex;
+  return *mutex;
+}
 int64_t g_curl_global_refcount = 0;
 
 }  // namespace
 
 void AcquireCurlGlobal() {
-  std::lock_guard<std::mutex> lock(*g_curl_global_mutex);
+  std::lock_guard<std::mutex> lock(CurlGlobalMutex());
   if (g_curl_global_refcount++ == 0) {
     CURLcode code = curl_global_init(CURL_GLOBAL_ALL);
     FIREBASE_ASSERT_MESSAGE(code == CURLE_OK,
@@ -54,7 +59,7 @@ void AcquireCurlGlobal() {
 }
 
 void ReleaseCurlGlobal() {
-  std::lock_guard<std::mutex> lock(*g_curl_global_mutex);
+  std::lock_guard<std::mutex> lock(CurlGlobalMutex());
   FIREBASE_ASSERT_MESSAGE(
       g_curl_global_refcount > 0,
       "ReleaseCurlGlobal called more times than AcquireCurlGlobal");

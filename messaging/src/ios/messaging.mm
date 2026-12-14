@@ -138,9 +138,8 @@ static SafeFutureHandle<void>& PermissionPromptFutureHandle() {
 static void RetrieveRegistrationToken();
 
 static ::firebase::util::ClassMethodImplementationCache& SwizzledMethodCache() {
-  static ::firebase::util::ClassMethodImplementationCache *g_swizzled_method_cache;
-  return *::firebase::util::ClassMethodImplementationCache::GetCreateCache(
-       &g_swizzled_method_cache);
+  static NoDestructor<::firebase::util::ClassMethodImplementationCache> cache;
+  return *cache;
 }
 
 InitResult Initialize(const ::firebase::App &app, Listener *listener) {
