@@ -21,6 +21,7 @@
 #include "app/src/include/firebase/app.h"
 #include "app/src/util_android.h"
 #include "storage/src/android/storage_reference_android.h"
+#include "storage/src/include/firebase/storage/storage_reference.h"
 
 namespace firebase {
 namespace storage {
@@ -103,7 +104,7 @@ class ControllerInternal {
   int64_t total_byte_count() const;
 
   // Returns the StorageReference associated with this Controller.
-  StorageReferenceInternal* GetReference() const;
+  StorageReference GetReference() const;
 
   // Assign implementation pointers.
   //

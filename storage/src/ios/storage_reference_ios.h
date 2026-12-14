@@ -16,6 +16,8 @@
 #define FIREBASE_STORAGE_SRC_IOS_STORAGE_REFERENCE_IOS_H_
 
 #include <memory>
+#include <string>
+
 #include "app/src/include/firebase/future.h"
 #include "app/src/include/firebase/internal/common.h"
 #include "app/src/reference_counted_future_impl.h"
@@ -35,6 +37,8 @@ namespace firebase {
 namespace storage {
 namespace internal {
 
+struct ListenerState;
+
 // This defines the class FIRStorageReferencePointer, which is a C++-compatible
 // wrapper around the FIRStorageReference Obj-C class.
 OBJ_C_PTR_WRAPPER(FIRStorageReference);
@@ -44,8 +48,9 @@ OBJ_C_PTR_WRAPPER(FIRStorageObservableTask);
 
 class StorageReferenceInternal {
  public:
-  explicit StorageReferenceInternal(StorageInternal* _Nonnull storage,
-                                    std::unique_ptr<FIRStorageReferencePointer> impl);
+  explicit StorageReferenceInternal(
+      StorageInternal* _Nonnull storage,
+      std::unique_ptr<FIRStorageReferencePointer> impl);
 
   ~StorageReferenceInternal();
 
@@ -69,10 +74,10 @@ class StorageReferenceInternal {
   StorageReferenceInternal& operator=(StorageReferenceInternal&& other);
 
   // Gets the storage to which we refer.
-  Storage* _Nonnull storage();
+  Storage* _Nullable storage();
 
   // Gets a reference to a location relative to this one.
-  StorageReferenceInternal* _Nonnull Child(const char* _Nonnull path) const;
+  StorageReferenceInternal* _Nullable Child(const char* _Nullable path) const;
 
   // Deletes the object at the current path.
   Future<void> Delete();
@@ -83,11 +88,11 @@ class StorageReferenceInternal {
   // Return the Google Cloud Storage bucket that holds this object.
   std::string bucket();
 
-  // Return the full path to of this object.
+  // Return the full path of this object.
   std::string full_path();
 
   // Asynchronously downloads the object from this StorageReferenceInternal.
-  Future<size_t> GetFile(const char* _Nonnull path,
+  Future<size_t> GetFile(const char* _Nullable path,
                          Listener* _Nullable listener,
                          Controller* _Nullable controller_out);
 
@@ -95,7 +100,7 @@ class StorageReferenceInternal {
   Future<size_t> GetFileLastResult();
 
   // Asynchronously downloads the object from this StorageReferenceInternal.
-  Future<size_t> GetBytes(void* _Nonnull buffer, size_t buffer_size,
+  Future<size_t> GetBytes(void* _Nullable buffer, size_t buffer_size,
                           Listener* _Nullable listener,
                           Controller* _Nullable controller_out);
 
@@ -130,13 +135,13 @@ class StorageReferenceInternal {
 
   // Asynchronously uploads data to the currently specified
   // StorageReferenceInternal, without additional metadata.
-  Future<Metadata> PutBytes(const void* _Nonnull buffer, size_t buffer_size,
+  Future<Metadata> PutBytes(const void* _Nullable buffer, size_t buffer_size,
                             Listener* _Nullable listener,
                             Controller* _Nullable controller_out);
 
   // Asynchronously uploads data to the currently specified
-  // StorageReferenceInternal, without additional metadata.
-  Future<Metadata> PutBytes(const void* _Nonnull buffer, size_t buffer_size,
+  // StorageReferenceInternal, with optional metadata.
+  Future<Metadata> PutBytes(const void* _Nullable buffer, size_t buffer_size,
                             const Metadata* _Nullable metadata,
                             Listener* _Nullable listener,
                             Controller* _Nullable controller_out);
@@ -144,15 +149,15 @@ class StorageReferenceInternal {
   // Returns the result of the most recent call to PutBytes();
   Future<Metadata> PutBytesLastResult();
 
-  // Asynchronously uploads data to the currently specified
+  // Asynchronously uploads a file to the currently specified
   // StorageReferenceInternal, without additional metadata.
-  Future<Metadata> PutFile(const char* _Nonnull path,
+  Future<Metadata> PutFile(const char* _Nullable path,
                            Listener* _Nullable listener,
                            Controller* _Nullable controller_out);
 
-  // Asynchronously uploads data to the currently specified
-  // StorageReferenceInternal, without additional metadata.
-  Future<Metadata> PutFile(const char* _Nonnull path,
+  // Asynchronously uploads a file to the currently specified
+  // StorageReferenceInternal, with optional metadata.
+  Future<Metadata> PutFile(const char* _Nullable path,
                            const Metadata* _Nullable metadata,
                            Listener* _Nullable listener,
                            Controller* _Nullable controller_out);
@@ -170,12 +175,17 @@ class StorageReferenceInternal {
   // StorageInternal instance we are associated with.
   StorageInternal* _Nullable storage_internal() const { return storage_; }
 
+  // Wraps an owned StorageReferenceInternal* in a public StorageReference
+  // without an extra allocation.
+  static StorageReference Wrap(StorageReferenceInternal* _Nullable internal);
+
+  // Extracts Listener's shared ListenerState using StorageReferenceInternal's
+  // existing friend declaration in listener.h.
+  static std::shared_ptr<ListenerState> ExtractListenerState(
+      Listener* _Nullable listener);
+
  private:
 #ifdef __OBJC__
-  void AssignListener(
-      FIRStorageObservableTask<FIRStorageTaskManagement>* _Nonnull task,
-      Listener* _Nullable listener, StorageInternal* _Nullable storage);
-
   FIRStorageReference* _Nullable impl() const { return impl_->get(); }
 #endif  // __OBJC__
 
@@ -187,8 +197,6 @@ class StorageReferenceInternal {
 
   // Object lifetime managed by Objective C ARC.
   std::unique_ptr<FIRStorageReferencePointer> impl_;
-
-  Mutex controller_init_mutex_;
 };
 
 }  // namespace internal

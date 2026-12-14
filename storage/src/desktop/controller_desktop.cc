@@ -14,118 +14,139 @@
 
 #include "storage/src/desktop/controller_desktop.h"
 
-#include <stdint.h>
-#include <string.h>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+#include "storage/src/common/lifetime_gate.h"
+#include "storage/src/desktop/desktop_operation.h"
+#include "storage/src/desktop/storage_desktop.h"
+#include "storage/src/desktop/storage_reference_desktop.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
-ControllerInternal::ControllerInternal() : operation_(nullptr) {}
+ControllerInternal::ControllerInternal()
+    : state_(std::make_shared<ControllerState>(
+          std::weak_ptr<LifetimeGate<StorageInternal>>(), StoragePath(),
+          /*initial_valid=*/false)) {}
 
-ControllerInternal::~ControllerInternal() {
-  Initialize(StorageReference(), nullptr);
-}
+ControllerInternal::ControllerInternal(std::shared_ptr<ControllerState> state)
+    : state_(state ? std::move(state)
+                   : std::make_shared<ControllerState>(
+                         std::weak_ptr<LifetimeGate<StorageInternal>>(),
+                         StoragePath(), /*initial_valid=*/false)) {}
+
+ControllerInternal::~ControllerInternal() = default;
 
 ControllerInternal::ControllerInternal(const ControllerInternal& other)
-    : operation_(nullptr) {
-  *this = other;
-}
+    : state_(other.state_) {}
 
 ControllerInternal& ControllerInternal::operator=(
     const ControllerInternal& other) {
-  MutexLock lock(other.mutex_);
-  Initialize(other.reference_, other.operation_);
-  bytes_transferred_ = other.bytes_transferred_;
-  total_byte_count_ = other.total_byte_count_;
+  if (this != &other) {
+    state_ = other.state_;
+  }
   return *this;
 }
 
-// Pauses the operation currently in progress.
+Controller ControllerInternal::Wrap(std::shared_ptr<ControllerState> state) {
+  return Controller(new ControllerInternal(std::move(state)));
+}
+
+void ControllerInternal::Bind(Controller* controller_out,
+                              std::shared_ptr<ControllerState> state) {
+  if (controller_out != nullptr && controller_out->internal_ != nullptr) {
+    controller_out->internal_->state_ = std::move(state);
+  }
+}
+
 bool ControllerInternal::Pause() {
-  MutexLock lock(mutex_);
-  return operation_ && operation_->Pause();
+  std::shared_ptr<DesktopOperation> op;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
+  }
+  return op ? op->Pause() : false;
 }
 
-// Resumes the operation that is paused.
 bool ControllerInternal::Resume() {
-  MutexLock lock(mutex_);
-  return operation_ && operation_->Resume();
+  std::shared_ptr<DesktopOperation> op;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
+  }
+  return op ? op->Resume() : false;
 }
 
-// Cancels the operation currently in progress.
 bool ControllerInternal::Cancel() {
-  MutexLock lock(mutex_);
-  return operation_ && operation_->Cancel();
+  std::shared_ptr<DesktopOperation> op;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
+  }
+  return op ? op->Cancel() : false;
 }
 
-// Returns true if the operation is paused.
 bool ControllerInternal::is_paused() const {
-  MutexLock lock(mutex_);
-  return operation_ && operation_->is_paused();
-}
-
-// Returns the number of bytes transferred so far.
-int64_t ControllerInternal::bytes_transferred() {
-  int64_t transferred;
-  UpdateFromOperation(&transferred, nullptr);
-  return transferred;
-}
-
-// Returns the total bytes to be transferred.
-int64_t ControllerInternal::total_byte_count() {
-  int64_t total;
-  UpdateFromOperation(nullptr, &total);
-  return total;
-}
-
-// Returns the StorageReference associated with this Controller.
-StorageReferenceInternal* ControllerInternal::GetReference() const {
-  MutexLock lock(mutex_);
-  return reference_.is_valid()
-             ? new StorageReferenceInternal(*reference_.internal_)
-             : nullptr;
-}
-
-bool ControllerInternal::is_valid() {
-  MutexLock lock(mutex_);
-  return operation_ != nullptr;
-}
-
-void ControllerInternal::Initialize(const StorageReference& reference,
-                                    RestOperation* operation) {
-  MutexLock lock(mutex_);
-  bytes_transferred_ = 0;
-  total_byte_count_ = -1;
-  reference_ = reference;
-  if (operation_) operation_->cleanup().UnregisterObject(this);
-  operation_ = operation;
-  if (operation_) {
-    operation_->cleanup().RegisterObject(this, RemoveRestOperationReference);
-    UpdateFromOperation(nullptr, nullptr);
+  std::shared_ptr<DesktopOperation> op;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
   }
+  return op ? op->is_paused() : false;
 }
 
-void ControllerInternal::UpdateFromOperation(int64_t* transferred,
-                                             int64_t* total) {
-  MutexLock lock(mutex_);
-  int64_t new_value = bytes_transferred_;
-  if (operation_) new_value = operation_->bytes_transferred();
-  if (new_value > 0 && new_value != bytes_transferred_) {
-    bytes_transferred_ = new_value;
+int64_t ControllerInternal::bytes_transferred() const {
+  std::shared_ptr<DesktopOperation> op;
+  int64_t cached = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
+    cached = state_->cached_bytes_transferred;
   }
-  new_value = total_byte_count_;
-  if (operation_) new_value = operation_->total_byte_count();
-  if (new_value > 0 && new_value != total_byte_count_) {
-    total_byte_count_ = new_value;
-  }
-  if (transferred) *transferred = bytes_transferred_;
-  if (total) *total = total_byte_count_;
+  return op ? op->bytes_transferred() : cached;
 }
 
-void ControllerInternal::RemoveRestOperationReference(void* object) {
-  reinterpret_cast<ControllerInternal*>(object)->Initialize(StorageReference(),
-                                                            nullptr);
+int64_t ControllerInternal::total_byte_count() const {
+  std::shared_ptr<DesktopOperation> op;
+  int64_t cached = -1;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    op = state_->operation.lock();
+    cached = state_->cached_total_byte_count;
+  }
+  return op ? op->total_byte_count() : cached;
+}
+
+StorageReference ControllerInternal::GetReference() const {
+  std::weak_ptr<LifetimeGate<StorageInternal>> gate_weak;
+  StoragePath path;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    gate_weak = state_->storage_gate;
+    path = state_->path;
+  }
+  if (!path.IsValid()) return StorageReference(nullptr);
+  auto guard = LifetimeGate<StorageInternal>::TryEnter(gate_weak.lock());
+  if (!guard) return StorageReference(nullptr);
+  // Construct StorageReference while `guard` keeps LifetimeGate open so
+  // RegisterForCleanup completes before StorageInternal::Shutdown() can
+  // proceed.
+  return StorageReference(new StorageReferenceInternal(path, guard.get()));
+}
+
+bool ControllerInternal::is_valid() const {
+  std::shared_ptr<DesktopOperation> op;
+  bool valid = false;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    valid = state_->valid;
+    op = state_->operation.lock();
+  }
+  return valid && op && op->is_valid_for_controller();
 }
 
 }  // namespace internal

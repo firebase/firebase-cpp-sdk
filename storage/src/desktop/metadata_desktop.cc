@@ -28,6 +28,8 @@
 #include "app/src/path.h"
 #include "app/src/time.h"
 #include "app/src/variant_util.h"
+#include "storage/src/common/lifetime_gate.h"
+#include "storage/src/desktop/storage_desktop.h"
 #include "storage/src/desktop/storage_path.h"
 #include "storage/src/desktop/storage_reference_desktop.h"
 #include "storage/src/include/firebase/storage.h"
@@ -130,9 +132,16 @@ const char* MetadataInternal::download_url() const {
 }
 
 std::string MetadataInternal::GetPathFromToken(const std::string& token) const {
+  EndpointConfig endpoint;
+  if (storage_internal_ != nullptr) {
+    auto guard = LifetimeGate<StorageInternal>::TryEnter(
+        storage_internal_->lifetime_gate());
+    if (guard) {
+      endpoint = guard.get()->GetEndpointConfig();
+    }
+  }
   std::string http_url =
-      StoragePath(storage_internal_, "gs://" + bucket_ + "/" + path_)
-          .AsHttpUrl();
+      StoragePath("gs://" + bucket_ + "/" + path_).AsHttpUrl(endpoint);
   if (!token.empty()) http_url += "&token=" + token;
   return http_url;
 }
@@ -167,9 +176,8 @@ int64_t MetadataInternal::LookUpInt64(Variant* root, const char* key) {
 
 // Times are saved in the metadata object as a string, in the following format:
 // 2017-10-16T18:23:30.879Z
-// This function takes such a string and returns the number of miliseconds
-// since the epoch.  (or -1, if the string could not be parsed.)
-// todo(ccornell) move to a static function and write unit tests. (b/69864585)
+// This function takes such a string and returns the number of milliseconds
+// since the epoch (or -1 if the string could not be parsed).
 int64_t MetadataInternal::GetTimeFromTimeString(const std::string& time_str) {
   struct tm tm = {};
   int deciseconds = 0;
@@ -179,11 +187,7 @@ int64_t MetadataInternal::GetTimeFromTimeString(const std::string& time_str) {
     // Time string could not be parsed.
     return -1;
   }
-  // We need to do some manual adjustments before we can actually use this data:
-  // Months need to be zero-based.
-  // Years need to be 1900-based.
-  // isdst needs to be -1, to indicate that we don't know if we're in
-  // daylight savings time or not.
+  // Months are zero-based, years are 1900-based, isdst = -1 means unknown.
   tm.tm_mon--;
   tm.tm_year -= 1900;
   tm.tm_isdst = -1;
@@ -228,7 +232,7 @@ bool MetadataInternal::ImportFromJson(const char* json) {
   std::map<Variant, Variant>::iterator no_value = root.map().end();
   std::map<Variant, Variant>::iterator lookup;
 
-  // Parse custom metadata.  (Stored as a map.)
+  // Parse custom metadata. (Stored as a map.)
   custom_metadata_.clear();
   lookup = root.map().find(Variant(kMetadataKey));
   if (lookup != no_value) {
@@ -242,7 +246,7 @@ bool MetadataInternal::ImportFromJson(const char* json) {
     }
   }
 
-  // Parse download tokens.  (Stored as a comma-separated string list.)
+  // Parse download tokens. (Stored as a comma-separated string list.)
   download_tokens_.clear();
   lookup = root.map().find(Variant(kDownloadTokensKey));
   if (lookup != no_value) {

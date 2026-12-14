@@ -17,7 +17,9 @@
 #ifndef FIREBASE_APP_REST_CONTROLLER_CURL_H_
 #define FIREBASE_APP_REST_CONTROLLER_CURL_H_
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 
 #include "app/rest/controller_interface.h"
 #include "app/rest/response.h"
@@ -42,14 +44,15 @@ enum TransferDirection {
 class ControllerCurl : public Controller {
  public:
   // Transport and Response are pointers to the transport layer and curl
-  // response, respectively.  ControllerCurl does not take ownership of these,
+  // response, respectively. ControllerCurl does not take ownership of these,
   // but needs access to them to perform controller operations.
   // The owner of this class is responsible for ensuring that transport and
-  // response remain valid throughout the lifetime of the controller.  (and
+  // response remain valid throughout the lifetime of the controller (and
   // conversely, that ControllerCurl's methods are not invoked after transport
-  // and response are no longer valid.)
+  // and response are no longer valid).
   ControllerCurl(TransportCurl* transport, TransferDirection direction,
-                 Response* response);
+                 Response* response,
+                 std::shared_ptr<Mutex> handle_mutex = nullptr);
 
   ~ControllerCurl() override;
 
@@ -71,11 +74,11 @@ class ControllerCurl : public Controller {
   bool Cancel() override;
 
   // Returns a float in the range [0.0 - 1.0], representing the progress of the
-  // operation so far, if known. (percent bytes transferred, usually.)
+  // operation so far, if known (percent bytes transferred, usually).
   float Progress() override;
 
-  // Returns the number of bytes being transferred in this operation. (either
-  // upload or download.)
+  // Returns the number of bytes being transferred in this operation (either
+  // upload or download).
   int64_t TransferSize() override;
 
   // Returns the number of bytes that have been transferred so far.
@@ -83,7 +86,8 @@ class ControllerCurl : public Controller {
 
   // The following methods are called by TransportCurl to set the status of this
   // object.
-  // Set whether a transfer is active.
+  // Set whether a transfer is active. Caller must hold *this_handle_mutex_
+  // once the transfer has been scheduled.
   void set_transferring(bool transferring) { transferring_ = transferring; }
 
   // Set the current number of bytes transferred.
@@ -92,10 +96,16 @@ class ControllerCurl : public Controller {
   // Set the total size of the transfer.
   void set_transfer_size(int64_t transfer_size);
 
-  // Set the controller handle and mutex.
-  void InitializeControllerHandle(ControllerCurl** handle, Mutex* mutex) {
-    this_handle_ = handle;
-    this_handle_mutex_ = mutex;
+  // Bind the background transfer's controller pointer. Caller must hold
+  // *this_handle_mutex_.
+  void SetControllerHandle(ControllerCurl** handle) { this_handle_ = handle; }
+
+  // Detach from the background transfer on completion or cancellation.
+  // Caller must hold *this_handle_mutex_.
+  void DetachFromTransfer() {
+    this_handle_ = nullptr;
+    transferring_ = false;
+    transport_ = nullptr;
   }
 
   // Direction of the transfer.
@@ -119,14 +129,15 @@ class ControllerCurl : public Controller {
   // Whether the transfer is running.
   bool transferring_;
   // Number of bytes transferred.
-  int64_t bytes_transferred_;
+  std::atomic<int64_t> bytes_transferred_;
   // Total size of the transfer.
-  int64_t transfer_size_;
+  std::atomic<int64_t> transfer_size_;
 
-  // Handle to this controller which is updated when it's moved.
+  // Handle to this controller which is updated when it is moved.
   ControllerCurl** this_handle_;
-  // Guards this_handle.
-  Mutex* this_handle_mutex_;
+  // Guards this_handle_, transport_, transferring_, and is_paused_.
+  // Initialized at construction and never mutated by CurlThread.
+  std::shared_ptr<Mutex> this_handle_mutex_;
 };
 
 }  // namespace rest

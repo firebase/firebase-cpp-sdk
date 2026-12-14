@@ -15,12 +15,14 @@
 #ifndef FIREBASE_STORAGE_SRC_DESKTOP_STORAGE_REFERENCE_DESKTOP_H_
 #define FIREBASE_STORAGE_SRC_DESKTOP_STORAGE_REFERENCE_DESKTOP_H_
 
+#include <cstddef>
+#include <memory>
 #include <string>
 
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/future.h"
 #include "app/src/reference_counted_future_impl.h"
-#include "storage/src/desktop/curl_requests.h"
+#include "storage/src/desktop/desktop_operation.h"
 #include "storage/src/desktop/storage_path.h"
 #include "storage/src/include/firebase/storage/storage_reference.h"
 
@@ -30,28 +32,18 @@ namespace internal {
 
 enum StorageReferenceFn {
   kStorageReferenceFnDelete = 0,
-  kStorageReferenceFnDeleteInternal,
   kStorageReferenceFnGetBytes,
-  kStorageReferenceFnGetBytesInternal,
   kStorageReferenceFnGetFile,
-  kStorageReferenceFnGetFileInternal,
   kStorageReferenceFnGetDownloadUrl,
   kStorageReferenceFnGetMetadata,
-  kStorageReferenceFnGetMetadataInternal,
   kStorageReferenceFnUpdateMetadata,
-  kStorageReferenceFnUpdateMetadataInternal,
   kStorageReferenceFnPutBytes,
-  kStorageReferenceFnPutBytesInternal,
   kStorageReferenceFnPutFile,
-  kStorageReferenceFnPutFileInternal,
   kStorageReferenceFnList,
-  kStorageReferenceFnListInternal,
   kStorageReferenceFnCount,
 };
 
-class BlockingResponse;
-class MetadataChainData;
-class Notifier;
+class StorageInternal;
 
 class StorageReferenceInternal {
  public:
@@ -60,6 +52,9 @@ class StorageReferenceInternal {
   StorageReferenceInternal(const StoragePath& storageUri,
                            StorageInternal* storage);
   StorageReferenceInternal(const StorageReferenceInternal& other);
+  StorageReferenceInternal& operator=(const StorageReferenceInternal& other);
+  StorageReferenceInternal(StorageReferenceInternal&& other);
+  StorageReferenceInternal& operator=(StorageReferenceInternal&& other);
 
   ~StorageReferenceInternal();
 
@@ -85,39 +80,39 @@ class StorageReferenceInternal {
   // Deletes the object at the current path.
   Future<void> Delete();
 
-  // Returns the result of the most recent call to Delete();
+  // Returns the result of the most recent call to Delete().
   Future<void> DeleteLastResult();
 
   // Asynchronously downloads the object from this StorageReference.
   Future<size_t> GetFile(const char* path, Listener* listener,
                          Controller* controller_out);
 
-  // Returns the result of the most recent call to GetFile();
+  // Returns the result of the most recent call to GetFile().
   Future<size_t> GetFileLastResult();
 
   // Asynchronously downloads the object from this StorageReference.
   Future<size_t> GetBytes(void* buffer, size_t buffer_size, Listener* listener,
                           Controller* controller_out);
 
-  // Returns the result of the most recent call to GetBytes();
+  // Returns the result of the most recent call to GetBytes().
   Future<size_t> GetBytesLastResult();
 
   // Asynchronously retrieves a long lived download URL with a revokable token.
   Future<std::string> GetDownloadUrl();
 
-  // Returns the result of the most recent call to GetDownloadUrl();
+  // Returns the result of the most recent call to GetDownloadUrl().
   Future<std::string> GetDownloadUrlLastResult();
 
   // Retrieves metadata associated with an object at this StorageReference.
   Future<Metadata> GetMetadata();
 
-  // Returns the result of the most recent call to GetMetadata();
+  // Returns the result of the most recent call to GetMetadata().
   Future<Metadata> GetMetadataLastResult();
 
   // Updates the metadata associated with this StorageReference.
   Future<Metadata> UpdateMetadata(const Metadata* metadata);
 
-  // Returns the result of the most recent call to UpdateMetadata();
+  // Returns the result of the most recent call to UpdateMetadata().
   Future<Metadata> UpdateMetadataLastResult();
 
   // Asynchronously uploads data to the currently specified StorageReference,
@@ -126,89 +121,56 @@ class StorageReferenceInternal {
                             Listener* listener, Controller* controller_out);
 
   // Asynchronously uploads data to the currently specified StorageReference,
-  // without additional metadata.
+  // with metadata included.
   Future<Metadata> PutBytes(const void* buffer, size_t buffer_size,
                             const Metadata* metadata, Listener* listener,
                             Controller* controller_out);
 
-  // Returns the result of the most recent call to Write();
+  // Returns the result of the most recent call to PutBytes().
   Future<Metadata> PutBytesLastResult();
 
-  // Asynchronously uploads data to the currently specified StorageReference,
+  // Asynchronously uploads a file to the currently specified StorageReference,
   // without additional metadata.
   Future<Metadata> PutFile(const char* path, Listener* listener,
                            Controller* controller_out);
 
-  // Asynchronously uploads data to the currently specified StorageReference,
-  // without additional metadata.
+  // Asynchronously uploads a file to the currently specified StorageReference,
+  // with metadata included.
   Future<Metadata> PutFile(const char* path, const Metadata* metadata,
                            Listener* listener, Controller* controller_out);
 
-  // Returns the result of the most recent call to Write();
+  // Returns the result of the most recent call to PutFile().
   Future<Metadata> PutFileLastResult();
 
   // List items (files) and prefixes (folders) under this StorageReference.
   Future<StorageListResult> List(int max_results_per_page,
                                  const char* page_token);
 
-  // Returns the result of the most recent call to List();
+  // Returns the result of the most recent call to List().
   Future<StorageListResult> ListLastResult();
 
   // Pointer to the StorageInternal instance we are a part of.
   StorageInternal* storage_internal() const { return storage_; }
 
-  // Wrap this in a StorageReference.
-  // Exposed for testing.
+  // Wrap this in a StorageReference. Exposed for testing.
   StorageReference AsStorageReference() const;
 
+  // Internal wrapper helpers leveraging existing friend declarations without
+  // modifying public headers.
+  static StorageReference Wrap(StorageReferenceInternal* internal);
+  static std::shared_ptr<ListenerState> ExtractListenerState(
+      Listener* listener);
+
  private:
-  // Function type that sends a Rest Request and returns the BlockingResponse.
-  typedef std::function<BlockingResponse*()> SendRequestFunct;
-
-  template <typename FutureType>
-  void SendRequestWithRetry(StorageReferenceFn internal_function_reference,
-                            SendRequestFunct send_request_funct,
-                            SafeFutureHandle<FutureType> final_handle,
-                            double max_retry_time_seconds);
-
-  template <typename FutureType>
-  void AsyncSendRequestWithRetry(StorageReferenceFn internal_function_reference,
-                                 SendRequestFunct send_request_funct,
-                                 SafeFutureHandle<FutureType> final_handle,
-                                 BlockingResponse* response,
-                                 double max_retry_time_seconds);
-
-  // Returns whether or not an HTTP status or future error indicates a retryable
-  // failure.
-  static bool IsRetryableFailure(int httpStatus);
-
-  // Upload data without metadata.
-  Future<Metadata> PutBytesInternal(const void* buffer, size_t buffer_size,
-                                    Listener* listener,
-                                    Controller* controller_out,
-                                    const char* content_type = nullptr);
-  // Upload file without metadata.
-  Future<Metadata> PutFileInternal(const char* path, Listener* listener,
-                                   Controller* controller_out,
-                                   const char* content_type = nullptr);
-
-  void RestCall(rest::Request* request, internal::Notifier* request_notifier,
-                BlockingResponse* response, FutureHandle handle,
-                Listener* listener, Controller* controller_out);
-
-  void PrepareRequestBlocking(rest::Request* request, const char* url,
-                              const char* method,
-                              const char* content_type = nullptr);
-
-  void SetupMetadataChain(Future<Metadata> starting_future,
-                          MetadataChainData* data);
+  template <typename T>
+  Future<T> StartOperation(StorageReferenceFn fn_idx, OperationSpec spec,
+                           Listener* listener, Controller* controller_out,
+                           bool is_transfer);
 
   ReferenceCountedFutureImpl* future();
 
-  // Storage references are frequently duplicated.  Please avoid storing any
-  // more state in them than is absolutely necessary, as it will be multiplied
-  // over many allocations/copies.
-
+  // Storage references are frequently duplicated. Avoid storing unnecessary
+  // state here.
   StorageInternal* storage_;
   StoragePath storageUri_;
 };

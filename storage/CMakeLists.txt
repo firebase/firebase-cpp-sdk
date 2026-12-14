@@ -54,9 +54,9 @@ set(ios_SRCS
 set(desktop_SRCS
     src/desktop/controller_desktop.cc
     src/desktop/curl_requests.cc
+    src/desktop/desktop_operation.cc
     src/desktop/listener_desktop.cc
     src/desktop/metadata_desktop.cc
-    src/desktop/rest_operation.cc
     src/desktop/storage_desktop.cc
     src/desktop/storage_path.cc
     src/desktop/storage_reference_desktop.cc)

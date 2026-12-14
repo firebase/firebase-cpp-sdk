@@ -14,56 +14,26 @@
 
 #include "storage/src/desktop/listener_desktop.h"
 
-#include <stdint.h>
+#include <memory>
+#include <mutex>
 
-#include "app/src/include/firebase/internal/mutex.h"
-#include "storage/src/desktop/rest_operation.h"
-#include "storage/src/include/firebase/storage/listener.h"
+#include "storage/src/desktop/desktop_operation.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
-ListenerInternal::ListenerInternal(Listener *listener)
-    : listener_(listener),
-      rest_operation_(nullptr),
-      bytes_transferred_(-1),
-      total_byte_count_(-1) {}
+ListenerInternal::ListenerInternal(Listener* listener)
+    : state_(std::make_shared<ListenerState>(listener)) {}
 
 ListenerInternal::~ListenerInternal() {
-  MutexLock lock(mutex_);
-  if (rest_operation_) {
-    rest_operation_->cleanup().UnregisterObject(this);
-    rest_operation_->set_listener(nullptr);
+  state_->gate->BeginShutdown();
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->detached = true;
+    state_->attachments.clear();
   }
-}
-
-void ListenerInternal::NotifyProgress(Controller *controller) {
-  int64_t new_bytes_transferred = controller->bytes_transferred();
-  int64_t new_total_byte_count = controller->total_byte_count();
-  if (new_bytes_transferred != bytes_transferred_ ||
-      new_total_byte_count != total_byte_count_) {
-    bytes_transferred_ = new_bytes_transferred;
-    total_byte_count_ = new_total_byte_count;
-    if (listener_) listener_->OnProgress(controller);
-  }
-}
-
-void ListenerInternal::set_rest_operation(RestOperation *operation) {
-  MutexLock lock(mutex_);
-  rest_operation_ = operation;
-  if (rest_operation_) {
-    // Remove the reference to the rest operation from this listener when the
-    // operation is destroyed.  Since this is called when rest_operation_ is
-    // destroyed we know the operation will no longer reference this listener.
-    rest_operation_->cleanup().RegisterObject(this, [](void *listener) {
-      reinterpret_cast<ListenerInternal *>(listener)->set_rest_operation(
-          nullptr);
-      // Do not call rest_operation->set_listener() here as it can lead to
-      // deadlock between the mutex owned by the listener and the operation's
-      // mutex.
-    });
-  }
+  state_->gate->WaitForOtherThreadsAndClear();
 }
 
 }  // namespace internal

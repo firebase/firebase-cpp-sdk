@@ -25,58 +25,53 @@ namespace internal {
 
 extern const char kGsScheme[];
 
-class StorageInternal;
+// Immutable snapshot of backend endpoint configuration used to construct
+// REST URLs without dereferencing StorageInternal*.
+struct EndpointConfig {
+  std::string scheme = "https";
+  std::string host = "firebasestorage.googleapis.com";
+  int port = 443;
+  std::string user_agent;
+};
 
-// Class for managing paths for firebase storage.
-// Storage paths are made up of a bucket, a path,
-// and (optionally) an object, located at that path.
+// Pure value class for managing Cloud Storage paths.
+// Storage paths are made up of a bucket and an object path within that bucket.
 class StoragePath {
  public:
   // Default constructor.
-  StoragePath() {}
+  StoragePath() = default;
 
-  // Constructs a storage path, based on an input URL.  The URL can either be
-  // an HTTP[s] link, or a gs URI.
-  explicit StoragePath(StorageInternal* storage, const std::string& path);
+  // Constructs a storage path from an input URL (HTTP(S) link or gs:// URI).
+  explicit StoragePath(const std::string& path);
 
-  // Constructs a storage path, based on raw strings for the bucket, path, and
-  // object.
-  StoragePath(StorageInternal* storage, const std::string& bucket,
-              const std::string& path, const std::string& object = "");
+  // Constructs a storage path from raw strings for bucket, path, and object.
+  StoragePath(const std::string& bucket, const std::string& path,
+              const std::string& object = "");
 
   // The bucket portion of this path.
-  // In the path: MyBucket/folder/object, it would return "MyBucket".
+  // In the path: MyBucket/folder/object, it returns "MyBucket".
   const std::string& GetBucket() const { return bucket_; }
 
   const Path& GetPath() const { return path_; }
 
-  // Returns the full path of the object.  This is the concatenation of the
-  // bucket, local path, and object.  It's not a full URI, but it is the path
-  // to the object, starting from the bucket.
-  // ex:  "bucket/path1/path2/object"
+  // Returns the full path of the object ("bucket/path1/path2/object").
   std::string GetFullPath() const { return bucket_ + kSeparator + path_.str(); }
 
-  // Moves to a child of the current location.  If there is currently an object
-  // specified, it is lost.  (i. e:
-  // StoragePath("gs://bucket/path/object").Child("otherchild/") will result
-  // in a path where bucket is "bucket", local_path is "path/otherchild/" and
-  // object is an empty string.
+  // Returns a child location relative to this path.
   StoragePath GetChild(const std::string& path) const {
-    return StoragePath(storage_internal_, bucket_, path_.GetChild(path));
+    return StoragePath(bucket_, path_.GetChild(path));
   }
 
-  // Returns the location one folder up from the current location.  If the
-  // path is at already at the root level, this returns the path unchanged.
-  // The Object in the result is always set to empty.
+  // Returns the location one folder up from the current location.
   StoragePath GetParent() const {
-    return StoragePath(storage_internal_, bucket_, path_.GetParent());
+    return StoragePath(bucket_, path_.GetParent());
   }
 
-  // Returns the path as a HTTP URL to the asset.
-  std::string AsHttpUrl() const;
+  // Returns the path as an HTTP URL to the asset media endpoint.
+  std::string AsHttpUrl(const EndpointConfig& endpoint) const;
 
-  // Returns the path as a HTTP URL to the metadata for the asset.
-  std::string AsHttpMetadataUrl() const;
+  // Returns the path as an HTTP URL to the metadata endpoint.
+  std::string AsHttpMetadataUrl(const EndpointConfig& endpoint) const;
 
   // Check to see if the path has been initialized correctly.
   bool IsValid() const { return !bucket_.empty(); }
@@ -84,16 +79,14 @@ class StoragePath {
  private:
   static const char* const kSeparator;
 
-  StoragePath(StorageInternal* storage, const std::string& bucket,
-              const Path& path)
-      : storage_internal_(storage), bucket_(bucket), path_(path) {}
+  StoragePath(const std::string& bucket, const Path& path)
+      : bucket_(bucket), path_(path) {}
 
   void ConstructFromGsUri(const std::string& uri, int path_start);
   void ConstructFromHttpUrl(const std::string& url, int path_start);
 
   std::string bucket_;
   Path path_;
-  StorageInternal* storage_internal_;
 };
 
 }  // namespace internal

@@ -16,10 +16,11 @@
 #define FIREBASE_STORAGE_SRC_IOS_METADATA_IOS_H_
 
 #include <stdint.h>
+
 #include <map>
+#include <memory>
 #include <string>
 
-#include <memory>
 #include "app/src/util_ios.h"
 #include "storage/src/include/firebase/storage/metadata.h"
 #include "storage/src/ios/storage_reference_ios.h"
@@ -132,6 +133,11 @@ class MetadataInternal {
   // Special method to create an invalid Metadata, because Metadata's default
   // constructor now gives us a valid one.
   static Metadata GetInvalidMetadata() { return Metadata(nullptr); }
+
+  // Converts a metadata internal pointer into a public Metadata wrapper.
+  static Metadata AsMetadata(MetadataInternal* _Nullable metadata_internal) {
+    return Metadata(metadata_internal);
+  }
 
  private:
 #ifdef __OBJC__

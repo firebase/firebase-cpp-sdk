@@ -15,32 +15,25 @@
 #ifndef FIREBASE_STORAGE_SRC_DESKTOP_CONTROLLER_DESKTOP_H_
 #define FIREBASE_STORAGE_SRC_DESKTOP_CONTROLLER_DESKTOP_H_
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 
-#include "app/rest/controller_curl.h"
-#include "app/rest/request_binary.h"
-#include "app/rest/response_binary.h"
-#include "app/rest/transport_builder.h"
-#include "app/src/include/firebase/internal/mutex.h"
-#include "storage/src/desktop/rest_operation.h"
+#include "storage/src/include/firebase/storage/controller.h"
 #include "storage/src/include/firebase/storage/storage_reference.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
-class RestOperation;
+struct ControllerState;
 
 class ControllerInternal {
  public:
   ControllerInternal();
-
+  explicit ControllerInternal(std::shared_ptr<ControllerState> state);
   ~ControllerInternal();
 
   ControllerInternal(const ControllerInternal& other);
-
   ControllerInternal& operator=(const ControllerInternal& other);
 
   // Pauses the operation currently in progress.
@@ -56,40 +49,27 @@ class ControllerInternal {
   bool is_paused() const;
 
   // Returns the number of bytes transferred so far.
-  int64_t bytes_transferred();
+  int64_t bytes_transferred() const;
 
   // Returns the total bytes to be transferred.
-  int64_t total_byte_count();
+  int64_t total_byte_count() const;
 
   // Returns the StorageReference associated with this Controller.
-  StorageReferenceInternal* GetReference() const;
+  StorageReference GetReference() const;
 
-  // Returns if a controllerInternal is valid and ready to be used.
-  bool is_valid();
+  // Returns whether this controller is associated with an active operation.
+  bool is_valid() const;
 
-  // Initialization.  Done outside the constructor, because the object is owned
-  // (and constructed) by the caller, but needs to be initialized by the
-  // storage library.
-  // reference is copied by this class and operation is referenced.
-  // It's safe for operation to be deleted before this class as this object
-  // registers for cleanup on RestOperation::cleanup().
-  void Initialize(const StorageReference& reference, RestOperation* operation);
+  // Constructs a public Controller wrapping a shared ControllerState.
+  static Controller Wrap(std::shared_ptr<ControllerState> state);
 
- private:
-  // Update the internal state from the operation optionally returning
-  // the current transfer state.
-  void UpdateFromOperation(int64_t* transferred, int64_t* total);
-
-  // Remove rest operation reference from this controller.
-  static void RemoveRestOperationReference(void* object);
+  // Rebinds a caller-supplied Controller to a fresh ControllerState without
+  // affecting existing copies of that Controller.
+  static void Bind(Controller* controller_out,
+                   std::shared_ptr<ControllerState> state);
 
  private:
-  // Guards reference_ and operation_.
-  mutable Mutex mutex_;
-  StorageReference reference_;
-  RestOperation* operation_;
-  int64_t bytes_transferred_;
-  int64_t total_byte_count_;
+  std::shared_ptr<ControllerState> state_;
 };
 
 }  // namespace internal

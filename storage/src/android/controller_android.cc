@@ -196,8 +196,10 @@ int64_t ControllerInternal::bytes_transferred() const {
   return result;
 }
 
-StorageReferenceInternal* ControllerInternal::GetReference() const {
-  if (storage_ == nullptr || task_obj_ == nullptr) return nullptr;
+StorageReference ControllerInternal::GetReference() const {
+  if (storage_ == nullptr || task_obj_ == nullptr) {
+    return StorageReference(nullptr);
+  }
   JNIEnv* env = storage_->app()->GetJNIEnv();
   jobject snapshot = env->CallObjectMethod(
       task_obj_, storage_task::GetMethodId(storage_task::kGetSnapshot));
@@ -218,12 +220,12 @@ StorageReferenceInternal* ControllerInternal::GetReference() const {
                       stream_download_task_task_snapshot::kGetStorage));
   }
   env->DeleteLocalRef(snapshot);
-  if (!obj) return nullptr;
+  if (!obj) return StorageReference(nullptr);
   StorageReferenceInternal* internal =
       new StorageReferenceInternal(storage_, obj);
   env->DeleteLocalRef(obj);
   util::CheckAndClearJniExceptions(env);
-  return internal;
+  return StorageReference(internal);
 }
 
 void ControllerInternal::CppStorageListenerCallback(JNIEnv* env, jclass clazz,

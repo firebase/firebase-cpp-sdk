@@ -15,39 +15,25 @@
 #ifndef FIREBASE_STORAGE_SRC_DESKTOP_LISTENER_DESKTOP_H_
 #define FIREBASE_STORAGE_SRC_DESKTOP_LISTENER_DESKTOP_H_
 
-#include <stdint.h>
+#include <memory>
 
-#include "app/src/include/firebase/internal/mutex.h"
-#include "storage/src/desktop/rest_operation.h"
-#include "storage/src/include/firebase/storage/controller.h"
 #include "storage/src/include/firebase/storage/listener.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
+struct ListenerState;
+
 class ListenerInternal {
  public:
   explicit ListenerInternal(Listener* listener);
   ~ListenerInternal();
 
-  // Notify the listener associated with this class with a progress update.
-  // This will debounce updates if the controller doesn't report progress.
-  void NotifyProgress(Controller* controller);
-
-  // Attach this listener to the specified rest operation.
-  // If the rest operation is destroyed it will remove a reference to this
-  // listener.
-  void set_rest_operation(RestOperation* operation);
+  std::shared_ptr<ListenerState> state() const { return state_; }
 
  private:
-  Mutex mutex_;
-  Listener* listener_;
-  // Guards rest_operation_.
-  RestOperation* rest_operation_;
-  // Used to debounce the listener.
-  int64_t bytes_transferred_;
-  int64_t total_byte_count_;
+  std::shared_ptr<ListenerState> state_;
 };
 
 }  // namespace internal

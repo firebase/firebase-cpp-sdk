@@ -14,107 +14,171 @@
 
 #include "storage/src/ios/listener_ios.h"
 
-#include "app/src/include/firebase/internal/mutex.h"
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+#import "FirebaseStorage-Swift.h"
+
 #include "storage/src/include/firebase/storage/controller.h"
 #include "storage/src/ios/controller_ios.h"
-#include "storage/src/ios/storage_ios.h"
-
-
-@interface FIRCPPStorageListenerHandle : NSObject
-@property(atomic, nullable) firebase::storage::internal::ListenerInternal
-    *listenerInternal;
-@end
-
-
-@implementation FIRCPPStorageListenerHandle
-@end
-
+#include "storage/src/ios/ios_operation_state.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
-ListenerInternal::ListenerInternal(Listener* _Nonnull listener)
-    : listener_(listener), storage_(nullptr), previous_progress_count_(-1) {
-  task_.reset(new FIRStorageObservableTaskPointer(nil));
-  pause_observer_handle_.reset(new FIRStorageHandlePointer(nil));
-  progress_observer_handle_.reset(new FIRStorageHandlePointer(nil));
-  listener_handle_.reset(new FIRCPPStorageListenerHandlePointer(nil));
-  listener_handle_lock_.reset(new NSRecursiveLockPointer([[NSRecursiveLock alloc] init]));
+namespace {
+
+void RemoveObserverAttachment(ListenerState::ObserverAttachment& attachment) {
+  FIRStorageObservableTask* task =
+      attachment.task ? attachment.task->get() : nil;
+  if (task != nil) {
+    if (attachment.pause_handle && attachment.pause_handle->get() != nil) {
+      [task removeObserverWithHandle:attachment.pause_handle->get()];
+    }
+    if (attachment.progress_handle && attachment.progress_handle->get() != nil) {
+      [task removeObserverWithHandle:attachment.progress_handle->get()];
+    }
+  }
+  attachment.pause_handle.reset();
+  attachment.progress_handle.reset();
+  attachment.task.reset();
 }
+
+}  // namespace
+
+ListenerInternal::ListenerInternal(Listener* _Nonnull listener)
+    : state_(std::make_shared<ListenerState>(listener)) {}
 
 ListenerInternal::~ListenerInternal() {
-  DetachTask();
+  state_->gate->BeginShutdown();
+  std::unordered_map<uint64_t, ListenerState::ObserverAttachment> to_detach;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->detached = true;
+    to_detach.swap(state_->attachments);
+  }
+  // Remove all observer handles and break ARC cycles outside state_->mutex.
+  for (auto& entry : to_detach) {
+    RemoveObserverAttachment(entry.second);
+  }
+  to_detach.clear();
+  state_->gate->WaitForOtherThreadsAndClear();
 }
 
-// Attach this listener to the specified task.
-void ListenerInternal::AttachTask(
-    StorageInternal* _Nonnull storage,
-    FIRStorageObservableTask<FIRStorageTaskManagement>* _Nonnull task) {
-  DetachTask();
-  FIRCPPStorageListenerHandle* listener_handle = [[FIRCPPStorageListenerHandle alloc] init];
-  listener_handle.listenerInternal = this;
+void AttachListenerTask(const std::weak_ptr<ListenerState>& listener_weak,
+                        const std::shared_ptr<IosOperationState>& op,
+                        FIRStorageObservableTask* _Nonnull task) {
+  auto ls = listener_weak.lock();
+  if (!ls || !op || task == nil) return;
 
-  // Copy the lock so that "this" isn't referenced from the pause and progress handler blocks.
-
-  NSRecursiveLock* my_listener_handle_lock = listener_handle_lock();
-  [my_listener_handle_lock lock];
-  listener_handle_.reset(new FIRCPPStorageListenerHandlePointer(listener_handle));
-  task_.reset(new FIRStorageObservableTaskPointer(task));
-  previous_progress_count_ = -1;
-
-  FIRStorageVoidSnapshot pause_handler = ^(FIRStorageTaskSnapshot* snapshot) {
-    [my_listener_handle_lock lock];
-    ListenerInternal* listener_internal = listener_handle.listenerInternal;
-    if (listener_internal) {
-      Controller controller;
-      controller.internal_->AssignTask(storage, listener_internal->task());
-      listener_internal->listener_->OnPaused(&controller);
+  const uint64_t op_id = op->operation_id;
+  {
+    std::lock_guard<std::mutex> lock(ls->mutex);
+    if (ls->detached || op->completed.load(std::memory_order_acquire)) {
+      return;
     }
-    [my_listener_handle_lock unlock];
+    // Insert a placeholder entry so synchronous progress delivery during
+    // observeStatus: can debounce cleanly and concurrent DetachOperation can
+    // erase it to signal abort.
+    ls->attachments[op_id] = ListenerState::ObserverAttachment{};
+  }
+
+  std::shared_ptr<ControllerState> ctrl_state = op->controller_state;
+  FIRStorageVoidSnapshot pause_handler = ^(FIRStorageTaskSnapshot* snapshot) {
+    (void)snapshot;
+    auto state = listener_weak.lock();
+    if (!state) return;
+    auto guard = LifetimeGate<Listener>::TryEnter(state->gate);
+    if (!guard) return;
+    Controller controller = ControllerInternal::Wrap(ctrl_state);
+    guard.get()->OnPaused(&controller);
+    // Never dereference guard.get() after invoking user callback.
   };
 
   FIRStorageVoidSnapshot progress_handler = ^(FIRStorageTaskSnapshot* snapshot) {
-    [my_listener_handle_lock lock];
-    ListenerInternal* listener_internal = listener_handle.listenerInternal;
-    if (listener_internal) {
-      // FIRStorageTaskSnapshot.progress can be nil when the task is starting so ignore all
-      // progress callbacks until progress can be reported.
-      NSProgress *progress = snapshot.progress;
-      if (progress != nil && progress.totalUnitCount &&
-          listener_internal->previous_progress_count_ != progress.completedUnitCount) {
-        listener_internal->previous_progress_count_ = progress.completedUnitCount;
-        Controller controller;
-        controller.internal_->AssignTask(storage, listener_internal->task());
-        listener_internal->listener_->OnProgress(&controller);
+    NSProgress* progress = snapshot.progress;
+    if (progress == nil || progress.totalUnitCount == 0) return;
+    auto state = listener_weak.lock();
+    if (!state) return;
+    auto guard = LifetimeGate<Listener>::TryEnter(state->gate);
+    if (!guard) return;
+
+    const int64_t completed_units = progress.completedUnitCount;
+    bool should_notify = false;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      auto it = state->attachments.find(op_id);
+      if (!state->detached && it != state->attachments.end() &&
+          it->second.previous_progress_count != completed_units) {
+        it->second.previous_progress_count = completed_units;
+        should_notify = true;
       }
     }
-    [my_listener_handle_lock unlock];
+    if (should_notify) {
+      Controller controller = ControllerInternal::Wrap(ctrl_state);
+      guard.get()->OnProgress(&controller);
+    }
+    // Never dereference guard.get() after invoking user callback.
   };
 
-  pause_observer_handle_.reset(new FIRStorageHandlePointer(
-      [task observeStatus:FIRStorageTaskStatusPause handler:pause_handler]));
-  progress_observer_handle_.reset(new FIRStorageHandlePointer(
-      [task observeStatus:FIRStorageTaskStatusProgress handler:progress_handler]));
-  [my_listener_handle_lock unlock];
+  // Call observeStatus: strictly outside ls->mutex.
+  FIRStorageHandle pause_handle =
+      [task observeStatus:FIRStorageTaskStatusPause handler:pause_handler];
+  FIRStorageHandle progress_handle =
+      [task observeStatus:FIRStorageTaskStatusProgress handler:progress_handler];
+
+  bool should_remove = false;
+  {
+    std::lock_guard<std::mutex> lock(ls->mutex);
+    auto it = ls->attachments.find(op_id);
+    if (ls->detached || op->completed.load(std::memory_order_acquire) ||
+        it == ls->attachments.end()) {
+      if (it != ls->attachments.end()) {
+        ls->attachments.erase(it);
+      }
+      should_remove = true;
+    } else {
+      it->second.task = std::make_unique<FIRStorageObservableTaskPointer>(task);
+      it->second.pause_handle =
+          std::make_unique<FIRStorageHandlePointer>(pause_handle);
+      it->second.progress_handle =
+          std::make_unique<FIRStorageHandlePointer>(progress_handle);
+    }
+  }
+
+  if (should_remove) {
+    if (pause_handle != nil) {
+      [task removeObserverWithHandle:pause_handle];
+    }
+    if (progress_handle != nil) {
+      [task removeObserverWithHandle:progress_handle];
+    }
+  }
 }
 
-// Remove this listener from the currently attached task.
-void ListenerInternal::DetachTask() {
-  [listener_handle_lock() lock];
-  if (listener_handle()) {
-    listener_handle().listenerInternal = nullptr;
-    listener_handle_.reset(new FIRCPPStorageListenerHandlePointer(nil));
+void DetachListenerOperation(const std::weak_ptr<ListenerState>& listener_weak,
+                             uint64_t operation_id) {
+  auto ls = listener_weak.lock();
+  if (!ls) return;
+
+  ListenerState::ObserverAttachment detached_attachment;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lock(ls->mutex);
+    auto it = ls->attachments.find(operation_id);
+    if (it != ls->attachments.end()) {
+      detached_attachment = std::move(it->second);
+      ls->attachments.erase(it);
+      found = true;
+    }
   }
-  if (pause_observer_handle()) {
-    [task() removeObserverWithHandle:pause_observer_handle()];
-    pause_observer_handle_.reset(new FIRStorageHandlePointer(nil));
+  if (found) {
+    RemoveObserverAttachment(detached_attachment);
   }
-  if (progress_observer_handle()) {
-    [task() removeObserverWithHandle:progress_observer_handle()];
-    progress_observer_handle_.reset(new FIRStorageHandlePointer(nil));
-  }
-  [listener_handle_lock() unlock];
 }
 
 }  // namespace internal

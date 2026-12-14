@@ -13,6 +13,14 @@
 # limitations under the License.
 
 firebase_cpp_cc_test(
+  firebase_storage_lifetime_gate_test
+  SOURCES
+    lifetime_gate_test.cc
+  DEPENDS
+    firebase_storage
+)
+
+firebase_cpp_cc_test(
   firebase_storage_desktop_utils_test
   SOURCES
     desktop/storage_desktop_utils_tests.cc
@@ -33,9 +41,39 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_storage_desktop_lifetime_test
+  SOURCES
+    desktop/storage_desktop_lifetime_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_rest_lib
+    firebase_storage
+)
+
+firebase_cpp_cc_test(
   firebase_storage_static_destruction_test
   SOURCES
     static_destruction_test.cc
   DEPENDS
     firebase_storage
 )
+
+if(IOS)
+  firebase_cpp_cc_test_on_ios(
+    firebase_storage_ios_lifetime_test
+    HOST
+      firebase_app_for_testing_ios
+    SOURCES
+      ios/storage_ios_lifetime_test.mm
+      ../src/ios/fake/FIRStorageFake.mm
+    DEPENDS
+      firebase_app_for_testing
+      firebase_storage
+    CUSTOM_FRAMEWORKS
+      FirebaseStorage
+  )
+  target_include_directories(firebase_storage_ios_lifetime_test
+                             PRIVATE ${FIREBASE_SPM_SWIFT_HEADERS_DIR})
+  target_compile_options(firebase_storage_ios_lifetime_test
+                         PRIVATE "-fobjc-arc")
+endif()

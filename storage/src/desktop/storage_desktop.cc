@@ -16,7 +16,11 @@
 
 #include <assert.h>
 
-#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
 
 #include "app/rest/transport_curl.h"
 #include "app/rest/util.h"
@@ -24,39 +28,37 @@
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/log.h"
-#include "storage/src/desktop/rest_operation.h"
 #include "storage/src/desktop/storage_reference_desktop.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
-StorageInternal::StorageInternal(App* app, const char* url) {
-  app_ = app;
-
-  if (url) {
+StorageInternal::StorageInternal(App* app, const char* url)
+    : app_(app),
+      lifetime_gate_(std::make_shared<LifetimeGate<StorageInternal>>(this)) {
+  if (url != nullptr) {
     url_ = url;
-    root_ = StoragePath(this, url_);
-  } else {
-    const char* bucket = app->options().storage_bucket();
-    root_ = StoragePath(this, bucket ? std::string(kGsScheme) + bucket : "");
+    root_ = StoragePath(url_);
+  } else if (app_ != nullptr) {
+    const char* bucket = app_->options().storage_bucket();
+    root_ = StoragePath(bucket != nullptr && bucket[0] != '\0'
+                            ? std::string(kGsScheme) + bucket
+                            : "");
   }
 
-  // LINT.IfChange
   max_download_retry_time_ = 600.0;
   max_operation_retry_time_ = 120.0;
   max_upload_retry_time_ = 600.0;
-  // LINT.ThenChange(//depot/google3/java/com/google/android/gmscore/integ/\
-  //            client/firebase-storage-api/src/com/google/firebase/\
-  //            storage/FirebaseStorage.java,
-  //         //depot_firebase_ios_Releases/FirebaseStorage/\
-  //            Library/FIRStorage.m)
 
   firebase::rest::util::Initialize();
   firebase::rest::InitTransportCurl();
-  // Spin up the token auto-update thread in Auth.
-  app_->function_registry()->CallFunction(
-      ::firebase::internal::FnAuthStartTokenListener, app_, nullptr, nullptr);
+
+  if (app_ != nullptr) {
+    // Spin up the token auto-update thread in Auth.
+    app_->function_registry()->CallFunction(
+        ::firebase::internal::FnAuthStartTokenListener, app_, nullptr, nullptr);
+  }
 
   std::string sdk;
   std::string version;
@@ -67,74 +69,96 @@ StorageInternal::StorageInternal(App* app, const char* url) {
 }
 
 StorageInternal::~StorageInternal() {
+  // Defensive shutdown so direct unit-test construction of StorageInternal
+  // drains all operations before CleanupTransportCurl() and ~FutureManager().
+  Shutdown();
   cleanup().CleanupAll();
   firebase::rest::CleanupTransportCurl();
   firebase::rest::util::Terminate();
-  // Stop the token auto-update thread in Auth.
-  app_->function_registry()->CallFunction(
-      ::firebase::internal::FnAuthStopTokenListener, app_, nullptr, nullptr);
-  app_ = nullptr;
+  if (app_ != nullptr) {
+    // Stop the token auto-update thread in Auth.
+    app_->function_registry()->CallFunction(
+        ::firebase::internal::FnAuthStopTokenListener, app_, nullptr, nullptr);
+    app_ = nullptr;
+  }
 }
 
-// Get a StorageReference to the root of the database.
+void StorageInternal::Shutdown() {
+  owner_storage_.store(nullptr, std::memory_order_release);
+  if (!lifetime_gate_->BeginShutdown()) {
+    return;
+  }
+  executor_.Shutdown();
+  callback_dispatcher_.Shutdown();
+  lifetime_gate_->WaitForOtherThreadsAndClear();
+}
+
 StorageReferenceInternal* StorageInternal::GetReference() {
-  configured_ = true;
-  return new StorageReferenceInternal(url_, const_cast<StorageInternal*>(this));
+  {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    configured_ = true;
+  }
+  return new StorageReferenceInternal(root_, this);
 }
 
-// Get a StorageReference for the specified path.
 StorageReferenceInternal* StorageInternal::GetReference(const char* path) {
-  configured_ = true;
-  return new StorageReferenceInternal(root_.GetChild(path),
-                                      const_cast<StorageInternal*>(this));
+  {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    configured_ = true;
+  }
+  return new StorageReferenceInternal(
+      root_.GetChild(path != nullptr ? path : ""), this);
 }
 
-// Get a StorageReference for the provided URL.
 StorageReferenceInternal* StorageInternal::GetReferenceFromUrl(
     const char* url) {
-  configured_ = true;
-  return new StorageReferenceInternal(url, const_cast<StorageInternal*>(this));
+  {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    configured_ = true;
+  }
+  return new StorageReferenceInternal(
+      url != nullptr ? std::string(url) : std::string(), this);
 }
 
-// Returns the auth token for the current user, if there is a current user,
-// and they have a token, and auth exists as part of the app.
-// Otherwise, returns an empty string.
+double StorageInternal::max_download_retry_time() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return max_download_retry_time_;
+}
+
+void StorageInternal::set_max_download_retry_time(
+    double max_download_retry_time) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  max_download_retry_time_ = max_download_retry_time;
+}
+
+double StorageInternal::max_upload_retry_time() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return max_upload_retry_time_;
+}
+
+void StorageInternal::set_max_upload_retry_time(double max_upload_retry_time) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  max_upload_retry_time_ = max_upload_retry_time;
+}
+
+double StorageInternal::max_operation_retry_time() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return max_operation_retry_time_;
+}
+
+void StorageInternal::set_max_operation_retry_time(
+    double max_operation_retry_time) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  max_operation_retry_time_ = max_operation_retry_time;
+}
+
 std::string StorageInternal::GetAuthToken() {
   std::string result;
-  app_->function_registry()->CallFunction(
-      ::firebase::internal::FnAuthGetCurrentToken, app(), nullptr, &result);
+  if (app_ != nullptr) {
+    app_->function_registry()->CallFunction(
+        ::firebase::internal::FnAuthGetCurrentToken, app_, nullptr, &result);
+  }
   return result;
-}
-
-// Add an operation to the list of outstanding operations.
-void StorageInternal::AddOperation(RestOperation* operation) {
-  MutexLock lock(operations_mutex_);
-  CleanupCompletedOperations();
-  RemoveOperation(operation);
-  operations_.push_back(operation);
-}
-
-// Remove an operation from the list of outstanding operations.
-void StorageInternal::RemoveOperation(RestOperation* operation) {
-  MutexLock lock(operations_mutex_);
-  auto it = std::find(operations_.begin(), operations_.end(), operation);
-  if (it != operations_.end()) {
-    operations_.erase(it);
-  }
-}
-
-// Clean up completed operations.
-void StorageInternal::CleanupCompletedOperations() {
-  MutexLock lock(operations_mutex_);
-  std::vector<RestOperation*> operations_to_delete;
-  for (auto it = operations_.begin(); it != operations_.end(); ++it) {
-    if ((*it)->is_complete()) operations_to_delete.push_back(*it);
-  }
-  for (auto it = operations_to_delete.begin(); it != operations_to_delete.end();
-       ++it) {
-    RemoveOperation(*it);
-    delete *it;
-  }
 }
 
 void StorageInternal::UseEmulator(const char* host, int port) {
@@ -148,6 +172,7 @@ void StorageInternal::UseEmulator(const char* host, int port) {
     return;
   }
 
+  std::lock_guard<std::mutex> lock(config_mutex_);
   if (configured_) {
     LogError(
         "Cannot connect to emulator after Storage SDK initialization. "
@@ -159,6 +184,68 @@ void StorageInternal::UseEmulator(const char* host, int port) {
   scheme_ = "http";
   port_ = port;
   host_ = host;
+}
+
+std::string StorageInternal::get_host() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return host_;
+}
+
+int StorageInternal::get_port() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return port_;
+}
+
+std::string StorageInternal::get_scheme() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return scheme_;
+}
+
+EndpointConfig StorageInternal::GetEndpointConfig() const {
+  EndpointConfig config;
+  {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    config.scheme = scheme_;
+    config.host = host_;
+    config.port = port_;
+  }
+  config.user_agent = user_agent_;
+  return config;
+}
+
+void StorageInternal::SetTransportFactoryForTesting(TransportFactory factory) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  transport_factory_ = std::move(factory);
+}
+
+TransportFactory StorageInternal::GetTransportFactory() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return transport_factory_;
+}
+
+void StorageInternal::SetRetryBackoffForTesting(
+    std::chrono::milliseconds initial_backoff,
+    std::chrono::milliseconds max_backoff) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  initial_backoff_ = initial_backoff;
+  max_backoff_ = max_backoff;
+}
+
+std::pair<std::chrono::milliseconds, std::chrono::milliseconds>
+StorageInternal::GetRetryBackoff() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return {initial_backoff_, max_backoff_};
+}
+
+void StorageInternal::SetAppCheckTimeoutForTesting(
+    std::chrono::milliseconds timeout) {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  app_check_timeout_ = timeout;
+}
+
+std::chrono::milliseconds StorageInternal::GetAppCheckTimeout() const {
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  return app_check_timeout_;
 }
 
 }  // namespace internal

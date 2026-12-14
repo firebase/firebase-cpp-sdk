@@ -20,7 +20,6 @@
 
 #include "app/rest/util.h"
 #include "app/src/include/firebase/internal/common.h"
-#include "storage/src/desktop/storage_desktop.h"
 
 namespace firebase {
 namespace storage {
@@ -41,32 +40,28 @@ const char kBucketEndString[] = "/o/";
 const size_t kBucketEndStringLength = FIREBASE_STRLEN(kBucketEndString);
 const char kBucketIdentifierString[] = "/v0/b/";
 
-StoragePath::StoragePath(StorageInternal* storage, const std::string& path) {
-  storage_internal_ = storage;
+StoragePath::StoragePath(const std::string& path) {
   bucket_ = "";
   path_ = Path("");
   if (path.compare(0, kGsSchemeLength, kGsScheme) == 0) {
-    ConstructFromGsUri(path, kGsSchemeLength);
+    ConstructFromGsUri(path, static_cast<int>(kGsSchemeLength));
   } else if (path.compare(0, kHttpSchemeLength, kHttpScheme) == 0) {
-    ConstructFromHttpUrl(path, kHttpSchemeLength);
+    ConstructFromHttpUrl(path, static_cast<int>(kHttpSchemeLength));
   } else if (path.compare(0, kHttpsSchemeLength, kHttpsScheme) == 0) {
-    ConstructFromHttpUrl(path, kHttpsSchemeLength);
+    ConstructFromHttpUrl(path, static_cast<int>(kHttpsSchemeLength));
   } else {
-    // Error!  Invalid path!
+    // Invalid path.
     return;
   }
 }
 
-// Constructs a storage path, based on raw strings for the bucket, path, and
-// object.
-StoragePath::StoragePath(StorageInternal* storage, const std::string& bucket,
-                         const std::string& path, const std::string& object) {
-  storage_internal_ = storage;
+StoragePath::StoragePath(const std::string& bucket, const std::string& path,
+                         const std::string& object) {
   bucket_ = bucket;
   path_ = Path(path).GetChild(object);
 }
 
-// URIs have the format:  "gs://<appname>.appspot.com/path/to/object"
+// URIs have the format: "gs://<appname>.appspot.com/path/to/object"
 void StoragePath::ConstructFromGsUri(const std::string& uri, int path_start) {
   std::string bucket_and_path = uri.substr(path_start);
   std::string::size_type first_slash_pos = bucket_and_path.find(kSeparator);
@@ -76,9 +71,9 @@ void StoragePath::ConstructFromGsUri(const std::string& uri, int path_start) {
                    : bucket_and_path.substr(first_slash_pos));
 }
 
-// HTTP URLs the format:
+// HTTP URLs have the format:
 // http[s]://firebasestorage.googleapis.com/v0/b/<bucket>/o/<path/to/object>
-// Note that slashes in the path need to be html-encoded.
+// Note that slashes in the path need to be URL-encoded.
 void StoragePath::ConstructFromHttpUrl(const std::string& url, int path_start) {
   std::string path = url.substr(path_start, url.length() - path_start);
 
@@ -96,24 +91,21 @@ void StoragePath::ConstructFromHttpUrl(const std::string& url, int path_start) {
 }
 
 // Returns the contents of this object as a URL to the storage REST endpoint.
-// Is guaranteed to have a query string, so more arguments can be freely
-// added as necessary.
-std::string StoragePath::AsHttpUrl() const {
+// Guaranteed to have a query string so more arguments can be appended.
+std::string StoragePath::AsHttpUrl(const EndpointConfig& endpoint) const {
   static const char* kUrlEnd = "?alt=media";
-  // Construct the URL.  Final format is:
-  // http[s]://[host]:[port]/v0/b/[bucket]/o/[path and/or object]
-  return AsHttpMetadataUrl() + kUrlEnd;
+  return AsHttpMetadataUrl(endpoint) + kUrlEnd;
 }
 
-std::string StoragePath::AsHttpMetadataUrl() const {
-  // Construct the URL.  Final format is:
+std::string StoragePath::AsHttpMetadataUrl(
+    const EndpointConfig& endpoint) const {
+  // Final format:
   // [scheme]://[host]:[port]/v0/b/[bucket]/o/[path and/or object]
-
-  std::string result = storage_internal_->get_scheme();
+  std::string result = endpoint.scheme;
   result += "://";
-  result += storage_internal_->get_host();
+  result += endpoint.host;
   result += ":";
-  result += std::to_string(storage_internal_->get_port());
+  result += std::to_string(endpoint.port);
   result += kBucketIdentifierString;
   result += bucket_;
   result += kBucketEndString;

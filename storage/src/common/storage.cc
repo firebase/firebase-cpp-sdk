@@ -30,7 +30,7 @@
 #include "app/src/util.h"
 #include "storage/src/common/storage_uri_parser.h"
 
-// QueryInternal is defined in these 3 files, one implementation for each OS.
+// StorageInternal is defined in these 3 files, one implementation for each OS.
 #if FIREBASE_PLATFORM_ANDROID
 #include "storage/src/android/storage_android.h"
 #elif FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
@@ -71,10 +71,6 @@ Storage* Storage::GetInstance(::firebase::App* app,
 
 Storage* Storage::GetInstance(::firebase::App* app, const char* url,
                               InitResult* init_result_out) {
-  MutexLock lock(StoragesLock());
-  if (!g_storages) {
-    g_storages = new std::map<std::pair<App*, std::string>, Storage*>();
-  }
   // URL we use for our global index of Storage instances.
   // If a null URL is given, we look up the App's default storage bucket.
   std::string url_idx;
@@ -85,7 +81,7 @@ Storage* Storage::GetInstance(::firebase::App* app, const char* url,
               app->options().storage_bucket();
   }
 
-  // Validate storage URL.
+  // Validate storage URL before acquiring StoragesLock().
   static const char kObjectName[] = "Storage";
   std::string path;
   if (!internal::UriToComponents(url_idx, kObjectName, nullptr, &path)) {
@@ -105,73 +101,128 @@ Storage* Storage::GetInstance(::firebase::App* app, const char* url,
     return nullptr;
   }
 
-  std::map<std::pair<App*, std::string>, Storage*>::iterator it =
-      g_storages->find(std::make_pair(app, url_idx));
-  if (it != g_storages->end()) {
-    if (init_result_out != nullptr) *init_result_out = kInitResultSuccess;
-    return it->second;
+  {
+    MutexLock lock(StoragesLock());
+    if (g_storages != nullptr) {
+      auto it = g_storages->find(std::make_pair(app, url_idx));
+      if (it != g_storages->end()) {
+        if (init_result_out != nullptr) *init_result_out = kInitResultSuccess;
+        return it->second;
+      }
+    }
   }
 
-  Storage* storage = new Storage(app, url);
-  if (!storage->internal_->initialized()) {
-    if (init_result_out) *init_result_out = kInitResultFailedMissingDependency;
-    delete storage;
+  // Construct outside StoragesLock() so StoragesLock() remains a pure leaf lock
+  // and never nests app_common or CleanupNotifier locks (avoiding AB-BA cycles
+  // with App::~App()).
+  Storage* candidate = new Storage(app, url);
+  if (!candidate->internal_->initialized()) {
+    if (init_result_out != nullptr) {
+      *init_result_out = kInitResultFailedMissingDependency;
+    }
+    delete candidate;
     return nullptr;
   }
-  g_storages->insert(std::make_pair(std::make_pair(app, url_idx), storage));
-  if (init_result_out) *init_result_out = kInitResultSuccess;
-  return storage;
+
+  Storage* result = nullptr;
+  Storage* duplicate_to_delete = nullptr;
+  {
+    MutexLock lock(StoragesLock());
+    if (!g_storages) {
+      g_storages = new std::map<std::pair<App*, std::string>, Storage*>();
+    }
+    auto key = std::make_pair(app, url_idx);
+    auto it = g_storages->find(key);
+    if (it != g_storages->end()) {
+      result = it->second;
+      duplicate_to_delete = candidate;
+    } else {
+      g_storages->insert(std::make_pair(key, candidate));
+      result = candidate;
+    }
+  }
+  delete duplicate_to_delete;
+  if (init_result_out != nullptr) *init_result_out = kInitResultSuccess;
+  return result;
 }
 
 Storage::Storage(::firebase::App* app, const char* url) {
   internal_ = new internal::StorageInternal(app, url);
+  internal_->set_owner_storage(this);
 
   if (internal_->initialized()) {
     CleanupNotifier* app_notifier = CleanupNotifier::FindByOwner(app);
     assert(app_notifier);
     app_notifier->RegisterObject(this, [](void* object) {
       Storage* storage = reinterpret_cast<Storage*>(object);
-      LogWarning(
-          "Storage object 0x%08x should be deleted before the App 0x%08x "
-          "it depends upon.",
-          static_cast<int>(reinterpret_cast<intptr_t>(storage)),
-          static_cast<int>(reinterpret_cast<intptr_t>(storage->app())));
+      App* app_ptr = nullptr;
+      {
+        MutexLock lock(StoragesLock());
+        if (storage->internal_ != nullptr) {
+          app_ptr = storage->internal_->app();
+        }
+      }
+      if (app_ptr != nullptr) {
+        LogWarning(
+            "Storage object 0x%08x should be deleted before the App 0x%08x "
+            "it depends upon.",
+            static_cast<int>(reinterpret_cast<intptr_t>(storage)),
+            static_cast<int>(reinterpret_cast<intptr_t>(app_ptr)));
+      }
       storage->DeleteInternal();
     });
   }
 }
 
 void Storage::DeleteInternal() {
-  MutexLock lock(StoragesLock());
-  if (!internal_) return;
+  internal::StorageInternal* internal_to_delete = nullptr;
+  App* app_to_unregister = nullptr;
+  bool was_initialized = false;
+  {
+    MutexLock lock(StoragesLock());
+    if (!internal_) return;
+
+    internal_to_delete = internal_;
+    internal_ = nullptr;
+    was_initialized = internal_to_delete->initialized();
+    if (was_initialized) {
+      app_to_unregister = internal_to_delete->app();
+      std::string url_idx =
+          internal_to_delete->url().empty()
+              ? std::string(internal::kCloudStorageScheme) +
+                    app_to_unregister->options().storage_bucket()
+              : internal_to_delete->url();
+      if (g_storages) {
+        auto it = g_storages->find(std::make_pair(app_to_unregister, url_idx));
+        if (it != g_storages->end() && it->second == this) {
+          g_storages->erase(it);
+        }
+        if (g_storages->empty()) {
+          delete g_storages;
+          g_storages = nullptr;
+        }
+      }
+    }
+  }
 
   // An instance whose initialization failed was never registered with the
   // App's CleanupNotifier or added to g_storages, and app() may be null.
-  if (!internal_->initialized()) {
-    delete internal_;
-    internal_ = nullptr;
+  if (!was_initialized) {
+    delete internal_to_delete;
     return;
   }
 
-  CleanupNotifier* app_notifier = CleanupNotifier::FindByOwner(app());
-  assert(app_notifier);
-  app_notifier->UnregisterObject(this);
-
-  // Force cleanup to happen first.
-  internal_->cleanup().CleanupAll();
-  // If a Storage is explicitly deleted, remove it from our cache.
-  std::string url_idx = url().empty()
-                            ? std::string(internal::kCloudStorageScheme) +
-                                  app()->options().storage_bucket()
-                            : url();
-  g_storages->erase(std::make_pair(app(), url_idx));
-  delete internal_;
-  internal_ = nullptr;
-  // If it's the last one, delete the map.
-  if (g_storages->empty()) {
-    delete g_storages;
-    g_storages = nullptr;
+  CleanupNotifier* app_notifier =
+      CleanupNotifier::FindByOwner(app_to_unregister);
+  if (app_notifier) {
+    app_notifier->UnregisterObject(this);
   }
+
+  // Cancel and drain active asynchronous operations before invalidating
+  // StorageReference/Metadata wrappers and destroying FutureManager.
+  internal_to_delete->Shutdown();
+  internal_to_delete->cleanup().CleanupAll();
+  delete internal_to_delete;
 }
 
 Storage::~Storage() { DeleteInternal(); }

@@ -17,6 +17,7 @@
 
 #include <jni.h>
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -92,15 +93,15 @@ class StorageInternal {
   // if a failure occurs.
   void set_max_operation_retry_time(double max_transfer_retry_seconds);
 
-  // Configures the Storage SDK to use an emulated backend instead of call the
-  // default remote backend
+  // Configures the Storage SDK to use an emulated backend instead of calling
+  // the default remote backend.
   void UseEmulator(const char* host, int port);
 
   // Convert an error code obtained from a Java StorageException into a C++
   // Error enum.
   Error ErrorFromJavaErrorCode(jint java_error_code) const;
 
-  // Convert a Java StorageExcetion instance into a C++ Error enum.
+  // Convert a Java StorageException instance into a C++ Error enum.
   // If error_message is not null, it will be set to the error message string
   // from the exception.
   Error ErrorFromJavaStorageException(jobject java_error,
@@ -114,6 +115,17 @@ class StorageInternal {
   // When this is deleted, it will clean up all StorageReferences and other
   // objects.
   CleanupNotifier& cleanup() { return cleanup_; }
+
+  // Called from Storage::DeleteInternal() before CleanupAll() and deletion.
+  void Shutdown() { owner_storage_.store(nullptr, std::memory_order_release); }
+
+  void set_owner_storage(Storage* owner) {
+    owner_storage_.store(owner, std::memory_order_release);
+  }
+
+  Storage* owner_storage() const {
+    return owner_storage_.load(std::memory_order_acquire);
+  }
 
   // Used for registering global callbacks. See
   // firebase::util::RegisterCallbackOnTask for context.
@@ -139,6 +151,8 @@ class StorageInternal {
   std::string url_;
 
   CleanupNotifier cleanup_;
+
+  std::atomic<Storage*> owner_storage_{nullptr};
 
   // String to be used when registering for JNI task callbacks.
   std::string jni_task_id_;

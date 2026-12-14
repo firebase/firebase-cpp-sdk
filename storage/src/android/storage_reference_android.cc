@@ -186,7 +186,7 @@ StorageReferenceInternal::~StorageReferenceInternal() {
 }
 
 Storage* StorageReferenceInternal::storage() {
-  return Storage::GetInstance(storage_->app());
+  return storage_ ? storage_->owner_storage() : nullptr;
 }
 
 StorageReferenceInternal* StorageReferenceInternal::Child(

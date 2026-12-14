@@ -123,6 +123,26 @@ firebase_cpp_cc_test(firebase_app_rest_www_form_url_encoded_test
     firebase_rest_lib
 )
 
+firebase_cpp_cc_test(firebase_app_rest_transport_curl_lifecycle_test
+  SOURCES
+    transport_curl_lifecycle_test.cc
+  INCLUDES
+    ${FLATBUFFERS_SOURCE_DIR}/include
+  DEPENDS
+    firebase_app
+    firebase_rest_lib
+)
+if(MSVC)
+  target_compile_definitions(firebase_app_rest_transport_curl_lifecycle_test
+    PRIVATE
+      -DWIN32_LEAN_AND_MEAN
+  )
+  target_link_libraries(firebase_app_rest_transport_curl_lifecycle_test
+    PRIVATE
+      ws2_32
+  )
+endif()
+
 firebase_cpp_cc_test(firebase_app_rest_transport_mock_test
   SOURCES
     transport_mock_test.cc

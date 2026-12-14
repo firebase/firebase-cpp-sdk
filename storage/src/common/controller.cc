@@ -42,6 +42,7 @@ Controller::Controller(const Controller& other)
                     : nullptr) {}
 
 Controller& Controller::operator=(const Controller& other) {
+  if (this == &other) return *this;
   if (internal_) delete internal_;
   internal_ = other.internal_
                   ? new internal::ControllerInternal(*other.internal_)
@@ -55,6 +56,7 @@ Controller::Controller(Controller&& other) {
 }
 
 Controller& Controller::operator=(Controller&& other) {
+  if (this == &other) return *this;
   if (internal_) delete internal_;
   internal_ = other.internal_;
   other.internal_ = nullptr;
@@ -84,8 +86,8 @@ int64_t Controller::total_byte_count() const {
 }
 
 StorageReference Controller::GetReference() const {
-  return internal_ ? StorageReference(internal_->GetReference())
-                   : StorageReference(nullptr);
+  if (!internal_) return StorageReference(nullptr);
+  return internal_->GetReference();
 }
 
 bool Controller::is_valid() const {

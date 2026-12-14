@@ -22,12 +22,13 @@
 #include <vector>
 
 #include "app/rest/transport_interface.h"
-#include "app/src/include/firebase/internal/mutex.h"
-#include "app/src/semaphore.h"
 #include "flatbuffers/stl_emulation.h"
 
 namespace firebase {
 namespace rest {
+
+class ControllerCurl;
+struct TransferWaitState;
 
 // This must be called before performing any curl operations. Calls to this
 // function are reference counted, so it is safe to call multiple times.
@@ -49,9 +50,6 @@ class TransportCurl : public Transport {
   // This should only be modified when an operation on this transport is not
   // currently running.
   // NOTE: This should be set once before starting any transfers.
-  // TODO(b/67899466): This is just a stop-gap until we can make all operations
-  // async all the time. Since some code currently relies on operations being
-  // synchronous this defaults to false and must be manually turned on.
   void set_is_async(bool is_async) { is_async_ = is_async; }
   bool is_async() { return is_async_; }
 
@@ -61,12 +59,13 @@ class TransportCurl : public Transport {
   // If a controller pointer is provided, it will be populated with a controller
   // that can pause, resume, cancel and query that status of the transfer. The
   // caller owns the returned controller.
-  // NOTE: The controller should *not* be destroyed while a transfer is active.
   //
-  // When the transfer is complete Response::MarkComplete will be called, and if
-  // there was an error the error code on the response will be populated. This
-  // call does not take ownership of any arguments passed in. The request and
-  // response and must both live until Response::MarkComplete is called.
+  // When the transfer is complete Response::MarkCompleted or
+  // Response::MarkFailed will be called, and if there was an error the error
+  // code on the response will be populated. This call does not take ownership
+  // of any arguments passed in. The request and response must both live until
+  // either completion callback runs or TransportCurl is destroyed off
+  // CurlThread.
   void PerformInternal(
       Request* request, Response* response,
       flatbuffers::unique_ptr<Controller>* controller_out) override;
@@ -75,15 +74,18 @@ class TransportCurl : public Transport {
   friend class ControllerCurl;
   friend class BackgroundTransportCurl;
 
-  // Used by the ControllerCurl to cancel a running transfer.
+  // Used by ControllerCurl to cancel a running or queued transfer.
   void CancelRequest(Response* response);
-  // Used by the ControllerCurl to pause a running transfer.
+  // Used by ControllerCurl to pause a running or queued transfer.
   void PauseRequest(Response* response);
-  // Used by the ControllerCurl to resumt a running transfer.
+  // Used by ControllerCurl to resume a running or queued transfer.
   void ResumeRequest(Response* response);
+  // Used by ControllerCurl::~ControllerCurl() to clear queued pointers.
+  void ClearQueuedController(ControllerCurl* controller);
+  // Used by ControllerCurl move assignment to update queued pointers.
+  void ReplaceQueuedController(ControllerCurl* old_controller,
+                               ControllerCurl* new_controller);
 
-  // Signal that a scheduled transfer is complete or canceled.
-  void SignalTransferComplete();
   // Wait for all requests associated with this transport to complete.
   void WaitForAllTransfersToComplete();
 
@@ -93,12 +95,9 @@ class TransportCurl : public Transport {
   // Whether this request should be made asynchronously.
   bool is_async_;
 
-  // Guards running_transfers.
-  Mutex running_transfers_mutex_;
-  // Number of ongoing transfers.
-  int running_transfers_;
-  // Signaled when a transfer is complete.
-  Semaphore running_transfers_semaphore_;
+  // Shared completion wait state between this TransportCurl and in-flight
+  // BackgroundTransportCurl / queued cancel actions.
+  std::shared_ptr<TransferWaitState> wait_state_;
 };
 
 }  // namespace rest

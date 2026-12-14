@@ -16,24 +16,23 @@
 #define FIREBASE_STORAGE_SRC_IOS_CONTROLLER_IOS_H_
 
 #include <cstdint>
-
 #include <memory>
-#include "app/src/util_ios.h"
-#include "storage/src/ios/storage_reference_ios.h"
 
-#ifdef __OBJC__
-#import "FirebaseStorage-Swift.h"
-#endif  // __OBJC__
+#include "storage/src/include/firebase/storage/controller.h"
+#include "storage/src/ios/storage_reference_ios.h"
 
 namespace firebase {
 namespace storage {
 namespace internal {
 
+struct ControllerState;
+
 class ControllerInternal {
  public:
   ControllerInternal();
-  ControllerInternal(const ControllerInternal &other);
-
+  explicit ControllerInternal(std::shared_ptr<ControllerState> state);
+  ControllerInternal(const ControllerInternal& other);
+  ControllerInternal& operator=(const ControllerInternal& other);
   ~ControllerInternal();
 
   // Pauses the operation currently in progress.
@@ -55,41 +54,20 @@ class ControllerInternal {
   int64_t total_byte_count() const;
 
   // Returns the StorageReference associated with this Controller.
-  StorageReferenceInternal *_Nullable GetReference() const;
-
-#ifdef __OBJC__
-  // Assign implementation pointers.
-  //
-  // We don't assign these in the constructor because Controllers can be
-  // constructed by the user of the library, and those controllers are not
-  // associated with a specific operation until passed to a Read or Write call.
-  void AssignTask(
-      StorageInternal *_Nonnull storage,
-      FIRStorageObservableTask<FIRStorageTaskManagement> *_Nonnull task_impl);
-#endif  // __OBJC__
+  StorageReference GetReference() const;
 
   bool is_valid() const;
 
-  void set_pending_valid(bool pending_valid) { pending_valid_ = pending_valid; }
+  // Constructs a public Controller wrapping a shared ControllerState.
+  static Controller Wrap(std::shared_ptr<ControllerState> state);
+
+  // Rebinds a caller-supplied Controller to a fresh ControllerState without
+  // mutating any earlier copies of that Controller.
+  static void Bind(Controller* _Nullable controller_out,
+                   std::shared_ptr<ControllerState> state);
 
  private:
-#ifdef __OBJC__
-  FIRStorageObservableTask<FIRStorageTaskManagement> *_Nullable task_impl()
-      const {
-    return (FIRStorageObservableTask<FIRStorageTaskManagement> *)
-        task_impl_->get();
-  }
-#endif  // __OBJC__
-  StorageInternal *_Nullable storage_;
-
-  // Object lifetime managed by Objective C ARC.
-  std::unique_ptr<FIRStorageObservableTaskPointer> task_impl_;
-
-  Mutex pending_calls_mutex_;
-
-  bool pending_valid_;
-  bool pending_cancel_;
-  bool pending_pause_;
+  std::shared_ptr<ControllerState> state_;
 };
 
 }  // namespace internal

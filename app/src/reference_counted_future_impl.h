@@ -118,7 +118,8 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
 
   explicit ReferenceCountedFutureImpl(size_t last_result_count)
       : next_future_handle_(kInvalidFutureHandle + 1),
-        last_results_(last_result_count) {}
+        last_results_(last_result_count),
+        last_result_ids_(last_result_count, kInvalidFutureHandle) {}
   ~ReferenceCountedFutureImpl() override;
 
   // Implementation of detail::FutureApiInterface.
@@ -375,14 +376,21 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
 
   /// Return internally-held future to the last result for `fn_idx`.
   const FutureBase& LastResult(int fn_idx) const {
-    MutexLock lock(mutex_);
+    MutexLock lock(last_results_mutex_);
     return last_results_[fn_idx];
   }
 
   /// The Future for `LastResult(fn_idx)` will return kFutureStatusInvalid.
   void InvalidateLastResult(int fn_idx) {
-    MutexLock lock(mutex_);
-    last_results_[fn_idx] = FutureBase();
+    FutureBase old_last_result;
+    {
+      MutexLock last_lock(last_results_mutex_);
+      old_last_result = std::move(last_results_[fn_idx]);
+      {
+        MutexLock lock(mutex_);
+        last_result_ids_[fn_idx] = kInvalidFutureHandle;
+      }
+    }
   }
 
   /// The synchronization mutex, for data that's accessed in both in and out
@@ -423,6 +431,11 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
   /// been destroyed. An orphaned API should delete itself at the first
   /// opportunity.
   void MarkOrphaned();
+
+  /// Atomically marks this API as orphaned if at least one callback is
+  /// currently active, transferring deletion ownership to the last unwinding
+  /// callback. Returns false if no callback is active (caller owns deletion).
+  bool MarkOrphanedIfRunningCallback();
 
  private:
   template <typename T>
@@ -519,13 +532,10 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
     CompleteProxy(backing);
 
     // Call callbacks, if any were registered, releasing the mutex that
-    // was previously acquired in any case.
-    ReleaseMutexAndRunCallbacks(handle);
-
-    bool orphaned = is_orphaned();
-    // If the owner was destroyed as a result of running callbacks, this API
-    // is orphaned and should delete itself.
-    if (orphaned) {
+    // was previously acquired in any case. Returns true if the owner destroyed
+    // FutureManager while callbacks were active and this thread is the last
+    // active callback to unwind (exclusive ownership to delete `this`).
+    if (ReleaseMutexAndRunCallbacks(handle, /*allow_immediate_delete=*/true)) {
       delete this;
     }
   }
@@ -549,10 +559,21 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
 
   /// Releases the mutex, calling the Future's completion callbacks, if any.
   /// (The mutex is released before calling the callbacks.)
-  void ReleaseMutexAndRunCallbacks(const FutureHandle& handle);
+  /// When `allow_immediate_delete` is true, returns true if the API was marked
+  /// orphaned and no other callbacks remain active, atomically claiming
+  /// exclusive one-shot ownership to `delete this`.
+  /// When `allow_immediate_delete` is false (caller holds non-recursive
+  /// `FutureBase::mutex_`), releases internal `last_results_` references if
+  /// orphaned so deletion runs in `ReleaseFuture()` once external references
+  /// drop, and always returns false.
+  bool ReleaseMutexAndRunCallbacks(const FutureHandle& handle,
+                                   bool allow_immediate_delete);
+
+  void ReleaseLastResults();
 
   void RunCallback(FutureBase* future_base,
-                   FutureBase::CompletionCallback callback, void* user_data);
+                   FutureBase::CompletionCallback callback, void* user_data,
+                   void (*user_data_delete_fn)(void*));
 
   bool is_orphaned() const;
 
@@ -570,9 +591,18 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
   /// A unique int that is incremented by one after every call to @ref Alloc.
   FutureHandleId next_future_handle_;
 
+  /// Mutex protecting `last_results_` updates without inverting
+  /// `FutureBase::mutex_` and `ReferenceCountedFutureImpl::mutex_`.
+  mutable Mutex last_results_mutex_;
+
   /// Optionally keep a future around for the most recent call to a function.
   /// The functions are specified in `fn_idx` of @ref Alloc.
   std::vector<FutureBase> last_results_;
+
+  /// Handle IDs mirrored from `last_results_` under `mutex_` so
+  /// `IsReferencedExternally()` can count internal references under `mutex_`
+  /// without acquiring `last_results_mutex_` or `FutureBase::mutex_`.
+  std::vector<FutureHandleId> last_result_ids_;
 
   /// Clean up any stale Future instances.
   TypedCleanupNotifier<FutureBase> cleanup_;
@@ -580,11 +610,11 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
   /// Clean up any stale FutureHandle instances.
   TypedCleanupNotifier<FutureHandle> cleanup_handles_;
 
-  /// True while running the user-supplied callback upon a future's completion.
-  /// This flag prevents this instance from being considered safe to delete
-  /// before the callback is finished, which would be unsafe because it would
-  /// clean up the future that is passed to the callback.
-  bool is_running_callback_ = false;
+  /// Number of active callback executions currently running on this API
+  /// (including destruction of the stack-local FutureBase after unlocking
+  /// mutex_). Protected by `mutex_`. Prevents this instance from being deleted
+  /// until all concurrent callbacks have completely unwound.
+  int active_callback_count_ = 0;
 
   bool is_orphaned_ = false;
 };
