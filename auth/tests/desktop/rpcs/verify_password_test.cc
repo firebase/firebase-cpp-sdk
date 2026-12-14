@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <memory>
+#include <string>
 
 #include "app/rest/transport_builder.h"
 #include "app/src/include/firebase/app.h"
 #include "app/tests/include/firebase/app_for_testing.h"
+#include "auth/src/desktop/rpcs/error_codes.h"
 #include "auth/src/desktop/rpcs/verify_password_request.h"
 #include "auth/src/desktop/rpcs/verify_password_response.h"
 #include "auth/src/include/firebase/auth.h"
@@ -110,6 +112,108 @@ TEST(VerifyPasswordTest, TestErrorResponse) {
   EXPECT_EQ("", response.refresh_token());
   EXPECT_EQ("", response.photo_url());
   EXPECT_EQ(0, response.expires_in());
+}
+
+TEST(VerifyPasswordTest, TestBlockingFunctionErrorResponse) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  VerifyPasswordResponse response;
+  const char body[] =
+      "{\n"
+      "  \"error\": {\n"
+      "    \"code\": 400,\n"
+      "    \"message\": \"BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud "
+      "Function returned an error: "
+      "{\\\"error\\\":{\\\"status\\\":\\\"FAILED_PRECONDITION\\\","
+      "\\\"message\\\":\\\"Custom blocking message\\\"}}\",\n"
+      "    \"errors\": [\n"
+      "      {\n"
+      "        \"message\": \"BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud "
+      "Function returned an error: "
+      "{\\\"error\\\":{\\\"status\\\":\\\"FAILED_PRECONDITION\\\","
+      "\\\"message\\\":\\\"Custom blocking message\\\"}}\",\n"
+      "        \"domain\": \"global\",\n"
+      "        \"reason\": \"invalid\"\n"
+      "      }\n"
+      "    ]\n"
+      "  }\n"
+      "}";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+
+  const std::string expected_message =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud Function returned an "
+      "error: {\"error\":{\"status\":\"FAILED_PRECONDITION\","
+      "\"message\":\"Custom blocking message\"}}";
+  EXPECT_EQ(kAuthErrorFailure, response.error_code());
+  EXPECT_EQ(expected_message, response.error_message());
+  EXPECT_EQ(expected_message, GetAuthErrorMessage(response.error_code(),
+                                                  response.error_message()));
+}
+
+TEST(VerifyPasswordTest, TestBlockingFunctionErrorNotHijackedByKnownTokens) {
+  const std::string blocking_with_weak_password =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud Function returned an "
+      "error: {\"error\":{\"status\":\"FAILED_PRECONDITION\","
+      "\"message\":\"WEAK_PASSWORD policy rejected\"}}";
+  EXPECT_EQ(kAuthErrorFailure,
+            GetAuthErrorCode(blocking_with_weak_password, "invalid"));
+  EXPECT_EQ(
+      blocking_with_weak_password,
+      GetAuthErrorMessage(kAuthErrorFailure, blocking_with_weak_password));
+}
+
+TEST(VerifyPasswordTest, TestGetAuthErrorMessageCombinesKnownAndCustomDetails) {
+  EXPECT_EQ("The password is invalid or the user does not have a password.",
+            GetAuthErrorMessage(kAuthErrorWrongPassword, "INVALID_PASSWORD"));
+  EXPECT_EQ("User was not linked to an account with the given provider.",
+            GetAuthErrorMessage(
+                kAuthErrorNoSuchProvider,
+                "INVALID_PROVIDER_ID : Provider Id is not supported."));
+  EXPECT_EQ(
+      "The given password is invalid. [ Password should be at least 6 "
+      "characters ]",
+      GetAuthErrorMessage(
+          kAuthErrorWeakPassword,
+          "WEAK_PASSWORD : Password should be at least 6 characters"));
+  EXPECT_EQ(
+      "The supplied auth credential is malformed or has expired. [ "
+      "Unsuccessful response from https://example.com ]",
+      GetAuthErrorMessage(kAuthErrorInvalidCredential,
+                          "INVALID_IDP_RESPONSE: Unsuccessful response from "
+                          "https://example.com"));
+  EXPECT_EQ("An internal error has occurred.",
+            GetAuthErrorMessage(kAuthErrorFailure, "   "));
+}
+
+TEST(VerifyPasswordTest,
+     TestGetAuthErrorMessagePreservesProseWithUrlsAndIpv6Intact) {
+  const std::string app_not_authorized_prefix =
+      "This app is not authorized to use Firebase Authentication. Please "
+      "verify that the correct package name and SHA-1 are configured in the "
+      "Firebase Console.";
+  const std::string referer_url_error =
+      "Requests from referer https://example.com are blocked.";
+  EXPECT_EQ(kAuthErrorAppNotAuthorized,
+            GetAuthErrorCode(referer_url_error, "ipRefererBlocked"));
+  EXPECT_EQ(app_not_authorized_prefix + " [ " + referer_url_error + " ]",
+            GetAuthErrorMessage(kAuthErrorAppNotAuthorized, referer_url_error));
+
+  const std::string ipv6_error = "Requests from IP 2001:db8::1 are blocked.";
+  EXPECT_EQ(kAuthErrorAppNotAuthorized,
+            GetAuthErrorCode(ipv6_error, "ipRefererBlocked"));
+  EXPECT_EQ(app_not_authorized_prefix + " [ " + ipv6_error + " ]",
+            GetAuthErrorMessage(kAuthErrorAppNotAuthorized, ipv6_error));
+
+  const std::string leading_ipv6_error = "2001:db8::1 is blocked.";
+  EXPECT_EQ(
+      app_not_authorized_prefix + " [ " + leading_ipv6_error + " ]",
+      GetAuthErrorMessage(kAuthErrorAppNotAuthorized, leading_ipv6_error));
+
+  const std::string uppercase_url_error =
+      "HTTPS://example.com/auth is blocked.";
+  EXPECT_EQ(
+      app_not_authorized_prefix + " [ " + uppercase_url_error + " ]",
+      GetAuthErrorMessage(kAuthErrorAppNotAuthorized, uppercase_url_error));
 }
 
 }  // namespace auth

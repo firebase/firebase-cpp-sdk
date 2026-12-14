@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <string>
+#include <string_view>
 
 namespace firebase {
 namespace auth {
@@ -209,14 +211,55 @@ static const struct ErrorCodeToDescription {
     {kAuthErrorEmailChangeNeedsVerification,
      "Multi-factor users must always have a verified email."}};
 
+bool IsBlockingFunctionError(std::string_view error) {
+  constexpr std::string_view kBlockingFunctionErrorPrefix =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE";
+  if (error.size() < kBlockingFunctionErrorPrefix.size() ||
+      error.compare(0, kBlockingFunctionErrorPrefix.size(),
+                    kBlockingFunctionErrorPrefix) != 0) {
+    return false;
+  }
+  if (error.size() == kBlockingFunctionErrorPrefix.size()) {
+    return true;
+  }
+  const char next = error[kBlockingFunctionErrorPrefix.size()];
+  return next == ':' || next == ' ';
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view text) {
+  const size_t first = text.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) {
+    return {};
+  }
+  const size_t last = text.find_last_not_of(" \t\r\n");
+  return text.substr(first, last - first + 1);
+}
+
+bool IsBackendErrorToken(std::string_view token) {
+  if (token.empty() || token.front() < 'A' || token.front() > 'Z') {
+    return false;
+  }
+  return std::all_of(token.begin(), token.end(), [](char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+  });
+}
+
 }  // namespace
 
 AuthError GetAuthErrorCode(const std::string& error,
                            const std::string& reason) {
-  const auto find_error = [](const std::string& error_to_find) {
+  // Blocking function errors carry arbitrary Cloud Function HttpsError payloads
+  // that may contain substrings matching other error tokens (for example,
+  // "WEAK_PASSWORD" or "TOO_MANY_ATTEMPTS_TRY_LATER"). Classify them explicitly
+  // before falling through to substring checks.
+  if (IsBlockingFunctionError(error)) {
+    return kAuthErrorFailure;
+  }
+
+  const auto find_error = [](std::string_view error_to_find) {
     return std::find_if(std::begin(kBackendErrorsToErrorCodeMap),
                         std::end(kBackendErrorsToErrorCodeMap),
-                        [&error_to_find](const BackendErrorToCode& rhs) {
+                        [error_to_find](const BackendErrorToCode& rhs) {
                           return error_to_find == rhs.backend_error;
                         });
   };
@@ -225,10 +268,9 @@ AuthError GetAuthErrorCode(const std::string& error,
     // Couldn't find it, check again with just the first word.
     // Sometimes the backend will return the error code along with
     // some explanatory text (see kAuthErrorNoSuchProvider above).
-    size_t space = error.find(' ');
-    if (space != std::string::npos) {
-      std::string first_word = error.substr(0, space);
-      found = find_error(first_word);
+    const size_t delim = error.find_first_of(" :");
+    if (delim != std::string::npos) {
+      found = find_error(std::string_view(error).substr(0, delim));
     }
   }
   if (found != std::end(kBackendErrorsToErrorCodeMap)) {
@@ -269,6 +311,59 @@ const char* GetAuthErrorMessage(const AuthError error_code) {
     return found->description;
   }
   return "";
+}
+
+std::string GetAuthErrorMessage(const AuthError error_code,
+                                const std::string_view backend_error_message) {
+  const char* const default_message = GetAuthErrorMessage(error_code);
+  const std::string_view trimmed_backend =
+      TrimAsciiWhitespace(backend_error_message);
+  if (trimmed_backend.empty()) {
+    return default_message;
+  }
+
+  // For generic failures (including BLOCKING_FUNCTION_ERROR_RESPONSE and
+  // unmapped backend errors) or codes without a built-in description, return
+  // the backend error message verbatim so callers receive the full payload.
+  if (error_code == kAuthErrorFailure || default_message[0] == '\0') {
+    return std::string(trimmed_backend);
+  }
+
+  // If the backend error is an exact known error token, keep the standard
+  // human-readable description.
+  const auto exact_match =
+      std::find_if(std::begin(kBackendErrorsToErrorCodeMap),
+                   std::end(kBackendErrorsToErrorCodeMap),
+                   [trimmed_backend](const BackendErrorToCode& rhs) {
+                     return trimmed_backend == rhs.backend_error;
+                   });
+  if (exact_match != std::end(kBackendErrorsToErrorCodeMap)) {
+    return default_message;
+  }
+
+  // For known error codes with additional server context:
+  // - If formatted as "<ERROR_TOKEN> : <detail>" or "<ERROR_TOKEN>: <detail>",
+  //   append only the detail after ':'.
+  // - Otherwise (e.g., reason-mapped prose errors like ipRefererBlocked that
+  //   contain URLs or IPv6 addresses), preserve the full trimmed prose message
+  //   intact instead of splitting on a colon inside the prose.
+  const size_t colon = trimmed_backend.find(':');
+  if (colon != std::string_view::npos) {
+    const std::string_view prefix =
+        TrimAsciiWhitespace(trimmed_backend.substr(0, colon));
+    const bool is_url_scheme = colon + 2 < trimmed_backend.size() &&
+                               trimmed_backend[colon + 1] == '/' &&
+                               trimmed_backend[colon + 2] == '/';
+    const std::string_view detail =
+        (!is_url_scheme && IsBackendErrorToken(prefix))
+            ? TrimAsciiWhitespace(trimmed_backend.substr(colon + 1))
+            : trimmed_backend;
+    if (!detail.empty()) {
+      return std::string(default_message) + " [ " + std::string(detail) + " ]";
+    }
+  }
+
+  return default_message;
 }
 
 }  // namespace auth

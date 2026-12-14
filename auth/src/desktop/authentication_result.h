@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
 
 #include "app/rest/util.h"
 #include "app/src/log.h"
@@ -36,7 +37,9 @@ namespace auth {
 class AuthenticationResult {
  public:
   // Creates an immutable invalid AuthenticationResult.
-  explicit AuthenticationResult(AuthError const error) : error_(error) {
+  explicit AuthenticationResult(AuthError const error,
+                                std::string error_message = {})
+      : error_(error), error_message_(std::move(error_message)) {
     if (error_ == kAuthErrorNone) {
       LogDebug(
           "When creating invalid AuthenticationResult, use error other than "
@@ -64,6 +67,9 @@ class AuthenticationResult {
   // Error code associated with this sign-in operation.
   AuthError error() const { return error_; }
 
+  // Backend error message associated with this sign-in operation, if any.
+  const std::string& error_message() const { return error_message_; }
+
   // Returns uid of the user associated with this sign in operation; blank if
   // sign in failed.
   std::string uid() const;
@@ -89,6 +95,7 @@ class AuthenticationResult {
       : error_(kAuthErrorNone), user_account_info_(kAuthErrorFailure) {}
 
   const AuthError error_;
+  std::string error_message_;
 
   UserData user_impl_;
   AdditionalUserInfo info_;
@@ -127,7 +134,8 @@ template <typename ResponseT>
 inline AuthenticationResult AuthenticationResult::FromResponse(
     const ResponseT& response) {
   if (!response.IsSuccessful()) {
-    return AuthenticationResult(response.error_code());
+    return AuthenticationResult(response.error_code(),
+                                response.error_message());
   }
   if (detail::NeedsConfirmation(response)) {
     return AuthenticationResult(

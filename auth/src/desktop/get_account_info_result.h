@@ -15,6 +15,8 @@
 #ifndef FIREBASE_AUTH_SRC_DESKTOP_GET_ACCOUNT_INFO_RESULT_H_
 #define FIREBASE_AUTH_SRC_DESKTOP_GET_ACCOUNT_INFO_RESULT_H_
 
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "app/src/log.h"
@@ -33,7 +35,9 @@ namespace auth {
 class GetAccountInfoResult {
  public:
   // Creates an immutable invalid GetAccountInfoResult.
-  explicit GetAccountInfoResult(AuthError const error) : error_(error) {
+  explicit GetAccountInfoResult(AuthError const error,
+                                std::string error_message = {})
+      : error_(error), error_message_(std::move(error_message)) {
     if (error_ == kAuthErrorNone) {
       LogDebug(
           "When creating invalid SetAccountInfoResult, use error other than "
@@ -50,6 +54,8 @@ class GetAccountInfoResult {
   bool IsValid() const { return error_ == kAuthErrorNone; }
   // Error code associated with this operation.
   AuthError error() const { return error_; }
+  // Backend error message associated with this operation, if any.
+  const std::string& error_message() const { return error_message_; }
 
   // Updates the properties of the currently signed-in user to those returned by
   // the operation this result represents.
@@ -68,6 +74,7 @@ class GetAccountInfoResult {
   GetAccountInfoResult() : error_(kAuthErrorNone) {}
 
   AuthError error_;
+  std::string error_message_;
 
   UserData user_impl_;
   std::vector<UserInfoImpl> provider_data_;

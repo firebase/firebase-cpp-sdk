@@ -74,17 +74,20 @@ const char kIdTokenResultParseErrorMessage[] =
 // non-successful.
 class GetTokenResult {
  public:
-  explicit GetTokenResult(const AuthError error) : error_(error) {}
+  explicit GetTokenResult(const AuthError error, std::string error_message = {})
+      : error_(error), error_message_(std::move(error_message)) {}
   explicit GetTokenResult(const std::string& token)
       : error_(kAuthErrorNone), token_(token) {}
 
   bool IsValid() const { return error_ == kAuthErrorNone; }
   AuthError error() const { return error_; }
+  const std::string& error_message() const { return error_message_; }
   std::string token() const { return token_; }
 
  private:
   AuthError error_;
   std::string token_;
+  std::string error_message_;
 };
 
 // Signs out the current user if the error indicates the user is no longer
@@ -148,7 +151,7 @@ GetTokenResult EnsureFreshToken(AuthData* const auth_data,
   auto response = GetResponse<SecureTokenResponse>(request);
   if (!response.IsSuccessful()) {
     SignOutIfUserNoLongerValid(auth_data->auth, response.error_code());
-    return GetTokenResult(response.error_code());
+    return GetTokenResult(response.error_code(), response.error_message());
   }
 
   bool has_token_changed = false;
@@ -214,7 +217,8 @@ Future<ResultT> CallAsyncWithFreshToken(
         const GetTokenResult get_token_result =
             EnsureFreshToken(handle->auth_data, false);
         if (!get_token_result.IsValid()) {
-          FailPromise(&handle->promise, get_token_result.error());
+          FailPromise(&handle->promise, get_token_result.error(),
+                      get_token_result.error_message());
           return;
         }
         handle->request->SetIdToken(get_token_result.token().c_str());
@@ -266,7 +270,8 @@ void PerformSignUpFlow(AuthDataHandle<ResultT, SignUpRequest>* const handle) {
     NotifyIdTokenListeners(handle->auth_data);
     CompletePromise(&handle->promise, auth_result);
   } else {
-    FailPromise(&handle->promise, auth_response.error());
+    FailPromise(&handle->promise, auth_response.error(),
+                auth_response.error_message());
   }
 }
 
@@ -284,7 +289,8 @@ void PerformSetAccountInfoFlow(
     CompleteSetAccountInfoPromise(&handle->promise, api_user_to_return);
   } else {
     SignOutIfUserNoLongerValid(handle->auth_data->auth, account_info.error());
-    FailPromise(&handle->promise, account_info.error());
+    FailPromise(&handle->promise, account_info.error(),
+                account_info.error_message());
   }
 }
 
@@ -378,7 +384,8 @@ Future<ResultT> DoLinkCredential(Promise<ResultT> promise,
         } else {
           SignOutIfUserNoLongerValid(handle->auth_data->auth,
                                      authentication_result.error());
-          FailPromise(&handle->promise, authentication_result.error());
+          FailPromise(&handle->promise, authentication_result.error(),
+                      authentication_result.error_message());
         }
       });
 }
@@ -394,7 +401,8 @@ void PerformReauthFlow(AuthDataHandle<FutureResultT, RequestT>* const handle) {
   if (!authentication_result.IsValid()) {
     SignOutIfUserNoLongerValid(handle->auth_data->auth,
                                authentication_result.error());
-    FailPromise(&handle->promise, authentication_result.error());
+    FailPromise(&handle->promise, authentication_result.error(),
+                authentication_result.error_message());
     return;
   }
 
@@ -692,7 +700,8 @@ Future<std::string> User::GetTokenInternal(const bool force_refresh,
         const GetTokenResult get_token_result =
             EnsureFreshToken(handle->auth_data, true);
         if (!get_token_result.IsValid()) {
-          FailPromise(&handle->promise, get_token_result.error());
+          FailPromise(&handle->promise, get_token_result.error(),
+                      get_token_result.error_message());
           return;
         }
 
@@ -741,7 +750,8 @@ Future<IdTokenResult> User::GetIdTokenResult(const bool force_refresh) {
         const GetTokenResult get_token_result =
             EnsureFreshToken(handle->auth_data, true);
         if (!get_token_result.IsValid()) {
-          FailPromise(&handle->promise, get_token_result.error());
+          FailPromise(&handle->promise, get_token_result.error(),
+                      get_token_result.error_message());
           return;
         }
 
@@ -781,7 +791,8 @@ Future<void> User::Delete() {
       handle->auth_data->auth->SignOut();
       handle->promise.Complete();
     } else {
-      FailPromise(&handle->promise, response.error_code());
+      FailPromise(&handle->promise, response.error_code(),
+                  response.error_message());
     }
   };
 
@@ -815,7 +826,8 @@ Future<void> User::SendEmailVerification() {
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
-      FailPromise(&handle->promise, response.error_code());
+      FailPromise(&handle->promise, response.error_code(),
+                  response.error_message());
     }
   };
 
@@ -850,7 +862,8 @@ Future<void> User::SendEmailVerificationBeforeUpdatingEmail(const char* email) {
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
-      FailPromise(&handle->promise, response.error_code());
+      FailPromise(&handle->promise, response.error_code(),
+                  response.error_message());
     }
   };
 
@@ -891,7 +904,8 @@ Future<void> User::Reload() {
       handle->promise.Complete();
     } else {
       SignOutIfUserNoLongerValid(handle->auth_data->auth, account_info.error());
-      FailPromise(&handle->promise, account_info.error());
+      FailPromise(&handle->promise, account_info.error(),
+                  account_info.error_message());
     }
   };
 

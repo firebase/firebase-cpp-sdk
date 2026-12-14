@@ -73,7 +73,8 @@ inline AuthenticationResult CompleteSignInFlow(AuthData* const auth_data,
   const GetAccountInfoResult user_account_info =
       GetAccountInfo(*auth_data, auth_result.id_token());
   if (!user_account_info.IsValid()) {
-    return AuthenticationResult(user_account_info.error());
+    return AuthenticationResult(user_account_info.error(),
+                                user_account_info.error_message());
   }
 
   auth_result.SetAccountInfo(user_account_info);
@@ -93,7 +94,8 @@ inline AuthenticationResult CompleteAuthenticedUserSignInFlow(
   const GetAccountInfoResult user_account_info =
       GetAccountInfo(*auth_data, auth_result.id_token());
   if (!user_account_info.IsValid()) {
-    return AuthenticationResult(user_account_info.error());
+    return AuthenticationResult(user_account_info.error(),
+                                user_account_info.error_message());
   }
 
   auth_result.SetAccountInfo(user_account_info);
@@ -114,7 +116,8 @@ inline void PerformSignInFlow(
         auth_response.SetAsCurrentUser(handle->auth_data);
     CompletePromise(&handle->promise, auth_result);
   } else {
-    FailPromise(&handle->promise, auth_response.error());
+    FailPromise(&handle->promise, auth_response.error(),
+                auth_response.error_message());
   }
 }
 

@@ -260,7 +260,9 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
@@ -756,6 +758,310 @@ TEST_F(AuthDesktopTest, TestSignInWithEmailAndPassword) {
   AuthResult result = WaitForFuture(future);
   EXPECT_FALSE(result.user.is_anonymous());
   VerifyUser(result.user);
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1785:
+// Desktop Auth must preserve BLOCKING_FUNCTION_ERROR_RESPONSE payloads returned
+// by Identity Toolkit in Future::error_message() instead of replacing them with
+// a generic internal-error message.
+TEST_F(AuthDesktopTest,
+       TestSignInWithEmailAndPasswordPreservesBlockingFunctionErrorMessage) {
+  const std::string expected_message =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud Function returned an "
+      "error: {\"error\":{\"status\":\"FAILED_PRECONDITION\","
+      "\"message\":\"Account not approved\","
+      "\"details\":{\"code\":\"PENDING_REVIEW\"}}}";
+  const std::string blocking_error_response =
+      "{"
+      "  header: ['HTTP/1.1 400 Bad Request','Server:mock 101'],"
+      "  body: ['{"
+      "    \"error\": {"
+      "      \"code\": 400,"
+      "      \"message\": \"BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud "
+      "Function returned an error: {\\\\\"error\\\\\":{"
+      "\\\\\"status\\\\\":\\\\\"FAILED_PRECONDITION\\\\\","
+      "\\\\\"message\\\\\":\\\\\"Account not approved\\\\\","
+      "\\\\\"details\\\\\":{\\\\\"code\\\\\":\\\\\"PENDING_REVIEW\\\\\"}}}\","
+      "      \"errors\": [{"
+      "        \"domain\": \"global\","
+      "        \"reason\": \"invalid\""
+      "      }]"
+      "    }"
+      "  }']"
+      "}";
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] = blocking_error_response;
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future = firebase_auth_->SignInWithEmailAndPassword(
+      "testsignin@example.com", "testsignin");
+  const AuthResult result = WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ(expected_message, future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestSignInWithEmailAndPasswordPreservesCustomBackendErrorMessage) {
+  const std::string custom_error =
+      "CUSTOM_SERVER_ERROR: Account verification required";
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] =
+      CreateErrorHttpResponse(custom_error);
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future = firebase_auth_->SignInWithEmailAndPassword(
+      "testsignin@example.com", "testsignin");
+  const AuthResult result = WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ(custom_error, future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestSignInWithEmailAndPasswordUsesStandardMessageForKnownError) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] =
+      CreateErrorHttpResponse("INVALID_PASSWORD");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future = firebase_auth_->SignInWithEmailAndPassword(
+      "testsignin@example.com", "wrongpassword");
+  const AuthResult result = WaitForFuture(future, kAuthErrorWrongPassword);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ("The password is invalid or the user does not have a password.",
+            std::string(future.error_message()));
+}
+
+TEST_F(AuthDesktopTest,
+       TestSignInWithEmailAndPasswordFallsBackWhenBackendErrorMessageEmpty) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] = CreateErrorHttpResponse();
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future = firebase_auth_->SignInWithEmailAndPassword(
+      "testsignin@example.com", "testsignin");
+  const AuthResult result = WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ("An internal error has occurred.",
+            std::string(future.error_message()));
+}
+
+TEST_F(AuthDesktopTest,
+       TestCreateUserWithEmailAndPasswordPreservesBlockingFunctionError) {
+  const std::string expected_message =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud Function returned an "
+      "error: {\"error\":{\"status\":\"PERMISSION_DENIED\","
+      "\"message\":\"Signups are closed\"}}";
+  const std::string blocking_error_response =
+      "{"
+      "  header: ['HTTP/1.1 400 Bad Request','Server:mock 101'],"
+      "  body: ['{"
+      "    \"error\": {"
+      "      \"code\": 400,"
+      "      \"message\": \"BLOCKING_FUNCTION_ERROR_RESPONSE: HTTP Cloud "
+      "Function returned an error: {\\\\\"error\\\\\":{"
+      "\\\\\"status\\\\\":\\\\\"PERMISSION_DENIED\\\\\","
+      "\\\\\"message\\\\\":\\\\\"Signups are closed\\\\\"}}\""
+      "    }"
+      "  }']"
+      "}";
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] = blocking_error_response;
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future =
+      firebase_auth_->CreateUserWithEmailAndPassword("testsignin@example.com",
+                                                     "testsignin");
+  const AuthResult result = WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ(expected_message, future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestCreateUserWithEmailAndPasswordPreservesWeakPasswordDetail) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] = CreateErrorHttpResponse(
+      "WEAK_PASSWORD : Password should be at least 6 characters");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<AuthResult> future =
+      firebase_auth_->CreateUserWithEmailAndPassword("testsignin@example.com",
+                                                     "123");
+  const AuthResult result = WaitForFuture(future, kAuthErrorWeakPassword);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ(
+      "The given password is invalid. [ Password should be at least 6 "
+      "characters ]",
+      std::string(future.error_message()));
+}
+
+TEST_F(AuthDesktopTest, TestSignInPreservesGetAccountInfoBackendErrorMessage) {
+  const std::string custom_error =
+      "CUSTOM_ACCOUNT_INFO_ERROR: Profile lookup failed";
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyAssertion")] =
+      CreateVerifyAssertionResponse();
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateErrorHttpResponse(custom_error);
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Credential credential =
+      GoogleAuthProvider::GetCredential("", "fake_access_token");
+  const Future<AuthResult> future =
+      firebase_auth_->SignInAndRetrieveDataWithCredential(credential);
+  const AuthResult result = WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_FALSE(result.user.is_valid());
+  EXPECT_EQ(custom_error, future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestSendPasswordResetEmailPreservesBackendErrorMessage) {
+  const std::string custom_error = "CUSTOM_RESET_ERROR: Rate limit reached";
+  InitializeConfigWithAFake(GetUrlForApi(API_KEY, "getOobConfirmationCode"),
+                            CreateErrorHttpResponse(custom_error));
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const Future<void> future =
+      firebase_auth_->SendPasswordResetEmail("fake_email@example.com");
+  WaitForFuture(future, kAuthErrorFailure);
+  EXPECT_EQ(custom_error, future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestUserSetAccountInfoAndReloadPreserveBackendErrorMessages) {
+  const std::string set_account_error =
+      "CUSTOM_SET_ACCOUNT_ERROR: Password update blocked";
+  const std::string reload_error =
+      "CUSTOM_RELOAD_ERROR: Profile lookup temporarily disabled";
+
+  FakeSetT sign_in_fakes;
+  sign_in_fakes[GetUrlForApi(API_KEY, "verifyPassword")] =
+      FakeSuccessfulResponse("VerifyPasswordResponse",
+                             "\"localId\": \"localid123\","
+                             "\"email\": \"testsignin@example.com\","
+                             "\"idToken\": \"idtoken123\","
+                             "\"registered\": true,"
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\"");
+  sign_in_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(sign_in_fakes);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+
+  AuthResult sign_in_result =
+      WaitForFuture(firebase_auth_->SignInWithEmailAndPassword(
+          "testsignin@example.com", "testsignin"));
+  ASSERT_TRUE(sign_in_result.user.is_valid());
+
+  // Exercise SetAccountInfoResult error propagation via UpdatePassword.
+  FakeSetT user_op_fakes;
+  user_op_fakes[GetUrlForApi(API_KEY, "setAccountInfo")] =
+      CreateErrorHttpResponse(set_account_error);
+  user_op_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateErrorHttpResponse(reload_error);
+  InitializeConfigWithFakes(user_op_fakes);
+
+  User user = sign_in_result.user;
+  const Future<void> update_password_future =
+      user.UpdatePassword("new_password_123");
+  WaitForFuture(update_password_future, kAuthErrorFailure);
+  EXPECT_EQ(set_account_error, update_password_future.error_message());
+
+  // Exercise GetAccountInfoResult error propagation via Reload.
+  const Future<void> reload_future = user.Reload();
+  WaitForFuture(reload_future, kAuthErrorFailure);
+  EXPECT_EQ(reload_error, reload_future.error_message());
+}
+
+TEST_F(AuthDesktopTest, TestUserGetTokenPreservesBackendErrorMessage) {
+  const std::string token_error =
+      "CUSTOM_TOKEN_ERROR: Refresh blocked by policy";
+  const std::string secure_token_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+
+  FakeSetT sign_in_fakes;
+  sign_in_fakes[GetUrlForApi(API_KEY, "verifyPassword")] =
+      FakeSuccessfulResponse("VerifyPasswordResponse",
+                             "\"localId\": \"localid123\","
+                             "\"email\": \"testsignin@example.com\","
+                             "\"idToken\": \"idtoken123\","
+                             "\"registered\": true,"
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\"");
+  sign_in_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(sign_in_fakes);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+
+  AuthResult sign_in_result =
+      WaitForFuture(firebase_auth_->SignInWithEmailAndPassword(
+          "testsignin@example.com", "testsignin"));
+  ASSERT_TRUE(sign_in_result.user.is_valid());
+
+  InitializeConfigWithAFake(secure_token_url,
+                            CreateErrorHttpResponse(token_error));
+
+  User user = sign_in_result.user;
+  const Future<std::string> token_future =
+      user.GetToken(/*force_refresh=*/true);
+  WaitForFuture(token_future, kAuthErrorFailure);
+  EXPECT_EQ(token_error, token_future.error_message());
+}
+
+TEST_F(AuthDesktopTest,
+       TestCallAsyncWithFreshTokenPreservesEnsureFreshTokenErrorMessage) {
+  const std::string refresh_error =
+      "BLOCKING_FUNCTION_ERROR_RESPONSE: Token refresh rejected";
+  const std::string secure_token_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+
+  // SetupAuthDataForPersist sets access_token_expiration_date in the past, so
+  // UpdateUserProfile triggers EnsureFreshToken inside CallAsyncWithFreshToken.
+  SetupAuthDataForPersist(auth_data());
+  InitializeConfigWithAFake(secure_token_url,
+                            CreateErrorHttpResponse(refresh_error));
+
+  User user = firebase_auth_->current_user();
+  ASSERT_TRUE(user.is_valid());
+  User::UserProfile profile;
+  profile.display_name = "Updated Name";
+  const Future<void> profile_future = user.UpdateUserProfile(profile);
+  WaitForFuture(profile_future, kAuthErrorFailure);
+  EXPECT_EQ(refresh_error, profile_future.error_message());
 }
 
 // Test Auth::CreateUserWithEmailAndPassword.

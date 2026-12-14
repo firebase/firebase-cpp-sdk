@@ -17,6 +17,8 @@
 
 #include <assert.h>
 
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "app/src/assert.h"
@@ -64,7 +66,9 @@ bool UpdateUserTokensIfChanged(UserView::Writer& user,
 class SetAccountInfoResult {
  public:
   // Creates an immutable invalid SetAccountInfoResult.
-  explicit SetAccountInfoResult(AuthError const error) : error_(error) {
+  explicit SetAccountInfoResult(AuthError const error,
+                                std::string error_message = {})
+      : error_(error), error_message_(std::move(error_message)) {
     if (error_ == kAuthErrorNone) {
       LogDebug(
           "When creating invalid SetAccountInfoResult, use error other than "
@@ -79,6 +83,8 @@ class SetAccountInfoResult {
   bool IsValid() const { return error_ == kAuthErrorNone; }
   // Error code associated with this operation.
   AuthError error() const { return error_; }
+  // Backend error message associated with this operation, if any.
+  const std::string& error_message() const { return error_message_; }
 
   // Updates the properties of the currently signed-in user to those returned by
   // the operation this result represents, and returns the pointer to current
@@ -93,6 +99,7 @@ class SetAccountInfoResult {
   SetAccountInfoResult() : error_(kAuthErrorNone) {}
 
   const AuthError error_;
+  std::string error_message_;
 
   UserData user_impl_;
   std::vector<UserInfoImpl> provider_data_;

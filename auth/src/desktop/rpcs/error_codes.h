@@ -18,6 +18,7 @@
 #define FIREBASE_AUTH_SRC_DESKTOP_RPCS_ERROR_CODES_H_
 
 #include <string>
+#include <string_view>
 
 #include "auth/src/include/firebase/auth/types.h"
 
@@ -32,6 +33,12 @@ AuthError GetAuthErrorCode(const std::string& error, const std::string& reason);
 // Returns a human-readable description of the given error code. Falls back to
 // an empty string.
 const char* GetAuthErrorMessage(AuthError error_code);
+
+// Returns a human-readable error message for error_code while preserving
+// backend_error_message context when present (for example, Cloud Functions
+// blocking-function error payloads or custom server details).
+std::string GetAuthErrorMessage(AuthError error_code,
+                                std::string_view backend_error_message);
 
 }  // namespace auth
 }  // namespace firebase

@@ -26,7 +26,8 @@ namespace auth {
 GetAccountInfoResult GetAccountInfoResult::FromResponse(
     const GetAccountInfoResponse& response) {
   if (!response.IsSuccessful()) {
-    return GetAccountInfoResult(response.error_code());
+    return GetAccountInfoResult(response.error_code(),
+                                response.error_message());
   }
 
   GetAccountInfoResult result;

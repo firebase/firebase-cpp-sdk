@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "app/rest/request.h"
@@ -54,10 +55,12 @@ void CompletePromise(Promise<User>* promise, const AuthResult& auth_result);
 
 void CompletePromise(Promise<void>* promise, const AuthResult& auth_result);
 
-// Fails the given promise with the given error_code and also provides
-// a human-readable description corresponding to the error code.
+// Fails the given promise with the given error_code and an error message that
+// preserves backend_error_message context when present (such as blocking
+// function error payloads), falling back to GetAuthErrorMessage(error_code).
 template <typename T>
-void FailPromise(Promise<T>* promise, AuthError error_code);
+void FailPromise(Promise<T>* promise, AuthError error_code,
+                 std::string_view backend_error_message = {});
 
 // Invokes the given callback on another thread and passes the rest of the
 // arguments to the invocation.
@@ -110,9 +113,11 @@ inline T GetResponse(const rest::Request& request) {
 }
 
 template <typename T>
-inline void FailPromise(Promise<T>* const promise, const AuthError error_code) {
+inline void FailPromise(Promise<T>* const promise, const AuthError error_code,
+                        const std::string_view backend_error_message) {
   FIREBASE_ASSERT_RETURN_VOID(promise);
-  promise->Fail(error_code, GetAuthErrorMessage(error_code));
+  promise->Fail(error_code,
+                GetAuthErrorMessage(error_code, backend_error_message));
 }
 
 }  // namespace auth

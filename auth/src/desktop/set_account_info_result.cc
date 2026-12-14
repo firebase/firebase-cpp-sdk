@@ -43,7 +43,8 @@ bool UpdateUserTokensIfChanged(UserView::Writer& user,
 SetAccountInfoResult SetAccountInfoResult::FromResponse(
     const SetAccountInfoResponse& response) {
   if (!response.IsSuccessful()) {
-    return SetAccountInfoResult(response.error_code());
+    return SetAccountInfoResult(response.error_code(),
+                                response.error_message());
   }
 
   SetAccountInfoResult result;

@@ -468,7 +468,8 @@ Future<Auth::FetchProvidersResult> Auth::FetchProvidersForEmail(
           result.providers = response.providers();
           handle->promise.CompleteWithResult(result);
         } else {
-          FailPromise(&handle->promise, response.error_code());
+          FailPromise(&handle->promise, response.error_code(),
+                      response.error_message());
         }
       };
 
@@ -498,7 +499,8 @@ Future<void> Auth::SendPasswordResetEmail(const char* email) {
     if (response.IsSuccessful()) {
       handle->promise.Complete();
     } else {
-      FailPromise(&handle->promise, response.error_code());
+      FailPromise(&handle->promise, response.error_code(),
+                  response.error_message());
     }
   };
 

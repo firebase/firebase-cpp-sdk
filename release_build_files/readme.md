@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed backend error messages (such as Cloud Functions
+      blocking-function `BLOCKING_FUNCTION_ERROR_RESPONSE` payloads and other
+      custom server error details) being replaced by generic error strings in
+      `Future::error_message()`.
+      ([#1785](https://github.com/firebase/firebase-cpp-sdk/issues/1785))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
