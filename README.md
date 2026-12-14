@@ -45,8 +45,8 @@ git clone https://github.com/firebase/firebase-cpp-sdk.git
 The following prerequisites are required for all platforms.  Be sure to add any
 directories to your PATH as needed.
 
-- [CMake](https://cmake.org/), version 3.7, or newer
-- [Python](https://www.python.org/), version of 3.7, or newer
+- [CMake](https://cmake.org/), version 3.22, or newer
+- [Python](https://www.python.org/), version 3.8, or newer
 - [Abseil-py](https://github.com/abseil/abseil-py)
 
 Note: Once python is installed you can use the following commands to install
@@ -62,9 +62,26 @@ desktop platforms.
 - [OpenSSL](https://www.openssl.org/), needed for Realtime Database and Cloud Firestore
 
 ### Prerequisites for Windows
-Prebuilt packages for openssl can be found using google and if CMake fails to
-find the install path use the command line option
-**-DOPENSSL_ROOT_DIR=[Open SSL Dir]**.
+The following prerequisites are required when building the libraries on Windows.
+Be sure to add the tool directories to your `PATH` as needed.
+
+- [Visual Studio](https://visualstudio.microsoft.com/) (2019 or newer) with the
+  **Desktop development with C++** workload
+- [Git for Windows](https://git-scm.com/download/win) (`git` is used by CMake
+  to fetch and patch external dependencies)
+- `patch` utility on your `PATH`, required during CMake configure (external
+  Firestore sources are downloaded and patched unconditionally during
+  configure). `patch` is included with Git for Windows (under
+  `C:\Program Files\Git\usr\bin`), [MSYS2](https://www.msys2.org/), or
+  Chocolatey (`choco install patch`).
+- [CMake](https://cmake.org/) (3.22 or newer) and
+  [Python 3](https://www.python.org/) (3.8 or newer)
+- Prebuilt packages for OpenSSL. If CMake fails to find the install path, pass
+  **-DOPENSSL_ROOT_DIR=[Open SSL Dir]** on the CMake configure command line.
+
+> **Note:** Avoid spaces in your source and build directory paths, and prefer
+> short paths (for example, `C:\src\firebase-cpp-sdk`) to avoid Windows
+> path-length limits and issues with third-party build scripts.
 
 ### Prerequisites for Mac
 Home brew can be used to install required dependencies:
@@ -126,12 +143,18 @@ cmake ..
 cmake --build . --target firebase_analytics
 ```
 
-Note that you can provide a different generator on the configure step, for
-example to generate a project for Visual Studio 2017, you could run:
+Note that you can provide a different generator on the configure step. For
+example, to generate a 64-bit project for Visual Studio 2022 and build the
+Release configuration, you could run:
 
 ``` bash
-cmake -G “Visual Studio 15 2017” ..
+cmake -G "Visual Studio 17 2022" -A x64 ..
+cmake --build . --config Release --target firebase_analytics
 ```
+
+Visual Studio generators are multi-configuration and ignore
+`-DCMAKE_BUILD_TYPE`; always pass `--config Release` or `--config Debug` to
+`cmake --build`.
 
 More information on generators can be found at
 <https://cmake.org/cmake/help/latest/manual/cmake-generators.7.html>.

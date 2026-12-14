@@ -85,7 +85,6 @@ import tempfile
 from absl import app
 from absl import flags
 from absl import logging
-from distutils import dir_util
 
 import utils
 from integration_testing import config_reader
@@ -330,7 +329,7 @@ def _build(
 
   logging.info("Copying testapp project to %s", project_dir)
   os.makedirs(project_dir)
-  dir_util.copy_tree(testapp_dir, project_dir)
+  shutil.copytree(testapp_dir, project_dir, dirs_exist_ok=True)
 
   logging.info("Changing directory to %s", project_dir)
   os.chdir(project_dir)
@@ -439,7 +438,10 @@ def _collect_integration_tests(testapps, root_output_dir, output_dir, artifact_n
           if path.endswith(desktop_testapp_name) and testapp_google_services.get(testapp):
             shutil.copy(testapp_google_services[testapp], os.path.join(artifact_path, testapp))
         else:
-          dir_util.copy_tree(path, os.path.join(artifact_path, testapp, os.path.basename(path)))
+          shutil.copytree(
+              path,
+              os.path.join(artifact_path, testapp, os.path.basename(path)),
+              dirs_exist_ok=True)
         break
   return generated_files
 
@@ -606,7 +608,7 @@ def _build_apple(
   for framework in api_config.frameworks:
     framework_src_path = os.path.join(framework_src_dir, framework)
     framework_dest_path = os.path.join(project_dir, "Frameworks", framework)
-    dir_util.copy_tree(framework_src_path, framework_dest_path)
+    shutil.copytree(framework_src_path, framework_dest_path, dirs_exist_ok=True)
     framework_paths.append(framework_dest_path)
 
   entitlements_path = os.path.join(

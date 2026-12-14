@@ -615,6 +615,13 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General: Replaced removed Python `distutils` imports with `shutil.copytree`
+      for Python 3.12+ compatibility, quoted the external patch paths in
+      `cmake/external/firestore.cmake` and `cmake/external/flatbuffers.cmake`,
+      and updated Windows build prerequisites and multi-config CMake instructions
+      in `README.md`.
+      ([#1451](https://github.com/firebase/firebase-cpp-sdk/issues/1451),
+      [#1582](https://github.com/firebase/firebase-cpp-sdk/issues/1582))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

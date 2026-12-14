@@ -19,8 +19,8 @@ Usage: %s [destination directories]
 """
 
 import os
+import shutil
 import sys
-from distutils.dir_util import copy_tree
 
 # Where to copy framework files from, relative to this script's location.
 FRAMEWORK_DIRECTORIES = [
@@ -46,6 +46,13 @@ DEFAULT_DESTINATIONS = [
     'ump/integration_test',
 ]
 
+
+def _copy_if_newer(src, dst, *, follow_symlinks=True):
+    """Copies src to dst only if dst does not exist or src is newer than dst."""
+    if os.path.exists(dst) and os.path.getmtime(src) <= os.path.getmtime(dst):
+        return dst
+    return shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+
 destinations = sys.argv[1:] if len(sys.argv) > 1 else DEFAULT_DESTINATIONS
 destinations = map(os.path.abspath, destinations)
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -56,4 +63,6 @@ for dest in destinations:
         continue
     for src in FRAMEWORK_DIRECTORIES:
         print('Copying %s to %s' % (src, dest))
-        copy_tree(src, dest, update=1)
+        shutil.copytree(
+            src, dest, dirs_exist_ok=True, copy_function=_copy_if_newer
+        )
