@@ -659,6 +659,9 @@ code.
       after its `App` has been destroyed. Its methods now return an invalid
       `Future` in that state, and `Installations::GetInstance()` on a newly
       created `App` returns a new instance instead of the stale one.
+    - General (Desktop): Added support for building on Linux for aarch64 and
+      32-bit ARM, which previously stopped at "Unknown Linux architecture".
+      ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
 
 ### 14.2.0
 - Changes
