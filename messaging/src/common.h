@@ -14,6 +14,8 @@
 #ifndef FIREBASE_MESSAGING_SRC_COMMON_H_
 #define FIREBASE_MESSAGING_SRC_COMMON_H_
 
+#include <memory>
+
 #include "app/src/reference_counted_future_impl.h"
 #include "messaging/src/include/firebase/messaging.h"
 
@@ -60,11 +62,14 @@ class FutureData {
   static void Destroy();
   // Get the Future data singleton.
   static FutureData* Get();
+  // Get a shared reference to the FutureData singleton so callers can
+  // complete futures safely without holding a mutex across user callbacks.
+  static std::shared_ptr<FutureData> GetShared();
 
  private:
-  ReferenceCountedFutureImpl api_;
+  static std::shared_ptr<FutureData>& Storage();
 
-  static FutureData* s_future_data_;
+  ReferenceCountedFutureImpl api_;
 };
 
 // Implemented for each platform to notify the implementation of a new

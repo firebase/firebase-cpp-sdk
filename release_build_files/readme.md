@@ -615,6 +615,13 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Messaging (iOS/tvOS): Decoupled APNs registration,
+      `UNUserNotificationCenter` delegate setup, and cached token / launch
+      notification delivery from `RequestPermission()` so initializing with
+      `MessagingOptions::suppress_notification_permission_prompt = true` still
+      registers for remote notifications without prompting the user (for
+      example, when using provisional notification permissions).
+      ([#1227](https://github.com/firebase/firebase-cpp-sdk/issues/1227))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

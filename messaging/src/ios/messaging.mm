@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 
 #include <map>
+#include <memory>
 #include <memory.h>
 #include <string>
 #include <unordered_set>
@@ -84,7 +85,39 @@ static Mutex& DelegateMutex() {
   static NoDestructor<Mutex> delegate_mutex;  // Mutex for g_delegate's properties
   return *delegate_mutex;
 }
+// Mutex for managing whether FutureData is safe to use or has been destroyed.
+// Lock order: ListenerLock() -> FutureDataMutex() -> DelegateMutex().
+static Mutex& FutureDataMutex() {
+  static NoDestructor<Mutex> future_data_mutex;
+  return *future_data_mutex;
+}
+// Incremented on Initialize() and Terminate() (guarded by DelegateMutex()) so
+// main-queue blocks from a previous lifecycle become no-ops.
+static uint64_t g_init_generation = 0;
+// Guarded by DelegateMutex(). Tracks the active RequestPermission() request so
+// APNs callbacks from an earlier suppressed registration do not complete it
+// before ConfigureMessagingAndRegister(/*request_permission=*/true) runs.
+static uint64_t g_permission_request_id = 0;
+static bool g_permission_request_armed = false;
 static MessagingOptions g_messaging_options;
+
+#if FIREBASE_PLATFORM_IOS
+namespace {
+
+class ScopedBoolGuard {
+ public:
+  explicit ScopedBoolGuard(bool* flag) : flag_(flag) { *flag_ = true; }
+  ~ScopedBoolGuard() { *flag_ = false; }
+
+  ScopedBoolGuard(const ScopedBoolGuard&) = delete;
+  ScopedBoolGuard& operator=(const ScopedBoolGuard&) = delete;
+
+ private:
+  bool* flag_;
+};
+
+}  // namespace
+#endif  // FIREBASE_PLATFORM_IOS
 
 static bool MessagingIsInitialized() {
   MutexLock lock(DelegateMutex());
@@ -122,7 +155,7 @@ static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info);
 // Global reference to the Firebase App.
 static const ::firebase::App *g_app = nullptr;
 
-static id<UNUserNotificationCenterDelegate> g_user_delegate = nil;
+static __weak id<UNUserNotificationCenterDelegate> g_user_delegate = nil;
 
 // Caches the notification used to launch the application.  This is delivered when the API is
 // initialized.
@@ -149,101 +182,145 @@ InitResult Initialize(const ::firebase::App &app, Listener *listener) {
 
 InitResult Initialize(
     const ::firebase::App &app, Listener *listener, const MessagingOptions& options) {
-  if (!g_delegate) {
-    g_delegate = [[FIRCppDelegate alloc] init];
-    [FIRMessaging messaging].delegate = g_delegate;
+  FIRCppDelegate *new_delegate = nil;
+  {
+    MutexLock delegate_lock(DelegateMutex());
+    if (!g_delegate) {
+      g_delegate = [[FIRCppDelegate alloc] init];
+      new_delegate = g_delegate;
+    }
+  }
+  if (new_delegate != nil) {
+    [FIRMessaging messaging].delegate = new_delegate;
   }
 
-  if (!g_app) {
-#if !defined(NDEBUG)
-    {
-      MutexLock lock(DelegateMutex());
-      assert(!g_delegate.isListenerSet);
+  {
+    MutexLock future_lock(FutureDataMutex());
+    MutexLock delegate_lock(DelegateMutex());
+    if (g_app != nullptr) {
+      LogError("Messaging already initialized.");
+      return kInitResultSuccess;
     }
+#if !defined(NDEBUG)
+    assert(!g_delegate.isListenerSet);
 #endif  // !defined(NDEBUG)
+    FutureData::Create();
+    g_messaging_options = options;
+    g_permission_request_armed = false;
+    ++g_init_generation;
     g_app = &app;
-  } else {
-    LogError("Messaging already initialized.");
-    return kInitResultSuccess;
   }
-  FutureData::Create();
-  g_messaging_options = options;
   SetListenerIfNotNull(listener);
   internal::RegisterTerminateOnDefaultAppDestroy();
   return kInitResultSuccess;
 }
 
-// If listener is set, notify the user of any registration tokens or messages.
-void NotifyListenerSet(Listener* listener) {
-  // If no listener is specified, or the API is already initialized, do nothing.
-  if (!listener) return;
-  {
-    MutexLock lock(DelegateMutex());
-    if (g_delegate.isListenerSet) return;
-    g_delegate.isListenerSet = YES;
+// Ensures UIApplication is set as the UNUserNotificationCenter delegate while
+// preserving any existing user-provided delegate for forwarding.
+static void SetUserNotificationCenterDelegate(id application) {
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  Class notification_center_class = NSClassFromString(@"UNUserNotificationCenter");
+  if (notification_center_class && application) {
+    id user_notification_center = [notification_center_class currentNotificationCenter];
+    id<UNUserNotificationCenterDelegate> current_delegate = [user_notification_center delegate];
+    if (current_delegate != (id<UNUserNotificationCenterDelegate>)application) {
+      g_user_delegate = current_delegate;
+      // Because we've added the methods, we know that `application` supports the
+      // UNUserNotificationCenterDelegate protocol.
+      [user_notification_center setDelegate:(id<UNUserNotificationCenterDelegate>)application];
+    }
   }
-
-  if (!g_messaging_options.suppress_notification_permission_prompt) {
-    RequestPermission();
-  }
+#else
+  (void)application;
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
 }
 
-Future<void> RequestPermission() {
-  FIREBASE_ASSERT_RETURN(RequestPermissionLastResult(), internal::IsInitialized());
-
-  if (RequestPermissionLastResult().status() == kFutureStatusPending) {
-    return RequestPermissionLastResult();
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+static void ArmPermissionFuture(uint64_t generation, uint64_t permission_request_id) {
+  MutexLock lock(DelegateMutex());
+  if (g_app != nullptr && g_init_generation == generation &&
+      g_permission_request_id == permission_request_id) {
+    g_permission_request_armed = true;
   }
+}
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
 
-  // Create the future.
-  ReferenceCountedFutureImpl* api = FutureData::Get()->api();
-  PermissionPromptFutureHandle() =
-      api->SafeAlloc<void>(kMessagingFnRequestPermission);
+// Configures notification center delegate, registers with APNs, and delivers
+// cached tokens and launch notifications on the main thread. If
+// `request_permission` is true, also displays the system notification
+// authorization prompt.
+static void ConfigureMessagingAndRegister(bool request_permission,
+                                          uint64_t permission_request_id = 0) {
+  uint64_t generation = 0;
+  NSString *senderID = nil;
+  {
+    MutexLock lock(DelegateMutex());
+    if (g_app == nullptr) {
+      return;
+    }
+    generation = g_init_generation;
+    const char *sender_id = g_app->options().messaging_sender_id();
+    senderID = sender_id ? @(sender_id) : @"";
+  }
   // Run on UI thread.
   dispatch_async(dispatch_get_main_queue(), ^{
+    {
+      MutexLock lock(DelegateMutex());
+      if (g_app == nullptr || g_init_generation != generation) {
+        return;
+      }
+    }
     LogInfo("FCM: Initialize Firebase Messaging");
-
-    NSString *senderID = @(firebase::App::GetInstance()->options().messaging_sender_id());
     LogInfo("FCM: Using FCM senderID %s", senderID.UTF8String);
     id appDelegate = [UIApplication sharedApplication];
 
-  #if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
     if ([UNUserNotificationCenter class] != nil) {
       // iOS 10 or later, and tvOS
       // For iOS 10 display notification (sent via APNS)
-      [UNUserNotificationCenter currentNotificationCenter].delegate = appDelegate;
-      UNAuthorizationOptions authOptions = UNAuthorizationOptionAlert |
-          UNAuthorizationOptionSound | UNAuthorizationOptionBadge;
-      [[UNUserNotificationCenter currentNotificationCenter]
-          requestAuthorizationWithOptions:authOptions
-          completionHandler:^(BOOL granted, NSError * _Nullable error) {
-          }];
+      SetUserNotificationCenterDelegate(appDelegate);
+      if (request_permission) {
+        UNAuthorizationOptions authOptions = UNAuthorizationOptionAlert |
+            UNAuthorizationOptionSound | UNAuthorizationOptionBadge;
+        [[UNUserNotificationCenter currentNotificationCenter]
+            requestAuthorizationWithOptions:authOptions
+            completionHandler:^(BOOL granted, NSError * _Nullable error) {
+            }];
+        ArmPermissionFuture(generation, permission_request_id);
+      }
       [appDelegate registerForRemoteNotifications];
     }
-    #endif //FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
 
-    #if FIREBASE_PLATFORM_IOS
-      // Register for remote notifications. Both codepaths result in
-      // application:didRegisterForRemoteNotificationsWithDeviceToken: being called when they
-      // complete, or application:didFailToRegisterForRemoteNotificationsWithError: if there was an
-      // error. We complete the future there.
-      if (floor(NSFoundationVersionNumber) <= NSFoundationVersionNumber_iOS_7_1) {
-        // iOS 7.1 or earlier
+#if FIREBASE_PLATFORM_IOS
+    // Register for remote notifications. Both codepaths result in
+    // application:didRegisterForRemoteNotificationsWithDeviceToken: being called when they
+    // complete, or application:didFailToRegisterForRemoteNotificationsWithError: if there was an
+    // error. We complete the future there.
+    if (floor(NSFoundationVersionNumber) <= NSFoundationVersionNumber_iOS_7_1) {
+      // iOS 7.1 or earlier
+      if (request_permission) {
+        ArmPermissionFuture(generation, permission_request_id);
         UIRemoteNotificationType allNotificationTypes =
             (UIRemoteNotificationTypeSound | UIRemoteNotificationTypeAlert |
-            UIRemoteNotificationTypeBadge);
+             UIRemoteNotificationTypeBadge);
         [appDelegate registerForRemoteNotificationTypes:allNotificationTypes];
-      } else if (floor(NSFoundationVersionNumber) <= NSFoundationVersionNumber_iOS_9_4) {
-        // 8.0 <= iOS version <= 9.4
-        // >= 10.0 is handled by the first if block above.
+      }
+    } else if (floor(NSFoundationVersionNumber) <= NSFoundationVersionNumber_iOS_9_4) {
+      // 8.0 <= iOS version <= 9.4
+      // >= 10.0 is handled by the first if block above.
+      if (request_permission) {
         UIUserNotificationType allNotificationTypes =
-            (UIUserNotificationTypeSound | UIUserNotificationTypeAlert | UIUserNotificationTypeBadge);
+            (UIUserNotificationTypeSound | UIUserNotificationTypeAlert |
+             UIUserNotificationTypeBadge);
         UIUserNotificationSettings *settings =
             [UIUserNotificationSettings settingsForTypes:allNotificationTypes categories:nil];
         [appDelegate registerUserNotificationSettings:settings];
-        [appDelegate registerForRemoteNotifications];
+        ArmPermissionFuture(generation, permission_request_id);
       }
-    #endif // FIREBASE_PLATFORM_IOS
+      [appDelegate registerForRemoteNotifications];
+    }
+#endif  // FIREBASE_PLATFORM_IOS
 
     // Only request the token automatically if permitted
     if ([FIRMessaging messaging].autoInitEnabled) {
@@ -252,16 +329,66 @@ Future<void> RequestPermission() {
     }
 
     // Notify the application of the launch notification.
-    if (g_launch_notification != nil) {
+    if (g_launch_notification != nil && HasListener()) {
+      g_message_notification_opened = true;
       NotifyApplicationAndServiceOfMessage(g_launch_notification);
       g_launch_notification = nil;
     }
   });
-  return MakeFuture(api, PermissionPromptFutureHandle());
+}
+
+// If listener is set, notify the user of any registration tokens or messages.
+void NotifyListenerSet(Listener* listener) {
+  // If no listener is specified, or the API is not initialized / listener already set, do nothing.
+  if (!listener) return;
+  bool suppress_prompt = false;
+  {
+    MutexLock lock(DelegateMutex());
+    if (g_app == nullptr || g_delegate.isListenerSet) return;
+    g_delegate.isListenerSet = YES;
+    suppress_prompt = g_messaging_options.suppress_notification_permission_prompt;
+  }
+
+  if (suppress_prompt) {
+    ConfigureMessagingAndRegister(/*request_permission=*/false);
+  } else {
+    RequestPermission();
+  }
+}
+
+Future<void> RequestPermission() {
+  Future<void> result;
+  uint64_t permission_request_id = 0;
+  {
+    MutexLock future_lock(FutureDataMutex());
+    MutexLock delegate_lock(DelegateMutex());
+    FIREBASE_ASSERT_RETURN(Future<void>(),
+                           g_app != nullptr && FutureData::Get() != nullptr);
+
+    ReferenceCountedFutureImpl* api = FutureData::Get()->api();
+    Future<void> last_result = static_cast<const Future<void>&>(
+        api->LastResult(kMessagingFnRequestPermission));
+    if (last_result.status() == kFutureStatusPending) {
+      return last_result;
+    }
+
+    // Create the future.
+    SafeFutureHandle<void> handle =
+        api->SafeAlloc<void>(kMessagingFnRequestPermission);
+    PermissionPromptFutureHandle() = handle;
+    g_permission_request_armed = false;
+    permission_request_id = ++g_permission_request_id;
+    result = MakeFuture(api, handle);
+  }
+  ConfigureMessagingAndRegister(/*request_permission=*/true, permission_request_id);
+  return result;
 }
 
 Future<void> RequestPermissionLastResult() {
-  FIREBASE_ASSERT_RETURN(Future<void>(), internal::IsInitialized());
+  MutexLock future_lock(FutureDataMutex());
+  MutexLock delegate_lock(DelegateMutex());
+  FIREBASE_ASSERT_RETURN(Future<void>(),
+                         g_app != nullptr && FutureData::Get() != nullptr);
   ReferenceCountedFutureImpl* api = FutureData::Get()->api();
   return static_cast<const Future<void>&>(
       api->LastResult(kMessagingFnRequestPermission));
@@ -272,29 +399,47 @@ namespace internal {
 // As opposed to MessagingIsInitialized() which determines whether FIRMessaging is configured, this
 // returns whether the C++ has been initialized by the developer.
 bool IsInitialized() {
+  MutexLock lock(DelegateMutex());
   return g_app != nullptr;
 }
 
 }  // namespace internal
 
 void Terminate() {
-  if (!g_app) {
-    LogError("Messaging already shut down.");
-    return;
+  {
+    MutexLock delegate_lock(DelegateMutex());
+    if (!g_app) {
+      LogError("Messaging already shut down.");
+      return;
+    }
   }
-  FutureData::Destroy();
+  // Unregister before clearing g_app because
+  // UnregisterTerminateOnDefaultAppDestroy() checks internal::IsInitialized().
   internal::UnregisterTerminateOnDefaultAppDestroy();
   // Ensure g_delegate still exists (it cannot be unallocated in case a token is received via a
   // different Firebase library e.g. Invites while Messaging is not enabled).
+  std::shared_ptr<FutureData> future_data_to_destroy;
   {
-    MutexLock lock(DelegateMutex());
+    MutexLock future_lock(FutureDataMutex());
+    MutexLock delegate_lock(DelegateMutex());
+    if (!g_app) {
+      return;
+    }
+    ++g_init_generation;
+    g_app = nullptr;
     g_delegate.isListenerSet = NO;
     g_delegate.cachedMessaging = nil;
     g_delegate.cachedFCMToken = nil;
     g_delegate.cachedRegistrationId = nil;
+    g_permission_request_armed = false;
+    // Release the handle while FutureData is still alive so
+    // ~ReferenceCountedFutureImpl() does not warn about a dangling handle.
+    PermissionPromptFutureHandle() = SafeFutureHandle<void>();
+    future_data_to_destroy = FutureData::GetShared();
+    FutureData::Destroy();
   }
   SetListener(nullptr);
-  g_app = nullptr;
+  future_data_to_destroy.reset();
 }
 
 // Reconnect to FCM when an app returns to the foreground.
@@ -347,16 +492,34 @@ static void RetrieveRegistrationToken() {
 }
 
 static void CompletePermissionFuture(::firebase::messaging::Error error) {
-  if (internal::IsInitialized()) {
-    ::firebase::ReferenceCountedFutureImpl* api = ::firebase::messaging::FutureData::Get()->api();
-    // The ReferenceCountedFutureImpl object should be initialized in Initialize().
-    FIREBASE_ASSERT_RETURN_VOID(api != nullptr);
-    if (api->ValidFuture(::firebase::messaging::PermissionPromptFutureHandle()) &&
-        RequestPermissionLastResult().status() == kFutureStatusPending) {
-      api->Complete(::firebase::messaging::PermissionPromptFutureHandle(), error);
+  // Declare future_data before handle so ~SafeFutureHandle() runs while
+  // FutureData (and its ReferenceCountedFutureImpl) is still alive, even if
+  // Terminate() runs concurrently or inside a user OnCompletion callback.
+  std::shared_ptr<FutureData> future_data;
+  SafeFutureHandle<void> handle;
+  bool is_initialized = false;
+  {
+    MutexLock future_lock(FutureDataMutex());
+    MutexLock delegate_lock(DelegateMutex());
+    is_initialized = (g_app != nullptr);
+    if (is_initialized && g_permission_request_armed) {
+      future_data = FutureData::GetShared();
+      if (future_data != nullptr) {
+        handle = PermissionPromptFutureHandle();
+        g_permission_request_armed = false;
+        PermissionPromptFutureHandle() = SafeFutureHandle<void>();
+      }
     }
-  } else {
+  }
+  if (!is_initialized) {
     LogError("Attempting to complete future before FCM initialized.");
+    return;
+  }
+  if (future_data != nullptr) {
+    ReferenceCountedFutureImpl* api = future_data->api();
+    if (api->GetFutureStatus(handle.get()) == kFutureStatusPending) {
+      api->Complete(handle, error);
+    }
   }
 }
 
@@ -538,34 +701,21 @@ static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
 static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL selector_value,
                                                                 UIApplication *application,
                                                                 NSDictionary *launch_options) {
-  // Set up Messaging on iOS 10, if possible.
-  Class notification_center_class = NSClassFromString(@"UNUserNotificationCenter");
-  if (notification_center_class && application) {
-    LogInfo("Setting up iOS 10 message delegate.");
-
-    // Cache the existing delegate if one exists it so we can pass along messages when needed.
-    id user_notification_center = [notification_center_class currentNotificationCenter];
-    g_user_delegate = [user_notification_center delegate];
-
-    // Because we've added the methods, we know that `application` supports the
-    // UNUserNotificationCenterDelegate protocol.
-    [user_notification_center setDelegate:(id<UNUserNotificationCenterDelegate>)application];
-  }
-
   g_message_notification_opened = false;
-  #if FIREBASE_PLATFORM_IOS
+#if FIREBASE_PLATFORM_IOS
   // If the app was launched with a notification, cache it until we're connected.
   g_launch_notification =
       [launch_options objectForKey:UIApplicationLaunchOptionsRemoteNotificationKey];
   g_message_notification_opened = g_launch_notification != nil;
-  #endif // FIREBASE_PLATFORM_IOS
+#endif  // FIREBASE_PLATFORM_IOS
 
+  BOOL ret = NO;
   IMP app_delegate_application_did_finish_launching_with_options =
       SwizzledMethodCache().GetMethodForObject(
           self, @selector(application:didFinishLaunchingWithOptions:));
   if (app_delegate_application_did_finish_launching_with_options) {
-    return ((util::AppDelegateApplicationDidFinishLaunchingWithOptionsFunc)
-                app_delegate_application_did_finish_launching_with_options)(
+    ret = ((util::AppDelegateApplicationDidFinishLaunchingWithOptionsFunc)
+               app_delegate_application_did_finish_launching_with_options)(
         self, selector_value, application, launch_options);
   } else if ([self methodForSelector:@selector(forwardInvocation:)] !=
              [NSObject instanceMethodForSelector:@selector(forwardInvocation:)]) {
@@ -577,11 +727,18 @@ static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL sel
     [invocation setArgument:&launch_options atIndex:3];
     [self forwardInvocation:invocation];
     // Read the return value from the invocation.
-    BOOL ret = NO;
     [invocation getReturnValue:&ret];
-    return ret;
   }
-  return NO;
+
+  // Set up Messaging on iOS 10, if possible. This runs after the app's
+  // didFinishLaunchingWithOptions: so that chaining delegates installed during
+  // launch do not capture UIApplication as their previous delegate and form a
+  // forwarding cycle.
+  if (NSClassFromString(@"UNUserNotificationCenter") && application) {
+    LogInfo("Setting up iOS 10 message delegate.");
+    SetUserNotificationCenterDelegate(application);
+  }
+  return ret;
 }
 
 // Intercepts a notification (message).
@@ -943,6 +1100,15 @@ extern "C" void FirebaseMessagingHookAppDelegate(Class app_delegate) {
        willPresentNotification:(UNNotification *)notification
          withCompletionHandler:
              (void (^)(UNNotificationPresentationOptions options))completionHandler {
+  static thread_local bool in_will_present = false;
+  if (in_will_present) {
+    if (completionHandler) {
+      completionHandler(UNNotificationPresentationOptionNone);
+    }
+    return;
+  }
+  ::firebase::messaging::ScopedBoolGuard reentrancy_guard(&in_will_present);
+
   ::firebase::LogInfo("FCM: Received notification through notification center.");
   if (::firebase::messaging::MessagingIsInitialized()) {
     NSDictionary *userInfo = [[[notification request] content] userInfo];
@@ -952,16 +1118,33 @@ extern "C" void FirebaseMessagingHookAppDelegate(Class app_delegate) {
 #endif
     ::firebase::messaging::g_message_notification_opened = false;
     ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
-    id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
+  }
+
+  id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
+  if (user_delegate != nil &&
+      [user_delegate respondsToSelector:@selector(userNotificationCenter:
+                                                 willPresentNotification:
+                                                   withCompletionHandler:)]) {
     [user_delegate userNotificationCenter:notificationCenter
                   willPresentNotification:notification
                     withCompletionHandler:completionHandler];
+  } else if (completionHandler) {
+    completionHandler(UNNotificationPresentationOptionNone);
   }
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)notificationCenter
 didReceiveNotificationResponse:(UNNotificationResponse *)response
-         withCompletionHandler:(void (^)())completionHandler {
+         withCompletionHandler:(void (^)(void))completionHandler {
+  static thread_local bool in_did_receive_response = false;
+  if (in_did_receive_response) {
+    if (completionHandler) {
+      completionHandler();
+    }
+    return;
+  }
+  ::firebase::messaging::ScopedBoolGuard reentrancy_guard(&in_did_receive_response);
+
   if (::firebase::messaging::MessagingIsInitialized()) {
     NSDictionary *userInfo = [[[[response notification] request] content] userInfo];
 #if !defined(NDEBUG)
@@ -970,12 +1153,20 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     ::firebase::messaging::g_message_notification_opened = true;
     ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
   }
+
   id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
-  [user_delegate userNotificationCenter:notificationCenter
-         didReceiveNotificationResponse:response
-                  withCompletionHandler:completionHandler];
+  if (user_delegate != nil &&
+      [user_delegate respondsToSelector:@selector(userNotificationCenter:
+                                          didReceiveNotificationResponse:
+                                                   withCompletionHandler:)]) {
+    [user_delegate userNotificationCenter:notificationCenter
+           didReceiveNotificationResponse:response
+                    withCompletionHandler:completionHandler];
+  } else if (completionHandler) {
+    completionHandler();
+  }
 }
-#endif // FIREBASE_PLATFORM_IOS
+#endif  // FIREBASE_PLATFORM_IOS
 
 @end
 

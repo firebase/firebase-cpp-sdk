@@ -16,6 +16,7 @@
 
 #include <assert.h>
 
+#include <memory>
 #include <queue>
 #include <string>
 #include <utility>
@@ -338,22 +339,26 @@ std::string PollableListener::PollUnregistration(bool* got_unregistration) {
   return out_unregistration;
 }
 
-FutureData* FutureData::s_future_data_;
+std::shared_ptr<FutureData>& FutureData::Storage() {
+  static NoDestructor<std::shared_ptr<FutureData>> future_data;
+  return *future_data;
+}
 
 // Create FutureData singleton.
 FutureData* FutureData::Create() {
-  s_future_data_ = new FutureData();
-  return s_future_data_;
+  auto& storage = Storage();
+  storage = std::make_shared<FutureData>();
+  return storage.get();
 }
 
 // Destroy the FutureData singleton.
-void FutureData::Destroy() {
-  delete s_future_data_;
-  s_future_data_ = nullptr;
-}
+void FutureData::Destroy() { Storage().reset(); }
 
 // Get the Future data singleton.
-FutureData* FutureData::Get() { return s_future_data_; }
+FutureData* FutureData::Get() { return Storage().get(); }
+
+// Get a shared reference to the FutureData singleton.
+std::shared_ptr<FutureData> FutureData::GetShared() { return Storage(); }
 
 }  // namespace messaging
 }  // namespace firebase

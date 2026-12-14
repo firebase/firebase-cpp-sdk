@@ -255,6 +255,315 @@ TEST_F(MessagingTest, TestTokenReceivedNoListener) {
   EXPECT_EQ(listener_.GetOnTokenReceivedCount(), 1);
 }
 
+TEST_F(MessagingTest, TestTokenReceivedBeforeInitializeWithSuppressedPrompt) {
+  Terminate();
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  OnTokenReceived("my_suppressed_token");
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+  EXPECT_THAT(listener_.GetToken(), StrEq("my_suppressed_token"));
+  EXPECT_EQ(listener_.GetOnTokenReceivedCount(), 1);
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+}
+
+TEST_F(MessagingTest, TestTokenReceivedNoListenerWithSuppressedPrompt) {
+  Terminate();
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, nullptr, options), kInitResultSuccess);
+  OnTokenReceived("my_suppressed_no_listener_token");
+  SleepMessagingTest(1);
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 0);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  SetListener(&listener_);
+  SleepMessagingTest(1);
+  EXPECT_THAT(listener_.GetToken(), StrEq("my_suppressed_no_listener_token"));
+  EXPECT_EQ(listener_.GetOnTokenReceivedCount(), 1);
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+}
+
+TEST_F(MessagingTest, TestMessageReceivedWithSuppressedPrompt) {
+  Terminate();
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+  Message message;
+  message.from = "suppressed_from";
+  message.data["suppressed_key"] = "suppressed_value";
+  OnMessageReceived(message);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("suppressed_from"));
+  EXPECT_THAT(listener_.GetMessage().data.at("suppressed_key"),
+              StrEq("suppressed_value"));
+}
+
+#if FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+TEST_F(MessagingTest, TestRequestPermissionAfterSuppressedInitNotPremature) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+
+  ResetIosNotificationSpies();
+  Future<void> permission_future = RequestPermission();
+  EXPECT_EQ(permission_future.status(), kFutureStatusPending);
+
+  // An APNs callback arriving before RequestPermission()'s main-queue block
+  // runs (for example, from the earlier suppressed registration) must not
+  // prematurely complete the RequestPermission() future.
+  SimulateDidRegisterForRemoteNotifications();
+  EXPECT_EQ(permission_future.status(), kFutureStatusPending);
+
+  // Once the main queue runs ConfigureMessagingAndRegister(true), both
+  // authorization and remote notification registration are invoked and the
+  // subsequent APNs callback completes the future.
+  SleepMessagingTest(1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 1);
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(permission_future.status(), kFutureStatusPending);
+
+  SimulateDidRegisterForRemoteNotifications();
+  EXPECT_EQ(permission_future.status(), kFutureStatusComplete);
+  EXPECT_EQ(permission_future.error(), kErrorNone);
+}
+
+TEST_F(MessagingTest,
+       TestRequestPermissionOnCompletionCanCallSetListenerAndTerminate) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  MessagingTestListener replacement_listener;
+  bool callback_ran = false;
+  int callback_error = -1;
+  {
+    Future<void> permission_future = RequestPermission();
+    EXPECT_EQ(permission_future.status(), kFutureStatusPending);
+    permission_future.OnCompletion([&](const Future<void>& completed_future) {
+      callback_ran = true;
+      callback_error = completed_future.error();
+      SetListener(&replacement_listener);
+      Terminate();
+    });
+
+    SleepMessagingTest(1);
+    SimulateDidRegisterForRemoteNotifications();
+  }
+
+  EXPECT_TRUE(callback_ran);
+  EXPECT_EQ(callback_error, kErrorNone);
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+}
+#endif  // FIREBASE_PLATFORM_IOS || FIREBASE_PLATFORM_TVOS
+
+#if FIREBASE_PLATFORM_IOS
+TEST_F(MessagingTest, TestLaunchNotificationDeliveredWithSuppressedPrompt) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+
+  Message launch_message;
+  launch_message.from = "launch_sender";
+  launch_message.data["launch_key"] = "launch_value";
+  SimulateLaunchWithNotification(launch_message);
+
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("launch_sender"));
+  EXPECT_THAT(listener_.GetMessage().data.at("launch_key"),
+              StrEq("launch_value"));
+}
+
+TEST_F(MessagingTest, TestUserNotificationCenterPartialDelegateForwarding) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  ResetIosNotificationSpies();
+
+  InstallPartialUserNotificationCenterDelegate();
+
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  EXPECT_TRUE(IsApplicationUserNotificationCenterDelegate());
+  EXPECT_EQ(GetRegisterForRemoteNotificationsCount(), 1);
+  EXPECT_EQ(GetRequestAuthorizationCount(), 0);
+
+  Message present_message;
+  present_message.from = "present_sender";
+  present_message.data["present_key"] = "present_value";
+  NotificationDispatchResult present_result =
+      DispatchWillPresentNotification(present_message);
+  EXPECT_EQ(present_result.completion_handler_call_count, 1);
+  EXPECT_EQ(present_result.presentation_options,
+            GetPartialDelegatePresentationOptions());
+  EXPECT_EQ(GetTestUserDelegateWillPresentCount(), 1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_FALSE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("present_sender"));
+  EXPECT_THAT(listener_.GetMessage().data.at("present_key"),
+              StrEq("present_value"));
+
+  // Partial delegate omits optional didReceiveNotificationResponse:; forwarding
+  // must not throw NSInvalidArgumentException and must still invoke the
+  // completion handler.
+  Message response_message;
+  response_message.from = "response_sender";
+  response_message.data["response_key"] = "response_value";
+  NotificationDispatchResult response_result =
+      DispatchDidReceiveNotificationResponse(response_message);
+  EXPECT_EQ(response_result.completion_handler_call_count, 1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("response_sender"));
+  EXPECT_THAT(listener_.GetMessage().data.at("response_key"),
+              StrEq("response_value"));
+
+  // Forwarding willPresentNotification: to the captured user delegate must
+  // still happen even when Messaging is not initialized.
+  Terminate();
+  SleepMessagingTest(0.1);
+  NotificationDispatchResult uninit_present_result =
+      DispatchWillPresentNotification(present_message);
+  EXPECT_EQ(uninit_present_result.completion_handler_call_count, 1);
+  EXPECT_EQ(uninit_present_result.presentation_options,
+            GetPartialDelegatePresentationOptions());
+  EXPECT_EQ(GetTestUserDelegateWillPresentCount(), 2);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+}
+
+TEST_F(MessagingTest, TestUserNotificationCenterChainingDelegateNoRecursion) {
+  Terminate();
+  SleepMessagingTest(0.1);
+
+  // Launch-time chaining delegates must not capture UIApplication as their
+  // previous delegate.
+  EXPECT_TRUE(SimulateLaunchWithChainingDelegate());
+  EXPECT_TRUE(IsApplicationUserNotificationCenterDelegate());
+
+  // Even when a chaining delegate is installed post-launch (capturing
+  // UIApplication as its previous delegate) and later wrapped again by
+  // ConfigureMessagingAndRegister(), re-entrancy guards prevent infinite
+  // recursion and duplicate message delivery.
+  InstallChainingUserNotificationCenterDelegate();
+
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  EXPECT_TRUE(IsApplicationUserNotificationCenterDelegate());
+
+  Message present_message;
+  present_message.from = "chaining_present_sender";
+  present_message.data["chaining_present_key"] = "chaining_present_value";
+  NotificationDispatchResult present_result =
+      DispatchWillPresentNotification(present_message);
+  EXPECT_EQ(present_result.completion_handler_call_count, 1);
+  EXPECT_EQ(GetTestUserDelegateWillPresentCount(), 1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_FALSE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("chaining_present_sender"));
+
+  Message response_message;
+  response_message.from = "chaining_response_sender";
+  response_message.data["chaining_response_key"] = "chaining_response_value";
+  NotificationDispatchResult response_result =
+      DispatchDidReceiveNotificationResponse(response_message);
+  EXPECT_EQ(response_result.completion_handler_call_count, 1);
+  EXPECT_EQ(GetTestUserDelegateDidReceiveResponseCount(), 1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("chaining_response_sender"));
+}
+
+TEST_F(MessagingTest, TestUserNotificationCenterClearedDelegateNotResurrected) {
+  Terminate();
+  SleepMessagingTest(0.1);
+
+  InstallPartialUserNotificationCenterDelegate();
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  // Explicitly clearing UNUserNotificationCenter.delegate to nil and
+  // re-initializing must clear g_user_delegate instead of resurrecting the
+  // previously captured delegate.
+  Terminate();
+  SleepMessagingTest(0.1);
+  ClearUserNotificationCenterDelegate();
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  SleepMessagingTest(1);
+
+  Message present_message;
+  present_message.from = "cleared_sender";
+  present_message.data["cleared_key"] = "cleared_value";
+  NotificationDispatchResult present_result =
+      DispatchWillPresentNotification(present_message);
+  EXPECT_EQ(present_result.completion_handler_call_count, 1);
+  EXPECT_EQ(present_result.presentation_options, 0u);
+  EXPECT_EQ(GetTestUserDelegateWillPresentCount(), 0);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().from, StrEq("cleared_sender"));
+}
+#endif  // FIREBASE_PLATFORM_IOS
+
 TEST_F(MessagingTest, TestSubscribeInvalidTopic) {
   OnTokenReceived("my_token");
   SleepMessagingTest(1);

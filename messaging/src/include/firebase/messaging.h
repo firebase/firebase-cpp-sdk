@@ -50,9 +50,13 @@ struct MessagingOptions {
   MessagingOptions() : suppress_notification_permission_prompt(false) {}
 
   /// If true, do not display the prompt to the user requesting permission to
-  /// allow notifications to this app. If the prompt is suppressed in this way,
-  /// the developer must manually prompt the user for permission at some point
-  /// in the future using `RequestPermission()`.
+  /// allow notifications to this app during initialization. The app still
+  /// registers for remote notifications with APNs so FCM tokens and messages
+  /// can be received without prompting (for example, when requesting
+  /// provisional notification permissions directly). If the prompt is
+  /// suppressed in this way, the developer can manually prompt the user for
+  /// permission later using `RequestPermission()` or directly through
+  /// `UNUserNotificationCenter`.
   ///
   /// If this prompt has already been accepted once in the past the prompt will
   /// not be displayed again.
