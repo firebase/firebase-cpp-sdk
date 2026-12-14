@@ -34,23 +34,22 @@
 namespace firebase {
 namespace auth {
 
-// Token listener used by the IdTokenRefreshThread object.  Basically just
-// listens for changes, and when one occurs, caches the result, along with a
-// timestamp.  All functions are thread-safe and locked with the mutex.
+// Token listener used by the IdTokenRefreshThread object. Listens for ID token
+// changes and records the timestamp of the last refresh so the thread knows
+// when to schedule the next refresh. All functions are thread-safe and locked
+// with the mutex.
 class IdTokenRefreshListener : public IdTokenListener {
  public:
   IdTokenRefreshListener();
   ~IdTokenRefreshListener();
 
   void OnIdTokenChanged(Auth* auth) override;
-  std::string GetCurrentToken();
   uint64_t GetTokenTimestamp();
 
  private:
   // Guards all members of this class.
   Mutex mutex_;
   uint64_t token_timestamp_;
-  std::string current_token_;
 };
 
 // This class handles the full lifecycle of the token refresh thread.  It
@@ -66,10 +65,6 @@ class IdTokenRefreshThread {
   void EnableAuthRefresh();
   void DisableAuthRefresh();
   void WakeThread();
-
-  std::string CurrentAuthToken() {
-    return token_refresh_listener_.GetCurrentToken();
-  }
 
   // Thread-safe getter, for checking if it's time to shut down.
   bool is_shutting_down() {

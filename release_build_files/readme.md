@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
+      state notifications) runs concurrently with another thread calling
+      `Auth::current_user()`, such as Firestore token requests.
     - General: Fixed a crash at process exit when an `App` or Firebase product
       instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Functions`,
       `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or `UMP`) is
