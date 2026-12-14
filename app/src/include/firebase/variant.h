@@ -795,7 +795,10 @@ class Variant {
     size_t len = strlen(value);
     if (len < kMaxSmallStringSize) {
       Clear(static_cast<Type>(kInternalTypeSmallString));
-      strncpy(value_.small_string, value, len + 1);
+      if (len > 0) {
+        memcpy(value_.small_string, value, len);
+      }
+      value_.small_string[len] = '\0';
     } else {
       set_mutable_string(std::string(value, len));
     }
@@ -821,7 +824,11 @@ class Variant {
                           bool use_small_string = true) {
     if (value.size() < kMaxSmallStringSize && use_small_string) {
       Clear(static_cast<Type>(kInternalTypeSmallString));
-      strncpy(value_.small_string, value.data(), value.size() + 1);
+      const size_t len = value.size();
+      if (len > 0) {
+        memcpy(value_.small_string, value.data(), len);
+      }
+      value_.small_string[len] = '\0';
     } else {
       Clear(kTypeMutableString);
       *value_.mutable_string_value = value;

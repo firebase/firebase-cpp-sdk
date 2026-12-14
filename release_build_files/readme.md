@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Windows): Replaced `strncpy` with `memcpy` in `firebase::Variant`
+      small-string setters to fix MSVC C4996 warnings-as-errors (`/WX`) build
+      failures.
+      ([#1591](https://github.com/firebase/firebase-cpp-sdk/issues/1591))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

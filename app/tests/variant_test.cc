@@ -40,6 +40,7 @@ class VariantInternal {
  public:
   static constexpr uint32_t kInternalTypeSmallString =
       Variant::kInternalTypeSmallString;
+  static constexpr size_t kMaxSmallStringSize = Variant::kMaxSmallStringSize;
 
   static uint32_t type(const Variant& v) { return v.type_; }
 };
@@ -305,6 +306,99 @@ TEST_F(VariantTest, TestSmallString) {
   v1c.set_mutable_string("b", false);
   EXPECT_THAT(v1c.type(), Eq(Variant::kTypeMutableString));
   EXPECT_THAT(v1c.string_value(), StrEq("b"));
+}
+
+TEST_F(VariantTest, TestSmallStringBoundaries) {
+  const size_t kMaxSmall = VariantInternal::kMaxSmallStringSize;
+
+  // Test set_string_value(char*) path across empty, 1-char, boundary, and heap
+  // transition sizes.
+  {
+    const std::string boundary_str(kMaxSmall - 1, 'x');
+    const std::string heap_str(kMaxSmall, 'p');
+
+    auto check_char_ptr = [](const std::string& expected,
+                             uint32_t expected_internal_type) {
+      std::vector<char> buf(expected.begin(), expected.end());
+      buf.push_back('\0');
+      Variant v;
+      // Pre-fill small_string with non-zero bytes to catch missing NUL
+      // termination when overwritten with a shorter string.
+      v.set_mutable_string(
+          std::string(VariantInternal::kMaxSmallStringSize - 1, 'Z'));
+      v.set_string_value(buf.data());
+      buf[0] = '!';
+      EXPECT_THAT(VariantInternal::type(v), Eq(expected_internal_type));
+      EXPECT_THAT(v.type(), Eq(Variant::kTypeMutableString));
+      EXPECT_THAT(v.string_value(), StrEq(expected.c_str()));
+    };
+
+    check_char_ptr("", VariantInternal::kInternalTypeSmallString);
+    check_char_ptr("a", VariantInternal::kInternalTypeSmallString);
+    check_char_ptr(boundary_str, VariantInternal::kInternalTypeSmallString);
+    check_char_ptr(heap_str, Variant::kTypeMutableString);
+  }
+
+  // Test set_mutable_string(const std::string&) path across empty, 1-char,
+  // boundary, and heap transition sizes.
+  {
+    const std::string boundary_str(kMaxSmall - 1, 'y');
+    const std::string heap_str(kMaxSmall, 'q');
+
+    auto check_std_string = [](const std::string& expected,
+                               uint32_t expected_internal_type) {
+      Variant v;
+      v.set_mutable_string(
+          std::string(VariantInternal::kMaxSmallStringSize - 1, 'W'));
+      v.set_mutable_string(expected);
+      EXPECT_THAT(VariantInternal::type(v), Eq(expected_internal_type));
+      EXPECT_THAT(v.type(), Eq(Variant::kTypeMutableString));
+      EXPECT_THAT(v.string_value(), StrEq(expected.c_str()));
+    };
+
+    check_std_string("", VariantInternal::kInternalTypeSmallString);
+    check_std_string("b", VariantInternal::kInternalTypeSmallString);
+    check_std_string(boundary_str, VariantInternal::kInternalTypeSmallString);
+    check_std_string(heap_str, Variant::kTypeMutableString);
+
+    // Embedded NUL in std::string preserves C-string view in small_string.
+    Variant v_nul;
+    v_nul.set_mutable_string(std::string("ab\0cd", 5));
+    EXPECT_THAT(VariantInternal::type(v_nul),
+                Eq(VariantInternal::kInternalTypeSmallString));
+    EXPECT_THAT(v_nul.string_value(), StrEq("ab"));
+  }
+
+  // Test set_mutable_string(const char*) and set_string_value(const char*)
+  // paths across empty, 1-char, boundary, and heap transition sizes.
+  {
+    const std::string boundary_str(kMaxSmall - 1, 'z');
+    const std::string heap_str(kMaxSmall, 'r');
+
+    auto check_const_char_mutable = [](const char* input,
+                                       uint32_t expected_internal_type) {
+      Variant v;
+      v.set_mutable_string(
+          std::string(VariantInternal::kMaxSmallStringSize - 1, 'Q'));
+      v.set_mutable_string(input);
+      EXPECT_THAT(VariantInternal::type(v), Eq(expected_internal_type));
+      EXPECT_THAT(v.type(), Eq(Variant::kTypeMutableString));
+      EXPECT_THAT(v.string_value(), StrEq(input));
+    };
+
+    check_const_char_mutable("", VariantInternal::kInternalTypeSmallString);
+    check_const_char_mutable("c", VariantInternal::kInternalTypeSmallString);
+    check_const_char_mutable(boundary_str.c_str(),
+                             VariantInternal::kInternalTypeSmallString);
+    check_const_char_mutable(heap_str.c_str(), Variant::kTypeMutableString);
+
+    for (const char* s : {"", "d", boundary_str.c_str(), heap_str.c_str()}) {
+      Variant v;
+      v.set_string_value(s);
+      EXPECT_THAT(v.type(), Eq(Variant::kTypeStaticString));
+      EXPECT_THAT(v.string_value(), StrEq(s));
+    }
+  }
 }
 
 TEST_F(VariantTest, TestBasicVector) {
