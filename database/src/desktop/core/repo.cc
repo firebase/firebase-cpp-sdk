@@ -819,6 +819,7 @@ void Repo::AbortTransactionsAtNode(Tree<std::vector<TransactionDataPtr>>* node,
         // Mark transaction for abort when it comes back.
         transaction->status = TransactionData::kStatusSentNeedsAbort;
         transaction->abort_reason = abort_error;
+        transaction->abort_message = GetErrorMessage(abort_error);
       } else {
         FIREBASE_DEV_ASSERT_MESSAGE(
             transaction->status == TransactionData::kStatusRun,
@@ -994,9 +995,18 @@ void Repo::HandleTransactionResponse(const connection::ResponsePtr& ptr) {
         }
       }
     } else {
+      Error error_code = response->GetErrorCode();
+      if (error_code == kErrorNone) {
+        error_code = kErrorUnknownError;
+      }
+      const std::string& response_message = response->GetErrorMessage();
+      const std::string error_message = response_message.empty()
+                                            ? GetErrorMessage(error_code)
+                                            : response_message;
       for (auto& transaction : response->queue()) {
         transaction->status = TransactionData::kStatusNeedsAbort;
-        transaction->abort_reason = kErrorUnknownError;
+        transaction->abort_reason = error_code;
+        transaction->abort_message = error_message;
       }
     }
 
@@ -1016,10 +1026,14 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
 
   struct FutureToComplete {
     FutureToComplete(TransactionDataPtr transaction, Error abort_reason,
-                     Variant node)
-        : transaction(transaction), abort_reason(abort_reason), node(node) {}
+                     std::string abort_message, Variant node)
+        : transaction(std::move(transaction)),
+          abort_reason(abort_reason),
+          abort_message(std::move(abort_message)),
+          node(std::move(node)) {}
     TransactionDataPtr transaction;
     Error abort_reason;
+    std::string abort_message;
     Variant node;
   };
   std::vector<FutureToComplete> futures_to_complete;
@@ -1036,11 +1050,13 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
 
     bool abort_transaction = false;
     Error abort_reason = kErrorNone;
+    std::string abort_message;
     std::vector<Event> events;
 
     if (transaction->status == TransactionData::kStatusNeedsAbort) {
       abort_transaction = true;
       abort_reason = transaction->abort_reason;
+      abort_message = transaction->abort_message;
       if (abort_reason != kErrorWriteCanceled) {
         Extend(&events, server_sync_tree_->AckUserWrite(
                             transaction->current_write_id, kAckRevert,
@@ -1050,6 +1066,7 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
       if (transaction->retry_count >= TransactionData::kTransactionMaxRetries) {
         abort_transaction = true;
         abort_reason = kErrorMaxRetries;
+        abort_message = GetErrorMessage(abort_reason);
         Extend(&events, server_sync_tree_->AckUserWrite(
                             transaction->current_write_id, kAckRevert,
                             kDoNotPersist, server_time_offset_));
@@ -1107,13 +1124,17 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
     PostEvents(events);
 
     if (abort_transaction) {
+      if (abort_message.empty() && abort_reason != kErrorNone) {
+        abort_message = GetErrorMessage(abort_reason);
+      }
       transaction->status = TransactionData::kStatusComplete;
       DatabaseReferenceInternal* database_ref_impl =
           new DatabaseReferenceInternal(database_, path);
       DatabaseReference ref(database_ref_impl);
 
-      futures_to_complete.push_back(FutureToComplete(
-          transaction, abort_reason, transaction->current_input_snapshot));
+      futures_to_complete.push_back(
+          FutureToComplete(transaction, abort_reason, std::move(abort_message),
+                           transaction->current_input_snapshot));
 
       // Removing a callback can trigger pruning which can muck with
       // merged_data/visible_data (as it prunes data). So defer removing the
@@ -1131,11 +1152,13 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
   for (auto& future_to_complete : futures_to_complete) {
     TransactionDataPtr& transaction = future_to_complete.transaction;
     Error& abort_reason = future_to_complete.abort_reason;
+    const std::string& abort_message = future_to_complete.abort_message;
     Variant& node = future_to_complete.node;
     DataSnapshot snapshot(new DataSnapshotInternal(
         database_, node, QuerySpec(transaction->path)));
-    transaction->ref_future->CompleteWithResult(transaction->future_handle,
-                                                abort_reason, snapshot);
+    transaction->ref_future->CompleteWithResult(
+        transaction->future_handle, abort_reason, abort_message.c_str(),
+        snapshot);
   }
 
   SendAllReadyTransactions();

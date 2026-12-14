@@ -193,6 +193,8 @@ class PersistentConnection : public ConnectionEventHandler {
   void RefreshAppCheckToken(const std::string& token);
 
  private:
+  friend class PersistentConnectionTestPeer;
+
   // Enum of all the reason to interrupt the connection.
   // There can be multiple reason to interrupt.  Only when all reason is
   // removed will the connection be resumed.
@@ -344,7 +346,7 @@ class PersistentConnection : public ConnectionEventHandler {
   };
 
   static void OnTokenFutureComplete(
-      ThisRef safe_ref, PendingToken PersistentConnection::*token_member,
+      ThisRef safe_ref, PendingToken PersistentConnection::* token_member,
       const Future<std::string>& result_data);
   void HandleTokenFutures(uint64_t get_token_attempt);
   void ClearPendingTokenFutures();

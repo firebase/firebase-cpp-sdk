@@ -301,6 +301,16 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_rtdb_desktop_core_repo_test
+  SOURCES
+    desktop/core/repo_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_database
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
   firebase_rtdb_desktop_core_event_registration_test
   SOURCES
     desktop/core/event_registration_test.cc

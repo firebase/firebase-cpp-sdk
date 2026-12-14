@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Database (Desktop): Fixed Realtime Database transactions collapsing
+      non-`datastale` server errors (such as `permission_denied` and
+      `maxretries`) to `kErrorUnknownError` with an empty error message; the
+      mapped error code and server message (or default message when empty) now
+      propagate to the returned `Future<DataSnapshot>`.
+      ([#1904](https://github.com/firebase/firebase-cpp-sdk/issues/1904))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

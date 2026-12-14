@@ -20,6 +20,7 @@
 #include <list>
 #include <memory>
 #include <queue>
+#include <string>
 #include <utility>
 
 #include "app/src/include/firebase/future.h"
@@ -128,8 +129,8 @@ struct TransactionData {
   // Value after server values are resolved.
   Variant current_output_snapshot_resolved;
 
-  // std::string abort_reason;
-  Error abort_reason;
+  Error abort_reason = kErrorNone;
+  std::string abort_message;
 };
 typedef std::shared_ptr<TransactionData> TransactionDataPtr;
 
