@@ -150,10 +150,14 @@ const char* kCppRuntimeOrStl = "libcpp";
 #error Unknown Linux STL.
 #endif  // STL
 
-#if __amd64__
+#if defined(__amd64__)
 const char* kCpuArchitecture = "x86_64";
-#elif __i386__
+#elif defined(__i386__)
 const char* kCpuArchitecture = "x86";
+#elif defined(__aarch64__)
+const char* kCpuArchitecture = "arm64";
+#elif defined(__arm__)
+const char* kCpuArchitecture = "arm32";
 #else
 #error Unknown Linux architecture.
 #endif  // Architecture

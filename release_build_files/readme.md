@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Linux Desktop): Added `aarch64` (`arm64`) and `arm` (`arm32`) CPU
+      architecture support in `app_common.cc` so Linux ARM builds compile
+      without `#error Unknown Linux architecture.`.
+      ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

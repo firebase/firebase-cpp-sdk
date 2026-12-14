@@ -344,4 +344,26 @@ TEST(AppDesktopTest, TestModuleLibraryRegisteredWhenModuleReenabled) {
   EXPECT_THAT(std::string(App::GetUserAgent()),
               ::testing::HasSubstr(kLibraryTestUserAgent));
 }
+
+TEST(AppDesktopTest, TestCpuArchitectureReportedInUserAgent) {
+  ASSERT_NE(app_common::kCpuArchitecture, nullptr);
+  EXPECT_STRNE("", app_common::kCpuArchitecture);
+#if FIREBASE_PLATFORM_LINUX
+#if defined(__amd64__)
+  EXPECT_STREQ("x86_64", app_common::kCpuArchitecture);
+#elif defined(__i386__)
+  EXPECT_STREQ("x86", app_common::kCpuArchitecture);
+#elif defined(__aarch64__)
+  EXPECT_STREQ("arm64", app_common::kCpuArchitecture);
+#elif defined(__arm__)
+  EXPECT_STREQ("arm32", app_common::kCpuArchitecture);
+#endif
+#endif
+
+  std::unique_ptr<App> app = CreateAppForLibraryTest();
+  ASSERT_NE(app, nullptr);
+  EXPECT_THAT(std::string(App::GetUserAgent()),
+              ::testing::HasSubstr(std::string("fire-cpp-arch/") +
+                                   app_common::kCpuArchitecture));
+}
 }  // namespace firebase
