@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): Added support for building on Linux for aarch64 and
+      32-bit ARM, which previously stopped at "Unknown Linux architecture".
+      ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
