@@ -100,6 +100,18 @@ NS_SWIFT_NAME(OAuthProvider)
                                         rawNonce:(nullable NSString *)rawNonce
                                      accessToken:(nullable NSString *)accessToken;
 
+/** @fn credentialWithProviderID:IDToken:rawNonce:
+    @brief Creates an `FIRAuthCredential` for that OAuth 2 provider identified by providerID using
+        an ID token and raw nonce.
+    @param providerID The provider ID associated with the Auth credential being created.
+    @param IDToken The IDToken associated with the Auth credential being created.
+    @param rawNonce The raw nonce associated with the Auth credential being created.
+    @return A FIRAuthCredential for the specified provider ID, ID token and raw nonce.
+ */
++ (FIROAuthCredential *)credentialWithProviderID:(NSString *)providerID
+                                         IDToken:(NSString *)IDToken
+                                        rawNonce:(NSString *)rawNonce;
+
 /** @fn init
     @brief This class is not meant to be initialized.
  */

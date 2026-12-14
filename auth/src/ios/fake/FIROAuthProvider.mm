@@ -38,19 +38,35 @@ NS_ASSUME_NONNULL_BEGIN
 + (FIROAuthCredential *)credentialWithProviderID:(NSString *)providerID
                                         IDToken:(NSString *)IDToken
                                     accessToken:(nullable NSString *)accessToken {
-  return [[FIROAuthCredential alloc] initWithProvider:providerID];
+  return [[FIROAuthCredential alloc] initWithProvider:providerID
+                                              IDToken:IDToken
+                                          accessToken:accessToken];
 }
 
 + (FIROAuthCredential *)credentialWithProviderID:(NSString *)providerID
                                      accessToken:(NSString *)accessToken {
-  return [[FIROAuthCredential alloc] initWithProvider:providerID];
+  return [[FIROAuthCredential alloc] initWithProvider:providerID
+                                              IDToken:nil
+                                          accessToken:accessToken];
 }
 
 + (FIROAuthCredential *)credentialWithProviderID:(NSString *)providerID
                                          IDToken:(NSString *)IDToken
                                         rawNonce:(nullable NSString *)rawNonce
                                      accessToken:(nullable NSString *)accessToken {
-  return [[FIROAuthCredential alloc] initWithProvider:providerID];
+  // Mirror FirebaseAuth-Swift.h: this selector takes a non-optional Swift
+  // String for accessToken, so Objective-C bridges nil to an empty string.
+  return [[FIROAuthCredential alloc] initWithProvider:providerID
+                                              IDToken:IDToken
+                                          accessToken:(accessToken ?: @"")];
+}
+
++ (FIROAuthCredential *)credentialWithProviderID:(NSString *)providerID
+                                         IDToken:(NSString *)IDToken
+                                        rawNonce:(NSString *)rawNonce {
+  return [[FIROAuthCredential alloc] initWithProvider:providerID
+                                              IDToken:IDToken
+                                          accessToken:nil];
 }
 
 #pragma mark - Internal Methods

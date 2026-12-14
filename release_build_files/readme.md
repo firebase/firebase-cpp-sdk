@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (iOS): Fixed `OAuthProvider::GetCredential()` sending an empty
+      `access_token` when called with a `raw_nonce` and a null or empty
+      `access_token` (for example with Sign in with Apple), which caused
+      authentication to fail with `Invalid OAuth response from apple.com`.
+      ([#1954](https://github.com/firebase/firebase-cpp-sdk/issues/1954))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

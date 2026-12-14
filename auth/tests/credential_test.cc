@@ -110,5 +110,28 @@ TEST_F(CredentialTest, TestOAuthProvider) {
   Verify(credential, "u.test");
 }
 
+TEST_F(CredentialTest, TestOAuthProviderWithEmptyAccessToken) {
+  Credential credential = OAuthProvider::GetCredential("u.test", "id", "");
+  Verify(credential, "u.test");
+}
+
+TEST_F(CredentialTest, TestOAuthProviderWithRawNonce) {
+  Credential credential =
+      OAuthProvider::GetCredential("u.test", "id", "nonce", "acc");
+  Verify(credential, "u.test");
+}
+
+TEST_F(CredentialTest, TestOAuthProviderWithRawNonceAndNullAccessToken) {
+  Credential credential =
+      OAuthProvider::GetCredential("apple.com", "id", "nonce", nullptr);
+  Verify(credential, "apple.com");
+}
+
+TEST_F(CredentialTest, TestOAuthProviderWithRawNonceAndEmptyAccessToken) {
+  Credential credential =
+      OAuthProvider::GetCredential("apple.com", "id", "nonce", "");
+  Verify(credential, "apple.com");
+}
+
 }  // namespace auth
 }  // namespace firebase

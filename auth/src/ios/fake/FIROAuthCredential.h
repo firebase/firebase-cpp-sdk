@@ -50,6 +50,11 @@ NS_SWIFT_NAME(OAuthCredential)
 - (instancetype)init NS_UNAVAILABLE;
 #endif  // !defined(FIREBASE_AUTH_TESTING)
 
+// Only used for testing.
+- (instancetype)initWithProvider:(NSString *)provider
+                         IDToken:(nullable NSString *)IDToken
+                     accessToken:(nullable NSString *)accessToken;
+
 @end
 
 NS_ASSUME_NONNULL_END

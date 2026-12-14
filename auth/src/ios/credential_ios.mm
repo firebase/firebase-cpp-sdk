@@ -187,10 +187,11 @@ Credential TwitterAuthProvider::GetCredential(const char* token, const char* sec
 Credential OAuthProvider::GetCredential(const char* provider_id, const char* id_token,
                                         const char* access_token) {
   FIREBASE_ASSERT_RETURN(Credential(), provider_id && id_token && access_token);
+  NSString* access_token_string = (access_token[0] != '\0') ? @(access_token) : nil;
   FIRAuthCredential* credential =
       (FIRAuthCredential*)[FIROAuthProvider credentialWithProviderID:@(provider_id)
                                                              IDToken:@(id_token)
-                                                         accessToken:@(access_token)];
+                                                         accessToken:access_token_string];
   return Credential(new FIRAuthCredentialPointer(credential));
 }
 
@@ -199,13 +200,20 @@ Credential OAuthProvider::GetCredential(const char* provider_id, const char* id_
                                         const char* raw_nonce, const char* access_token) {
   FIREBASE_ASSERT_RETURN(Credential(), provider_id && id_token && raw_nonce);
 
-  NSString* access_token_string =
-      (access_token != nullptr) ? util::CStringToNSString(access_token) : nullptr;
-  FIRAuthCredential* credential =
-      (FIRAuthCredential*)[FIROAuthProvider credentialWithProviderID:@(provider_id)
-                                                             IDToken:@(id_token)
-                                                            rawNonce:@(raw_nonce)
-                                                         accessToken:access_token_string];
+  // Use the 3-argument selector when access_token is null or empty because the
+  // Swift-bridged 4-argument selector takes a non-optional String and bridges
+  // nil to an empty access token.
+  FIRAuthCredential* credential = nil;
+  if (access_token != nullptr && access_token[0] != '\0') {
+    credential = (FIRAuthCredential*)[FIROAuthProvider credentialWithProviderID:@(provider_id)
+                                                                        IDToken:@(id_token)
+                                                                       rawNonce:@(raw_nonce)
+                                                                    accessToken:@(access_token)];
+  } else {
+    credential = (FIRAuthCredential*)[FIROAuthProvider credentialWithProviderID:@(provider_id)
+                                                                        IDToken:@(id_token)
+                                                                       rawNonce:@(raw_nonce)];
+  }
   return Credential(new FIRAuthCredentialPointer(credential));
 }
 

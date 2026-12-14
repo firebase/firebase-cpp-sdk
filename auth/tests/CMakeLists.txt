@@ -122,6 +122,7 @@ firebase_cpp_cc_test_on_ios(
     firebase_app_for_testing_ios
   SOURCES
     credential_test.cc
+    credential_ios_test.mm
   DEPENDS
     firebase_app_for_testing
     firebase_auth

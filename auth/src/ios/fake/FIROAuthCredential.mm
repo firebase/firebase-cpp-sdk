@@ -20,6 +20,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 @implementation FIROAuthCredential
 
+- (instancetype)initWithProvider:(NSString *)provider
+                         IDToken:(nullable NSString *)IDToken
+                     accessToken:(nullable NSString *)accessToken {
+  self = [self initWithProvider:provider];
+  if (self) {
+    _IDToken = [IDToken copy];
+    _accessToken = [accessToken copy];
+  }
+  return self;
+}
+
 + (BOOL)supportsSecureCoding {
       return YES;
 }
