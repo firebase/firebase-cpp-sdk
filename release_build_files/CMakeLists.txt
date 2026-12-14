@@ -81,6 +81,11 @@ function(add_firebase_target TARGET_NAME)
       IMPORTED_LOCATION "${FIREBASE_SDK_LIBDIR}/${LIBRARY_NAME}"
       INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/include"
     )
+    if(NOT TARGET_NAME STREQUAL "firebase_app")
+      set_property(TARGET ${TARGET_NAME} APPEND PROPERTY
+        INTERFACE_LINK_LIBRARIES firebase_app
+      )
+    endif()
     if(${DISABLE_CXX11})
       set_target_properties(${TARGET_NAME} PROPERTIES
         INTERFACE_COMPILE_DEFINITIONS "_GLIBCXX_USE_CXX11_ABI=0"
@@ -118,13 +123,17 @@ if(NOT APPLE AND NOT ANDROID AND UNIX)
                      It can be installed on supported systems via: \
                      apt-get install libsecret-1-dev")
   else()
-    set_target_properties(firebase_auth PROPERTIES
-      INTERFACE_INCLUDE_DIRECTORIES "${LIBSECRET_INCLUDE_DIRS}"
-      INTERFACE_LINK_LIBRARIES "${LIBSECRET_LIBRARIES}"
+    set_property(TARGET firebase_auth APPEND PROPERTY
+      INTERFACE_INCLUDE_DIRECTORIES ${LIBSECRET_INCLUDE_DIRS}
     )
-    set_target_properties(firebase_remote_config PROPERTIES
-      INTERFACE_INCLUDE_DIRECTORIES "${LIBSECRET_INCLUDE_DIRS}"
-      INTERFACE_LINK_LIBRARIES "${LIBSECRET_LIBRARIES}"
+    set_property(TARGET firebase_auth APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES ${LIBSECRET_LIBRARIES}
+    )
+    set_property(TARGET firebase_remote_config APPEND PROPERTY
+      INTERFACE_INCLUDE_DIRECTORIES ${LIBSECRET_INCLUDE_DIRS}
+    )
+    set_property(TARGET firebase_remote_config APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES ${LIBSECRET_LIBRARIES}
     )
   endif()
 endif()

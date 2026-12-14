@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (CMake): Declared `firebase_app` as a transitive link dependency
+      on all other prebuilt SDK CMake targets so linking `firebase_app` before
+      product libraries (such as `firebase_auth`) no longer fails on Linux, and
+      preserved `INTERFACE_INCLUDE_DIRECTORIES` and `INTERFACE_LINK_LIBRARIES`
+      when appending `libsecret` properties on Linux desktop.
+      ([#1721](https://github.com/firebase/firebase-cpp-sdk/issues/1721))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
