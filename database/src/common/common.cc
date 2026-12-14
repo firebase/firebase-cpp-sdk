@@ -14,6 +14,9 @@
 
 #include "database/src/include/firebase/database/common.h"
 
+#include <cstdint>
+#include <utility>
+
 #include "app/src/include/firebase/internal/common.h"
 
 namespace firebase {
@@ -67,6 +70,24 @@ const Variant& ServerTimestamp() {
     g_server_value_timestamp = new Variant(server_value);
   }
   return *g_server_value_timestamp;
+}
+
+static Variant MakeServerIncrement(Variant delta) {
+  // The Firebase server defines a ServerValue for Increment as a map with the
+  // key ".sv" and the value {"increment": delta}.
+  Variant op = Variant::EmptyMap();
+  op.map()["increment"] = std::move(delta);
+  Variant server_value = Variant::EmptyMap();
+  server_value.map()[".sv"] = std::move(op);
+  return server_value;
+}
+
+Variant ServerIncrement(int64_t delta) {
+  return MakeServerIncrement(Variant::FromInt64(delta));
+}
+
+Variant ServerIncrement(double delta) {
+  return MakeServerIncrement(Variant::FromDouble(delta));
 }
 
 }  // namespace database

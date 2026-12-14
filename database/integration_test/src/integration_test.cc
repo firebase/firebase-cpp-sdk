@@ -1205,6 +1205,129 @@ TEST_F(FirebaseDatabaseTest, TestOnDisconnect) {
       UnorderedElementsAre(Pair("one", 1), Pair("two", 2), Pair("three", 3)));
 }
 
+TEST_F(FirebaseDatabaseTest, TestServerIncrement) {
+  const char* test_name = test_info_->name();
+
+  SignIn();
+
+  firebase::database::DatabaseReference ref = CreateWorkingPath();
+  std::string saved_url = ref.url();
+  firebase::database::DatabaseReference base_ref = ref.Child(test_name);
+
+  // SetValue from missing value sets the value to delta.
+  WaitForCompletion(base_ref.Child("Counter").SetValue(
+                        firebase::database::ServerIncrement(5)),
+                    "SetValue ServerIncrement (missing -> 5)");
+  {
+    firebase::Future<firebase::database::DataSnapshot> f =
+        base_ref.Child("Counter").GetValue();
+    WaitForCompletion(f, "GetValue Counter (5)");
+    EXPECT_EQ(f.result()->value(), 5);
+  }
+
+  // Positive and negative integer increments, plus double increment.
+  WaitForCompletion(base_ref.Child("Counter").SetValue(
+                        firebase::database::ServerIncrement(10)),
+                    "SetValue ServerIncrement (+10)");
+  WaitForCompletion(base_ref.Child("Counter").SetValue(
+                        firebase::database::ServerIncrement(-3)),
+                    "SetValue ServerIncrement (-3)");
+  WaitForCompletion(base_ref.Child("Counter").SetValue(
+                        firebase::database::ServerIncrement(2.5)),
+                    "SetValue ServerIncrement (+2.5)");
+  {
+    firebase::Future<firebase::database::DataSnapshot> f =
+        base_ref.Child("Counter").GetValue();
+    WaitForCompletion(f, "GetValue Counter (14.5)");
+    EXPECT_DOUBLE_EQ(f.result()->value().AsDouble().double_value(), 14.5);
+  }
+
+  // Non-numeric value is replaced by delta.
+  WaitForCompletion(base_ref.Child("NonNumeric").SetValue("not_a_number"),
+                    "SetValue NonNumeric");
+  WaitForCompletion(base_ref.Child("NonNumeric")
+                        .SetValue(firebase::database::ServerIncrement(7)),
+                    "SetValue ServerIncrement (non-numeric -> 7)");
+  {
+    firebase::Future<firebase::database::DataSnapshot> f =
+        base_ref.Child("NonNumeric").GetValue();
+    WaitForCompletion(f, "GetValue NonNumeric (7)");
+    EXPECT_EQ(f.result()->value(), 7);
+  }
+
+  // Local optimistic ValueListener updates.
+  WaitForCompletion(base_ref.Child("ListenerCounter").SetValue(10),
+                    "SetValue ListenerCounter");
+  LoggingValueListener* listener = new LoggingValueListener();
+  base_ref.Child("ListenerCounter").AddValueListener(listener);
+  ProcessEvents(1000);
+  WaitForCompletion(base_ref.Child("ListenerCounter")
+                        .SetValue(firebase::database::ServerIncrement(5)),
+                    "SetValue ListenerCounter ServerIncrement (+5)");
+  ProcessEvents(1000);
+  base_ref.Child("ListenerCounter").RemoveValueListener(listener);
+  EXPECT_FALSE(listener->got_error());
+  EXPECT_TRUE(listener->has_seen_value(10));
+  EXPECT_TRUE(listener->has_seen_value(15));
+  delete listener;
+
+  // UpdateChildren with ServerIncrement on int, double, non-numeric, and
+  // missing keys.
+  WaitForCompletion(
+      base_ref.Child("UpdateMap")
+          .SetValue(std::map<std::string, firebase::Variant>{
+              {"int_val", 100}, {"double_val", 1.5}, {"str_val", "abc"}}),
+      "SetValue UpdateMap");
+  WaitForCompletion(
+      base_ref.Child("UpdateMap")
+          .UpdateChildren(std::map<std::string, firebase::Variant>{
+              {"int_val", firebase::database::ServerIncrement(25)},
+              {"double_val", firebase::database::ServerIncrement(0.75)},
+              {"str_val", firebase::database::ServerIncrement(4)},
+              {"new_val", firebase::database::ServerIncrement(9)}}),
+      "UpdateChildren ServerIncrement");
+  {
+    firebase::Future<firebase::database::DataSnapshot> f =
+        base_ref.Child("UpdateMap").GetValue();
+    WaitForCompletion(f, "GetValue UpdateMap");
+    EXPECT_EQ(f.result()->Child("int_val").value(), 125);
+    EXPECT_DOUBLE_EQ(
+        f.result()->Child("double_val").value().AsDouble().double_value(),
+        2.25);
+    EXPECT_EQ(f.result()->Child("str_val").value(), 4);
+    EXPECT_EQ(f.result()->Child("new_val").value(), 9);
+  }
+
+  // OnDisconnect with ServerIncrement.
+  WaitForCompletion(base_ref.Child("OnDisconnectCounter").SetValue(10),
+                    "SetValue OnDisconnectCounter");
+  WaitForCompletion(base_ref.Child("OnDisconnectCounter")
+                        .OnDisconnect()
+                        ->SetValue(firebase::database::ServerIncrement(-4)),
+                    "OnDisconnect ServerIncrement (-4)");
+  WaitForCompletion(
+      base_ref.Child("OnDisconnectSentinel").OnDisconnect()->SetValue(1),
+      "OnDisconnect Sentinel");
+  ExpectValueListener* disconnect_listener = new ExpectValueListener(1);
+  base_ref.Child("OnDisconnectSentinel").AddValueListener(disconnect_listener);
+  database_->GoOffline();
+  disconnect_listener->WaitForExpectedValue();
+  base_ref.Child("OnDisconnectSentinel")
+      .RemoveValueListener(disconnect_listener);
+  delete disconnect_listener;
+  base_ref = firebase::database::DatabaseReference();
+  ref = firebase::database::DatabaseReference();
+  database_->GoOnline();
+  {
+    firebase::database::DatabaseReference fresh_ref =
+        database_->GetReferenceFromUrl(saved_url.c_str());
+    firebase::Future<firebase::database::DataSnapshot> f =
+        fresh_ref.Child(test_name).Child("OnDisconnectCounter").GetValue();
+    WaitForCompletion(f, "GetValue OnDisconnectCounter (6)");
+    EXPECT_EQ(f.result()->value(), 6);
+  }
+}
+
 TEST_F(FirebaseDatabaseTest, TestInvalidatingReferencesWhenDeletingDatabase) {
   SignIn();
 

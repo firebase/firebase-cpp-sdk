@@ -809,6 +809,52 @@ TEST(SyncTree, CalcCompleteEventCache) {
                                    write_ids_to_exclude);
 }
 
+TEST_F(SyncTreeTest, CalcCompleteEventCacheMissingIntermediatePath) {
+  Optional<Variant> result =
+      sync_tree_->CalcCompleteEventCache(Path("missing/nested/path"), {});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(*result, Variant::Null());
+}
+
+TEST_F(SyncTreeTest, CalcCompleteEventCacheRootSyncPoint) {
+  QuerySpec root_spec(Path{});
+  MockValueListener listener;
+  ValueEventRegistration* event_registration =
+      new ValueEventRegistration(nullptr, &listener, root_spec);
+
+  Variant root_variant(std::map<Variant, Variant>{
+      std::make_pair("counters",
+                     std::map<Variant, Variant>{
+                         std::make_pair("hits", Variant::FromInt64(77)),
+                     }),
+  });
+  CacheNode initial_cache(IndexedVariant(root_variant, root_spec.params), true,
+                          false);
+  EXPECT_CALL(*persistence_manager_, ServerCache(root_spec))
+      .WillOnce(Return(initial_cache));
+  sync_tree_->AddEventRegistration(
+      std::unique_ptr<ValueEventRegistration>(event_registration));
+
+  Optional<Variant> result =
+      sync_tree_->CalcCompleteEventCache(Path("counters/hits"), {});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(*result, Variant::FromInt64(77));
+}
+
+TEST_F(SyncTreeTest, AckUserWriteResolvesServerIncrement) {
+  Path path("counters/score");
+  sync_tree_->SetKeepSynchronized(QuerySpec(path), true);
+  sync_tree_->ApplyServerOverwrite(path, Variant::FromInt64(10));
+
+  Variant increment = ServerIncrement(4);
+  sync_tree_->ApplyUserOverwrite(path, increment, increment, /*write_id=*/1,
+                                 kOverwriteVisible, kPersist);
+
+  EXPECT_CALL(*persistence_manager_,
+              ApplyUserWriteToServerCache(path, Variant::FromInt64(14)));
+  sync_tree_->AckUserWrite(/*write_id=*/1, kAckConfirm, kPersist, 0);
+}
+
 TEST_F(SyncTreeTest, SetKeepSynchronized) {
   QuerySpec query_spec1(Path("aaa/bbb/ccc"));
   QuerySpec query_spec2(Path("aaa/bbb/ccc/ddd"));

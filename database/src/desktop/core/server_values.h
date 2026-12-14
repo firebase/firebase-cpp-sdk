@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "app/src/include/firebase/variant.h"
+#include "app/src/path.h"
 #include "database/src/desktop/core/compound_write.h"
 #include "database/src/desktop/core/sparse_snapshot_tree.h"
 
@@ -25,18 +26,29 @@ namespace firebase {
 namespace database {
 namespace internal {
 
+class SyncTree;
+
 Variant GenerateServerValues(int64_t server_time_offset);
 
-const Variant& ResolveDeferredValue(const Variant& value,
-                                    const Variant& server_values);
+Variant ResolveDeferredValue(const Variant& value, const Variant& existing,
+                             const Variant& server_values);
 
 SparseSnapshotTree ResolveDeferredValueTree(const SparseSnapshotTree& tree,
+                                            const SyncTree& sync_tree,
                                             const Variant& server_values);
 
 Variant ResolveDeferredValueSnapshot(const Variant& data,
+                                     const Variant& existing,
+                                     const Variant& server_values);
+
+Variant ResolveDeferredValueSnapshot(const Variant& data,
+                                     const SyncTree& sync_tree,
+                                     const Path& path,
                                      const Variant& server_values);
 
 CompoundWrite ResolveDeferredValueMerge(const CompoundWrite& merge,
+                                        const SyncTree& sync_tree,
+                                        const Path& path,
                                         const Variant& server_values);
 
 }  // namespace internal

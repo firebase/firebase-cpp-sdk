@@ -67,13 +67,13 @@ std::vector<Event> SyncTree::AckUserWrite(WriteId write_id, AckStatus revert,
         // case, the server timestamp).
         Variant server_values = GenerateServerValues(server_time_offset);
         if (write.is_overwrite) {
-          Variant resolved_variant =
-              ResolveDeferredValueSnapshot(write.overwrite, server_values);
+          Variant resolved_variant = ResolveDeferredValueSnapshot(
+              write.overwrite, *this, write.path, server_values);
           this->persistence_manager_->ApplyUserWriteToServerCache(
               write.path, resolved_variant);
         } else {
-          CompoundWrite resolved_merge =
-              ResolveDeferredValueMerge(write.merge, server_values);
+          CompoundWrite resolved_merge = ResolveDeferredValueMerge(
+              write.merge, *this, write.path, server_values);
           this->persistence_manager_->ApplyUserWriteToServerCache(
               write.path, resolved_merge);
         }
@@ -503,22 +503,23 @@ std::vector<Event> SyncTree::RemoveAllEventRegistrations(
 Optional<Variant> SyncTree::CalcCompleteEventCache(
     const Path& path, const std::vector<WriteId>& write_ids_to_exclude) const {
   const Tree<SyncPoint>* tree = &sync_point_tree_;
-  const Optional<SyncPoint>* current_sync_point = &tree->value();
   const Variant* server_cache = nullptr;
   Path path_to_follow = path;
   Path path_so_far;
-  do {
+  while (tree != nullptr && server_cache == nullptr) {
+    const Optional<SyncPoint>& current_sync_point = tree->value();
+    if (current_sync_point.has_value()) {
+      Optional<Path> relative_path = Path::GetRelative(path_so_far, path);
+      server_cache = current_sync_point->GetCompleteServerCache(*relative_path);
+    }
+    if (path_to_follow.empty()) {
+      break;
+    }
     Path front = path_to_follow.FrontDirectory();
     path_to_follow = path_to_follow.PopFrontDirectory();
     path_so_far = path_so_far.GetChild(front);
-    Optional<Path> relative_path = Path::GetRelative(path_so_far, path);
-    tree = (!front.empty()) ? tree->GetChild(front) : nullptr;
-    current_sync_point = tree ? &tree->value() : nullptr;
-    if (current_sync_point && current_sync_point->has_value()) {
-      server_cache =
-          (*current_sync_point)->GetCompleteServerCache(*relative_path);
-    }
-  } while (!path_to_follow.empty() && server_cache == nullptr);
+    tree = tree->GetChild(front);
+  }
   return pending_write_tree_->CalcCompleteEventCache(
       path, server_cache, write_ids_to_exclude, kIncludeHiddenWrites);
 }

@@ -15,6 +15,14 @@
 #ifndef FIREBASE_DATABASE_SRC_INCLUDE_FIREBASE_DATABASE_COMMON_H_
 #define FIREBASE_DATABASE_SRC_INCLUDE_FIREBASE_DATABASE_COMMON_H_
 
+#include <stdint.h>
+
+#if !defined(SWIG) && !defined(DOXYGEN)
+#include <limits>
+
+#include "firebase/internal/type_traits.h"
+#endif  // !defined(SWIG) && !defined(DOXYGEN)
+
 #include "firebase/variant.h"
 
 namespace firebase {
@@ -76,6 +84,67 @@ extern const char* GetErrorMessage(Error error);
 ///
 /// @returns A special value that tells the server to use the current timestamp.
 const Variant& ServerTimestamp();
+
+/// @brief Get a server-populated value that atomically increments the current
+/// database value by the provided delta.
+///
+/// If the current value is not a number, or if the database value does not yet
+/// exist, the transformation will set the database value to the delta value.
+/// If either the delta value or the existing value is a double, both values
+/// will be interpreted as doubles. Double arithmetic and representation follow
+/// IEEE 754 semantics. If there is positive or negative 64-bit integer
+/// overflow, the sum is calculated as a double.
+///
+/// @param[in] delta The integer amount to modify the current value atomically.
+///
+/// @returns A special value that tells the server to increment the current
+/// value by the given delta.
+Variant ServerIncrement(int64_t delta);
+
+/// @brief Get a server-populated value that atomically increments the current
+/// database value by the provided delta.
+///
+/// If the current value is not a number, or if the database value does not yet
+/// exist, the transformation will set the database value to the delta value.
+/// If either the delta value or the existing value is a double, both values
+/// will be interpreted as doubles. Double arithmetic and representation follow
+/// IEEE 754 semantics. If there is positive or negative 64-bit integer
+/// overflow, the sum is calculated as a double.
+///
+/// @param[in] delta The floating-point amount to modify the current value
+/// atomically.
+///
+/// @returns A special value that tells the server to increment the current
+/// value by the given delta.
+Variant ServerIncrement(double delta);
+
+#if !defined(SWIG) && !defined(DOXYGEN)
+template <typename T, typename firebase::enable_if<
+                          firebase::is_integer<T>::value &&
+                              !firebase::is_same<T, int64_t>::value,
+                          int>::type = 0>
+inline Variant ServerIncrement(T delta) {
+  static_assert(
+      (std::numeric_limits<T>::max)() <= (std::numeric_limits<int64_t>::max)(),
+      "The integer type you provided is larger than can fit in an int64_t. "
+      "If you are sure the value will not be truncated, please explicitly "
+      "cast to int64_t before passing it to ServerIncrement().");
+  return ServerIncrement(static_cast<int64_t>(delta));
+}
+
+template <typename T,
+          typename firebase::enable_if<firebase::is_floating_point<T>::value &&
+                                           !firebase::is_same<T, double>::value,
+                                       int>::type = 0>
+inline Variant ServerIncrement(T delta) {
+  static_assert(
+      (std::numeric_limits<T>::max)() <= (std::numeric_limits<double>::max)(),
+      "The floating point type you provided is larger than can fit in a "
+      "double. If you are sure the value will not be truncated, please "
+      "explicitly cast to double before passing it to ServerIncrement().");
+  return ServerIncrement(static_cast<double>(delta));
+}
+#endif  // !defined(SWIG) && !defined(DOXYGEN)
 
 }  // namespace database
 }  // namespace firebase

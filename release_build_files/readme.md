@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Database: Added `ServerIncrement(int64_t)` and `ServerIncrement(double)`
+      server value helpers with local optimistic resolution on Desktop for
+      atomic server-side increments.
+      ([#649](https://github.com/firebase/firebase-cpp-sdk/issues/649))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

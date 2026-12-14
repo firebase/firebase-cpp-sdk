@@ -356,8 +356,8 @@ void Repo::SetValue(const Path& path, const Variant& new_data_unresolved,
                     ReferenceCountedFutureImpl* api,
                     SafeFutureHandle<void> handle) {
   Variant server_values = GenerateServerValues(server_time_offset_);
-  Variant new_data =
-      ResolveDeferredValueSnapshot(new_data_unresolved, server_values);
+  Variant new_data = ResolveDeferredValueSnapshot(
+      new_data_unresolved, *server_sync_tree_, path, server_values);
 
   WriteId write_id = GetNextWriteId();
   std::vector<Event> events = server_sync_tree_->ApplyUserOverwrite(
@@ -397,7 +397,8 @@ void Repo::UpdateChildren(const Path& path, const Variant& data,
 
   // Start with our existing data and merge each child into it.
   Variant server_values = GenerateServerValues(server_time_offset_);
-  CompoundWrite resolved = ResolveDeferredValueMerge(updates, server_values);
+  CompoundWrite resolved = ResolveDeferredValueMerge(
+      updates, *server_sync_tree_, path, server_values);
 
   WriteId write_id = GetNextWriteId();
   std::vector<Event> events = server_sync_tree_->ApplyUserMerge(
@@ -580,8 +581,8 @@ void Repo::OnDisconnect() {
 
 void Repo::RunOnDisconnectEvents() {
   Variant server_values = GenerateServerValues(server_time_offset_);
-  SparseSnapshotTree resolved_tree =
-      ResolveDeferredValueTree(on_disconnect_, server_values);
+  SparseSnapshotTree resolved_tree = ResolveDeferredValueTree(
+      on_disconnect_, *server_sync_tree_, server_values);
   std::vector<Event> events;
 
   resolved_tree.ForEachTree(Path(), [this, &events](const Path& prefix_path,
@@ -685,6 +686,9 @@ void Repo::StartTransaction(const Path& path,
 
   // Run transaction initially.
   Variant current_state = GetLatestState(path);
+  if (HasVector(current_state)) {
+    ConvertVectorToMap(&current_state);
+  }
   transaction_data->current_input_snapshot = current_state;
   MutableDataInternal* mutable_data_impl =
       new MutableDataInternal(database_, current_state);
@@ -713,8 +717,8 @@ void Repo::StartTransaction(const Path& path,
 
     Variant server_values = GenerateServerValues(server_time_offset_);
     const Variant* new_node_unresolved = mutable_data_impl->GetNode();
-    Variant new_node_resolved =
-        ResolveDeferredValueSnapshot(*new_node_unresolved, server_values);
+    Variant new_node_resolved = ResolveDeferredValueSnapshot(
+        *new_node_unresolved, current_state, server_values);
 
     transaction_data->current_output_snapshot_raw = *new_node_unresolved;
     transaction_data->current_output_snapshot_resolved = new_node_resolved;
@@ -1076,8 +1080,8 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
 
           Variant server_values = GenerateServerValues(server_time_offset_);
           Variant* new_data_node = mutable_data_impl->GetNode();
-          Variant new_node_resolved =
-              ResolveDeferredValueSnapshot(*new_data_node, server_values);
+          Variant new_node_resolved = ResolveDeferredValueSnapshot(
+              *new_data_node, current_input, server_values);
 
           transaction->current_output_snapshot_raw = *new_data_node;
           transaction->current_output_snapshot_resolved = new_node_resolved;
