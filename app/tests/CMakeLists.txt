@@ -237,19 +237,11 @@ firebase_cpp_cc_test(firebase_app_function_registry_test
     firebase_app
 )
 
-if (MSVC)
-  # On Windows, our locale library's GetTimezone() function requires the icu.dll
-  # system library for converting from Windows time zones to IANA time zones.
-  set(LOCALE_TEST_DEPS icu)
-else()
-  set(LOCALE_TEST_DEPS)
-endif()
-
 firebase_cpp_cc_test(firebase_app_locale_test
   SOURCES
     locale_test.cc
   DEPENDS
-    firebase_app ${LOCALE_TEST_DEPS}
+    firebase_app
 )
 
 firebase_cpp_cc_test(firebase_app_callback_test

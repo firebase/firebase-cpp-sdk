@@ -462,7 +462,7 @@ App Check            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32`
 Firestore            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32, shell32, dbghelp`
 Functions            | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32`
 Realtime Database    | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, shell32`
-Remote Config        | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32, icu`
+Remote Config        | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32, rpcrt4, ole32`
 Storage              | `advapi32, ws2_32, crypt32, bcrypt, iphlpapi, secur32`
 
 ## Getting Started
@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Remote Config (Desktop): Dynamically load `icu.dll` at runtime on Windows
+      instead of linking against it at build time, restoring compatibility with
+      Windows Server 2016 and 2019 (falling back to Windows time zone names
+      when `icu.dll` is unavailable). Windows apps no longer need to link `icu`
+      for Remote Config.
+      ([#1541](https://github.com/firebase/firebase-cpp-sdk/issues/1541))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

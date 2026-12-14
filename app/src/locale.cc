@@ -29,9 +29,9 @@
 #elif FIREBASE_PLATFORM_WINDOWS
 #include <time.h>
 #include <windows.h>
-// To convert Windows time zone names to IANA time zone names:
-#define UCHAR_TYPE wchar_t
-#include <icu.h>
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 #elif FIREBASE_PLATFORM_LINUX
 #include <clocale>
 #include <ctime>
@@ -43,7 +43,9 @@
 #include <algorithm>
 #include <codecvt>
 #include <locale>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "app/src/thread.h"
@@ -98,6 +100,161 @@ std::string GetLocale() {
 #endif  // platform selector
 }
 
+#if FIREBASE_PLATFORM_WINDOWS || FIREBASE_PLATFORM_LINUX
+namespace {
+
+// ICU UErrorCode values <= 0 (U_ZERO_ERROR) indicate success (warnings are
+// negative; errors are positive), matching ICU's U_SUCCESS() macro.
+constexpr bool IsIcuSuccess(int32_t error_code) { return error_code <= 0; }
+
+const char* GetIcuErrorName(const WindowsIcuApi& icu_api, int32_t error_code) {
+  if (icu_api.error_name != nullptr) {
+    const char* name = icu_api.error_name(error_code);
+    if (name != nullptr) {
+      return name;
+    }
+  }
+  return "unknown";
+}
+
+std::optional<std::string> Utf16ToUtf8(const uint16_t* input, size_t length) {
+  std::string output;
+  output.reserve(length);
+  for (size_t i = 0; i < length; ++i) {
+    uint32_t code_point = input[i];
+    if (code_point >= 0xD800 && code_point <= 0xDBFF) {
+      if (i + 1 >= length) {
+        return std::nullopt;
+      }
+      uint32_t low = input[++i];
+      if (low < 0xDC00 || low > 0xDFFF) {
+        return std::nullopt;
+      }
+      code_point = 0x10000 + (((code_point - 0xD800) << 10) | (low - 0xDC00));
+    } else if (code_point >= 0xDC00 && code_point <= 0xDFFF) {
+      return std::nullopt;
+    }
+
+    if (code_point <= 0x7F) {
+      output.push_back(static_cast<char>(code_point));
+    } else if (code_point <= 0x7FF) {
+      output.push_back(static_cast<char>(0xC0 | (code_point >> 6)));
+      output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+    } else if (code_point <= 0xFFFF) {
+      output.push_back(static_cast<char>(0xE0 | (code_point >> 12)));
+      output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
+      output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+    } else {
+      output.push_back(static_cast<char>(0xF0 | (code_point >> 18)));
+      output.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3F)));
+      output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
+      output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+    }
+  }
+  return output;
+}
+
+}  // namespace
+
+#if FIREBASE_PLATFORM_WINDOWS
+const WindowsIcuApi& GetWindowsIcuApi() {
+  // Function-local static avoids repeated LoadLibraryExW calls and is
+  // thread-safe (C++11+). WindowsIcuApi is trivially destructible (no exit-time
+  // destructor), intentionally keeping icu.dll loaded for the process lifetime
+  // so cached pointers remain valid without calling FreeLibrary under loader
+  // lock during process shutdown.
+  static const WindowsIcuApi api = []() {
+    WindowsIcuApi loaded;
+    HMODULE icu_module =
+        LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (icu_module == nullptr) {
+      LogDebug(
+          "icu.dll is not available on this system (error %u). Falling back "
+          "to Windows time zone names.",
+          static_cast<unsigned int>(GetLastError()));
+      return loaded;
+    }
+    loaded.get_tz_id_for_windows_id =
+        reinterpret_cast<WindowsIcuApi::GetTimeZoneIDForWindowsIDFn>(
+            GetProcAddress(icu_module, "ucal_getTimeZoneIDForWindowsID"));
+    if (loaded.get_tz_id_for_windows_id == nullptr) {
+      LogDebug(
+          "ucal_getTimeZoneIDForWindowsID was not found in icu.dll (error "
+          "%u). Falling back to Windows time zone names.",
+          static_cast<unsigned int>(GetLastError()));
+      FreeLibrary(icu_module);
+      return loaded;
+    }
+    loaded.error_name = reinterpret_cast<WindowsIcuApi::ErrorNameFn>(
+        GetProcAddress(icu_module, "u_errorName"));
+    return loaded;
+  }();
+  return api;
+}
+#endif  // FIREBASE_PLATFORM_WINDOWS
+
+std::optional<std::string> ConvertWindowsTimezoneToIana(
+    const uint16_t* windows_tz_utf16, std::string_view windows_tz_utf8,
+    std::string_view locale_name, const WindowsIcuApi& icu_api) {
+  if (windows_tz_utf16 == nullptr ||
+      icu_api.get_tz_id_for_windows_id == nullptr) {
+    return std::nullopt;
+  }
+
+  uint16_t iana_time_zone_buffer[128];
+  constexpr int32_t kIanaBufferCapacity = static_cast<int32_t>(
+      sizeof(iana_time_zone_buffer) / sizeof(iana_time_zone_buffer[0]));
+  int32_t size = 0;
+  bool got_time_zone = false;
+
+  if (locale_name.size() >= 5) {
+    iana_time_zone_buffer[0] = 0;
+    int32_t error_code = 0;
+    // Try time zone first with the region code returned above, assuming it's
+    // at least 5 characters. For example, "en_US" -> "US"
+    std::string region_code(locale_name.substr(3, 2));
+    size = icu_api.get_tz_id_for_windows_id(
+        windows_tz_utf16, -1, region_code.c_str(), iana_time_zone_buffer,
+        kIanaBufferCapacity, &error_code);
+    got_time_zone =
+        (IsIcuSuccess(error_code) && size > 0 && size < kIanaBufferCapacity);
+    if (!got_time_zone) {
+      LogDebug(
+          "Couldn't convert Windows time zone '%.*s' with region '%s' to IANA: "
+          "%s (%x). Falling back to non-region time zone conversion.",
+          static_cast<int>(windows_tz_utf8.size()), windows_tz_utf8.data(),
+          region_code.c_str(), GetIcuErrorName(icu_api, error_code),
+          error_code);
+    }
+  }
+  if (!got_time_zone) {
+    iana_time_zone_buffer[0] = 0;
+    int32_t error_code = 0;
+    // Try without specifying a region
+    size = icu_api.get_tz_id_for_windows_id(windows_tz_utf16, -1, nullptr,
+                                            iana_time_zone_buffer,
+                                            kIanaBufferCapacity, &error_code);
+    got_time_zone =
+        (IsIcuSuccess(error_code) && size > 0 && size < kIanaBufferCapacity);
+    if (!got_time_zone) {
+      // Couldn't convert to IANA
+      LogDebug(
+          "Couldn't convert time zone '%.*s' to IANA: %s (%x). Falling back to "
+          "Windows time zone name.",
+          static_cast<int>(windows_tz_utf8.size()), windows_tz_utf8.data(),
+          GetIcuErrorName(icu_api, error_code), error_code);
+      return std::nullopt;
+    }
+  }
+  std::optional<std::string> iana_tz_utf8 =
+      Utf16ToUtf8(iana_time_zone_buffer, static_cast<size_t>(size));
+  if (!iana_tz_utf8.has_value()) {
+    LogError("Failed to convert IANA time zone to UTF-8.");
+  }
+  return iana_tz_utf8;
+}
+#endif  // FIREBASE_PLATFORM_WINDOWS || FIREBASE_PLATFORM_LINUX
+
 #if FIREBASE_PLATFORM_WINDOWS
 std::wstring GetWindowsTimezoneInEnglish(int daylight) {
   struct TzNames {
@@ -139,67 +296,21 @@ std::string GetTimezone() {
     windows_tz_utf8 = to_utf8.to_bytes(windows_tz_utf16);
   }
 
-  std::string locale_name = GetLocale();
-  wchar_t iana_time_zone_buffer[128];
-  bool got_time_zone = false;
-  if (locale_name.size() >= 5) {
-    wcscpy(iana_time_zone_buffer, L"");
-    UErrorCode error_code = (UErrorCode)0;
-    int32_t size = 0;
-    // Try time zone first with the region code returned above, assuming it's at
-    // least 5 characters. For example, "en_US" -> "US"
-    std::string region_code = std::string(&locale_name[3], 2);
-    size = ucal_getTimeZoneIDForWindowsID(
-        windows_tz_utf16.c_str(), -1, region_code.c_str(),
-        iana_time_zone_buffer,
-        sizeof(iana_time_zone_buffer) / sizeof(iana_time_zone_buffer[0]),
-        &error_code);
-    got_time_zone = (U_SUCCESS(error_code) && size > 0);
-    if (!got_time_zone) {
-      LogDebug(
-          "Couldn't convert Windows time zone '%s' with region '%s' to IANA: "
-          "%s (%x). Falling back to non-region time zone conversion.",
-          windows_tz_utf8.c_str(), region_code.c_str(), u_errorName(error_code),
-          error_code);
+  // Windows' wchar_t is 16-bit UTF-16, matching ICU's UChar ABI.
+  static_assert(sizeof(wchar_t) == sizeof(uint16_t),
+                "Windows wchar_t must be 16-bit UTF-16 to match ICU UChar");
+  const WindowsIcuApi& icu_api = GetWindowsIcuApi();
+  if (icu_api.get_tz_id_for_windows_id != nullptr) {
+    std::optional<std::string> iana_tz = ConvertWindowsTimezoneToIana(
+        reinterpret_cast<const uint16_t*>(windows_tz_utf16.c_str()),
+        windows_tz_utf8, GetLocale(), icu_api);
+    if (iana_tz.has_value()) {
+      return *iana_tz;
     }
   }
-  if (!got_time_zone) {
-    wcscpy(iana_time_zone_buffer, L"");
-    UErrorCode error_code = (UErrorCode)0;
-    int32_t size = 0;
-    // Try without specifying a region
-    size = ucal_getTimeZoneIDForWindowsID(
-        windows_tz_utf16.c_str(), -1, nullptr, iana_time_zone_buffer,
-        sizeof(iana_time_zone_buffer) / sizeof(iana_time_zone_buffer[0]),
-        &error_code);
-    got_time_zone = (U_SUCCESS(error_code) && size > 0);
-    if (!got_time_zone) {
-      // Couldn't convert to IANA
-      LogDebug(
-          "Couldn't convert time zone '%s' to IANA: %s (%x). Falling back to "
-          "Windows time zone name.",
-          windows_tz_utf8.c_str(), u_errorName(error_code), error_code);
-    }
-  }
-  if (got_time_zone) {
-    // One of the above two succeeded, convert the new time zone name back to
-    // UTF-8.
-    std::wstring iana_tz_utf16(iana_time_zone_buffer);
-    std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>, wchar_t> to_utf8;
-    std::string iana_tz_utf8;
-    try {
-      iana_tz_utf8 = to_utf8.to_bytes(iana_tz_utf16);
-    } catch (std::range_error& ex) {
-      LogError("Failed to convert IANA time zone to UTF-8: %s", ex.what());
-      got_time_zone = false;
-    }
-    if (got_time_zone) {
-      return iana_tz_utf8;
-    }
-  }
-  if (!got_time_zone) {
+  {
     // Either the IANA time zone couldn't be determined, or couldn't be
-    // converted into UTF-8 for some reason (the std::range_error above).
+    // converted into UTF-8 for some reason.
     //
     // In any case, return the Windows time zone ID as a backup. We now need to
     // get the correct daylight saving time setting to get the right name.
