@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed `User::LinkWithCredential()`, `User::Reload()`, and
+      token refreshes not persisting updated user profile, provider data, and
+      tokens to secure storage when the user's UID does not change.
+      ([#1935](https://github.com/firebase/firebase-cpp-sdk/issues/1935))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

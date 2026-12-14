@@ -16,6 +16,7 @@
 
 #include <vector>
 
+#include "auth/src/desktop/auth_desktop.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/user_view.h"
 
@@ -57,6 +58,12 @@ AuthResult AuthenticationResult::SetAsCurrentUser(
 
   if (previous_user.uid != uid()) {
     NotifyAuthStateListeners(auth_data);
+  } else {
+    // AuthStateListeners (including UserDataPersist::OnAuthStateChanged) only
+    // fire when the UID changes. Explicitly persist when updating the current
+    // user in place (such as linking a credential, reauthenticating, or
+    // re-signing in as the same UID).
+    TriggerSaveUserFlow(auth_data);
   }
   if (previous_user.id_token != id_token()) {
     NotifyIdTokenListeners(auth_data);

@@ -21,6 +21,7 @@
 #include <string>
 
 #include "app/src/include/firebase/future.h"
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/safe_reference.h"
 #include "app/src/secure/user_secure_data_handle.h"
@@ -69,6 +70,8 @@ class UserSecureManager {
   void CancelScheduledTasks();
 
   void CancelOperation(SecureOperationType operation_type);
+  void ScheduleOperation(SecureOperationType operation_type,
+                         callback::Callback* callback);
 
   std::unique_ptr<UserSecureInternal> user_secure_;
   ReferenceCountedFutureImpl future_api_;
@@ -82,7 +85,9 @@ class UserSecureManager {
   static int32_t s_scheduler_ref_count_;
 
   // map from operation type to scheduled request handle. Make sure only one
-  // request exist in scheduler for each type.
+  // request exist in scheduler for each type. Guarded by
+  // operation_handles_mutex_.
+  Mutex operation_handles_mutex_;
   std::map<SecureOperationType, scheduler::RequestHandle> operation_handles_;
 
   // Safe reference to this.  Set in constructor and cleared in destructor

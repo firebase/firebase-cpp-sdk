@@ -222,6 +222,7 @@ class ExponentialBackoff {
 
 void InitializeUserDataPersist(AuthData* auth_data);
 void DestroyUserDataPersist(AuthData* auth_data);
+void TriggerSaveUserFlow(AuthData* auth_data);
 void LoadFinishTriggerListeners(AuthData* auth_data);
 
 }  // namespace auth

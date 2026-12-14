@@ -14,6 +14,13 @@
 
 #include "app/src/secure/user_secure_manager.h"
 
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -171,6 +178,82 @@ TEST_F(UserSecureManagerTest, TestHexEncodingAndDecoding) {
   EXPECT_FALSE(UserSecureManager::AsciiToBinary("#*", &u));  // invalid base64
   EXPECT_FALSE(
       UserSecureManager::AsciiToBinary("#AAAA#AAAA", &u));  // bad characters
+}
+
+namespace {
+
+class ThreadSafeInMemoryUserSecureInternal : public UserSecureInternal {
+ public:
+  std::string LoadUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(app_name);
+    return it != entries_.end() ? it->second : "";
+  }
+
+  void SaveUserData(const std::string& app_name,
+                    const std::string& user_data) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_[app_name] = user_data;
+  }
+
+  void DeleteUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.erase(app_name);
+  }
+
+  void DeleteAllData() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<std::string, std::string> entries_;
+};
+
+}  // namespace
+
+TEST(UserSecureManager, ConcurrentSaveDeleteAndLoadOperationsAreThreadSafe) {
+  UserSecureManager manager(
+      std::make_unique<ThreadSafeInMemoryUserSecureInternal>());
+
+  constexpr int kIterations = 100;
+  std::vector<std::thread> threads;
+  threads.emplace_back([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      manager.SaveUserData(kAppName1, "payload_a_" + std::to_string(i));
+    }
+  });
+  threads.emplace_back([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      manager.SaveUserData(kAppName1, "payload_b_" + std::to_string(i));
+    }
+  });
+  threads.emplace_back([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      manager.DeleteUserData(kAppName1);
+    }
+  });
+  threads.emplace_back([&]() {
+    for (int i = 0; i < kIterations; ++i) {
+      manager.LoadUserData(kAppName1);
+    }
+  });
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  Future<void> final_save = manager.SaveUserData(kAppName1, "final_payload");
+  while (final_save.status() == FutureStatus::kFutureStatusPending) {
+  }
+  EXPECT_EQ(final_save.status(), FutureStatus::kFutureStatusComplete);
+
+  Future<std::string> final_load = manager.LoadUserData(kAppName1);
+  while (final_load.status() == FutureStatus::kFutureStatusPending) {
+  }
+  EXPECT_EQ(final_load.status(), FutureStatus::kFutureStatusComplete);
+  EXPECT_THAT(final_load.result(), Pointee(StrEq("final_payload")));
 }
 
 }  // namespace secure

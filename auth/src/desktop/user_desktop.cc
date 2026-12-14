@@ -152,18 +152,26 @@ GetTokenResult EnsureFreshToken(AuthData* const auth_data,
   }
 
   bool has_token_changed = false;
+  bool has_refresh_token_changed = false;
   const auto token_update = TokenUpdate(response);
   if (token_update.HasUpdate()) {
     UserView::Writer writer = UserView::GetWriter(auth_data);
     if (writer.IsValid()) {
-      has_token_changed =
-          UpdateUserTokensIfChanged(writer, TokenUpdate(response));
+      const std::string previous_refresh_token = writer->refresh_token;
+      has_token_changed = UpdateUserTokensIfChanged(writer, token_update);
+      has_refresh_token_changed =
+          writer->refresh_token != previous_refresh_token;
     } else {
       return GetTokenResult(kAuthErrorNoSignedInUser);
     }
   }
-  if (has_token_changed && notify_listener) {
-    NotifyIdTokenListeners(auth_data);
+  if (notify_listener) {
+    if (has_token_changed || has_refresh_token_changed) {
+      TriggerSaveUserFlow(auth_data);
+    }
+    if (has_token_changed) {
+      NotifyIdTokenListeners(auth_data);
+    }
   }
 
   return GetTokenResult(response.id_token());
@@ -241,13 +249,6 @@ void CompleteSetAccountInfoPromise(Promise<AuthResult>* const promise,
   AuthResult result;
   result.user = *user;
   promise->CompleteWithResult(result);
-}
-
-void TriggerSaveUserFlow(AuthData* const auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  if (auth_impl != nullptr) {
-    auth_impl->user_data_persist->SaveUserData(auth_data);
-  }
 }
 
 template <typename ResponseT, typename ResultT>
@@ -411,7 +412,6 @@ void PerformReauthFlow(AuthDataHandle<FutureResultT, RequestT>* const handle) {
     const AuthResult auth_result =
         authentication_result.SetAsCurrentUser(handle->auth_data);
 
-    TriggerSaveUserFlow(handle->auth_data);
     CompletePromise(&handle->promise, auth_result);
   } else {
     FailPromise(&handle->promise, kAuthErrorUserMismatch);
@@ -448,6 +448,16 @@ Future<ResultT> DoReauthenticate(Promise<ResultT> promise,
 }
 
 }  // namespace
+
+void TriggerSaveUserFlow(AuthData* const auth_data) {
+  if (auth_data == nullptr) {
+    return;
+  }
+  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl != nullptr && auth_impl->user_data_persist != nullptr) {
+    auth_impl->user_data_persist->SaveUserData(auth_data);
+  }
+}
 
 UserDataPersist::UserDataPersist(const char* app_id) {
   user_secure_manager_ = std::make_unique<UserSecureManager>("auth", app_id);
@@ -888,6 +898,7 @@ Future<void> User::Reload() {
     // GetAccountInfoResponse doesn't contain any tokens.
     if (account_info.IsValid()) {
       account_info.MergeToCurrentUser(handle->auth_data);
+      TriggerSaveUserFlow(handle->auth_data);
       handle->promise.Complete();
     } else {
       SignOutIfUserNoLongerValid(handle->auth_data->auth, account_info.error());

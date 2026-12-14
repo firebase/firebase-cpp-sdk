@@ -111,8 +111,7 @@ Future<std::string> UserSecureManager::LoadUserData(
       },
       safe_this_, data_handle, user_secure_.get());
 
-  CancelOperation(kLoadUserData);
-  operation_handles_[kLoadUserData] = s_scheduler_->Schedule(callback);
+  ScheduleOperation(kLoadUserData, callback);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -135,8 +134,7 @@ Future<void> UserSecureManager::SaveUserData(const std::string& app_name,
       },
       safe_this_, data_handle, user_secure_.get());
 
-  CancelOperation(kSaveUserData);
-  operation_handles_[kSaveUserData] = s_scheduler_->Schedule(callback);
+  ScheduleOperation(kSaveUserData, callback);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -158,8 +156,7 @@ Future<void> UserSecureManager::DeleteUserData(const std::string& app_name) {
       },
       safe_this_, data_handle, user_secure_.get());
 
-  CancelOperation(kDeleteUserData);
-  operation_handles_[kDeleteUserData] = s_scheduler_->Schedule(callback);
+  ScheduleOperation(kDeleteUserData, callback);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -181,8 +178,7 @@ Future<void> UserSecureManager::DeleteAllData() {
       },
       safe_this_, data_handle, user_secure_.get());
 
-  CancelOperation(kDeleteAllData);
-  operation_handles_[kDeleteAllData] = s_scheduler_->Schedule(callback);
+  ScheduleOperation(kDeleteAllData, callback);
   return MakeFuture(&future_api_, future_handle);
 }
 
@@ -282,19 +278,50 @@ void UserSecureManager::BinaryToAscii(const std::string& original,
 }
 
 void UserSecureManager::CancelScheduledTasks() {
-  for (auto it = operation_handles_.begin(); it != operation_handles_.end();
-       ++it) {
-    it->second.Cancel();
+  std::map<SecureOperationType, scheduler::RequestHandle> handles;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    handles.swap(operation_handles_);
   }
-  operation_handles_.clear();
+  for (auto& entry : handles) {
+    entry.second.Cancel();
+  }
 }
 
 void UserSecureManager::CancelOperation(SecureOperationType operation_type) {
-  // Cancel and remove existing handle.
-  auto it = operation_handles_.find(operation_type);
-  if (it != operation_handles_.end()) {
-    it->second.Cancel();
-    operation_handles_.erase(it);
+  // Extract and remove existing handle under lock, then cancel outside the lock
+  // to avoid lock inversion with scheduler/status block mutexes.
+  scheduler::RequestHandle handle;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    auto it = operation_handles_.find(operation_type);
+    if (it != operation_handles_.end()) {
+      handle = std::move(it->second);
+      operation_handles_.erase(it);
+    }
+  }
+  if (handle.IsValid()) {
+    handle.Cancel();
+  }
+}
+
+void UserSecureManager::ScheduleOperation(SecureOperationType operation_type,
+                                          callback::Callback* callback) {
+  CancelOperation(operation_type);
+  scheduler::RequestHandle handle = s_scheduler_->Schedule(callback);
+  scheduler::RequestHandle previous_handle;
+  {
+    MutexLock lock(operation_handles_mutex_);
+    auto it = operation_handles_.find(operation_type);
+    if (it != operation_handles_.end()) {
+      previous_handle = std::move(it->second);
+      it->second = std::move(handle);
+    } else {
+      operation_handles_.emplace(operation_type, std::move(handle));
+    }
+  }
+  if (previous_handle.IsValid()) {
+    previous_handle.Cancel();
   }
 }
 

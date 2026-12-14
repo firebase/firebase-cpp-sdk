@@ -15,7 +15,10 @@
 #include "auth/src/desktop/auth_desktop.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,10 +31,13 @@
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/secure/user_secure_internal.h"
+#include "app/src/secure/user_secure_manager.h"
 #include "app/src/semaphore.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "auth/src/desktop/sign_in_flow.h"
 #include "auth/src/desktop/user_desktop.h"
+#include "auth/src/desktop/user_view.h"
 #include "auth/src/include/firebase/auth.h"
 #include "auth/src/include/firebase/auth/types.h"
 #include "auth/src/include/firebase/auth/user.h"
@@ -260,7 +266,9 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
@@ -1065,6 +1073,359 @@ TEST(UserViewTest, TestMoveUserView) {
   EXPECT_EQ("dangerm", view4.user_data().uid);
   view2 = std::move(view1);
   EXPECT_EQ("mrsspoon", view2.user_data().uid);
+}
+
+namespace {
+
+struct InMemoryUserSecureStorage {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::map<std::string, std::string> entries;
+  int save_count = 0;
+
+  bool WaitForSaveCount(
+      int expected_count,
+      std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout,
+                       [&]() { return save_count >= expected_count; });
+  }
+};
+
+class InMemoryUserSecureInternal : public app::secure::UserSecureInternal {
+ public:
+  explicit InMemoryUserSecureInternal(
+      std::shared_ptr<InMemoryUserSecureStorage> storage)
+      : storage_(std::move(storage)) {}
+
+  std::string LoadUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(storage_->mutex);
+    auto it = storage_->entries.find(app_name);
+    return it != storage_->entries.end() ? it->second : "";
+  }
+
+  void SaveUserData(const std::string& app_name,
+                    const std::string& user_data) override {
+    {
+      std::lock_guard<std::mutex> lock(storage_->mutex);
+      storage_->entries[app_name] = user_data;
+      storage_->save_count++;
+    }
+    storage_->cv.notify_all();
+  }
+
+  void DeleteUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(storage_->mutex);
+    storage_->entries.erase(app_name);
+  }
+
+  void DeleteAllData() override {
+    std::lock_guard<std::mutex> lock(storage_->mutex);
+    storage_->entries.clear();
+  }
+
+ private:
+  std::shared_ptr<InMemoryUserSecureStorage> storage_;
+};
+
+}  // namespace
+
+class AuthDesktopPersistenceTest : public AuthDesktopTest {
+ protected:
+  void SetUp() override {
+    rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+      return flatbuffers::unique_ptr<rest::Transport>(
+          new rest::TransportMock());
+    });
+    storage_ = std::make_shared<InMemoryUserSecureStorage>();
+    CreateAppAndAuth(/*load_from_storage=*/false);
+  }
+
+  void TearDown() override {
+    firebase_auth_.reset();
+    firebase_app_.reset();
+    firebase::testing::cppsdk::ConfigReset();
+  }
+
+  void CreateAppAndAuth(bool load_from_storage) {
+    AppOptions options = testing::MockAppOptions();
+    options.set_app_id("com.firebase.persist.test");
+    options.set_api_key(API_KEY);
+    firebase_app_ = std::unique_ptr<App>(App::Create(options));
+    firebase_auth_ = std::unique_ptr<Auth>(Auth::GetAuth(firebase_app_.get()));
+    ASSERT_NE(nullptr, firebase_auth_);
+    ASSERT_TRUE(WaitOnLoadPersistence(auth_data()));
+
+    AuthData* data = auth_data();
+    auto* auth_impl = static_cast<AuthImpl*>(data->auth_impl);
+    firebase_auth_->RemoveAuthStateListener(auth_impl->user_data_persist.get());
+    UserView::ClearUser(data);
+
+    if (load_from_storage) {
+      MutexLock lock(data->listeners_mutex);
+      data->persistent_cache_load_pending.store(true,
+                                                std::memory_order_release);
+    }
+
+    auth_impl->user_data_persist.reset();
+    auth_impl->user_data_persist = std::make_unique<UserDataPersist>(
+        std::make_unique<app::secure::UserSecureManager>(
+            std::make_unique<InMemoryUserSecureInternal>(storage_)));
+    firebase_auth_->AddAuthStateListener(auth_impl->user_data_persist.get());
+
+    if (load_from_storage) {
+      auth_impl->user_data_persist->LoadUserData(data);
+      ASSERT_TRUE(WaitOnLoadPersistence(data));
+    }
+  }
+
+  // Simulates an app restart without calling SignOut(): destroys the current
+  // Auth and App instances, then creates fresh instances and restores the
+  // persisted user from in-memory secure storage.
+  void RestartAndRestoreFromPersistence() {
+    firebase_auth_.reset();
+    firebase_app_.reset();
+    CreateAppAndAuth(/*load_from_storage=*/true);
+  }
+
+  User SignInAnonymously(const std::string& uid, const std::string& id_token,
+                         const std::string& refresh_token) {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+        "SignupNewUserResponse", std::string("\"idToken\": \"") + id_token +
+                                     "\","
+                                     "\"refreshToken\": \"" +
+                                     refresh_token +
+                                     "\","
+                                     "\"expiresIn\": \"3600\","
+                                     "\"localId\": \"" +
+                                     uid + "\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeSuccessfulResponse(
+        "GetAccountInfoResponse",
+        std::string("\"users\": [{\"localId\": \"") + uid +
+            "\", \"lastLoginAt\": \"1000\", \"createdAt\": \"900\"}]");
+    InitializeConfigWithFakes(fakes);
+
+    AuthResult result = WaitForFuture(firebase_auth_->SignInAnonymously());
+    EXPECT_TRUE(result.user.is_valid());
+    EXPECT_TRUE(result.user.is_anonymous());
+    return result.user;
+  }
+
+  std::shared_ptr<InMemoryUserSecureStorage> storage_;
+};
+
+// Regression test for #1935: linking an email/password credential to an
+// anonymous user keeps the same UID, so it must still persist the upgraded
+// non-anonymous user, provider data, and new tokens across restarts.
+TEST_F(AuthDesktopPersistenceTest,
+       LinkWithEmailCredentialPersistsUpdatedUserAcrossRestart) {
+  User user = SignInAnonymously("anon_uid_email", "anon_id_token_1",
+                                "anon_refresh_token_1");
+  ASSERT_TRUE(storage_->WaitForSaveCount(1));
+
+  FakeSetT fakes;
+  const std::string signup_url =
+      std::string(
+          "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=") +
+      API_KEY;
+  fakes[signup_url] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"linked_email_id_token\","
+                             "\"email\": \"upgraded@example.com\","
+                             "\"refreshToken\": \"linked_email_refresh_token\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"anon_uid_email\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeSuccessfulResponse(
+      "GetAccountInfoResponse",
+      "\"users\": [{"
+      "  \"localId\": \"anon_uid_email\","
+      "  \"email\": \"upgraded@example.com\","
+      "  \"displayName\": \"Upgraded Email User\","
+      "  \"passwordHash\": \"hashed_pw\","
+      "  \"emailVerified\": false,"
+      "  \"lastLoginAt\": \"2000\","
+      "  \"createdAt\": \"900\","
+      "  \"providerUserInfo\": [{"
+      "    \"federatedId\": \"upgraded@example.com\","
+      "    \"email\": \"upgraded@example.com\","
+      "    \"displayName\": \"Upgraded Email User\","
+      "    \"photoUrl\": \"https://example.com/email.png\","
+      "    \"providerId\": \"password\","
+      "    \"phoneNumber\": \"\""
+      "  }]"
+      "}]");
+  InitializeConfigWithFakes(fakes);
+
+  const Credential credential =
+      EmailAuthProvider::GetCredential("upgraded@example.com", "secret123");
+  AuthResult link_result = WaitForFuture(user.LinkWithCredential(credential));
+  ASSERT_FALSE(link_result.user.is_anonymous());
+  ASSERT_TRUE(storage_->WaitForSaveCount(2));
+
+  RestartAndRestoreFromPersistence();
+
+  User restored = firebase_auth_->current_user();
+  ASSERT_TRUE(restored.is_valid());
+  EXPECT_FALSE(restored.is_anonymous());
+  EXPECT_EQ(restored.uid(), "anon_uid_email");
+  EXPECT_EQ(restored.email(), "upgraded@example.com");
+  EXPECT_EQ(restored.display_name(), "Upgraded Email User");
+  ASSERT_EQ(restored.provider_data().size(), 1u);
+  EXPECT_EQ(restored.provider_data()[0].provider_id(), "password");
+  EXPECT_EQ(restored.provider_data()[0].email(), "upgraded@example.com");
+
+  const UserView::Reader reader = UserView::GetReader(auth_data());
+  ASSERT_TRUE(reader.IsValid());
+  EXPECT_EQ(reader->id_token, "linked_email_id_token");
+  EXPECT_EQ(reader->refresh_token, "linked_email_refresh_token");
+}
+
+// Regression test for #1935: linking an OAuth/federated credential to an
+// anonymous user keeps the same UID, so it must still persist the upgraded
+// non-anonymous user, provider data, and new tokens across restarts.
+TEST_F(AuthDesktopPersistenceTest,
+       LinkWithOAuthCredentialPersistsUpdatedUserAcrossRestart) {
+  User user = SignInAnonymously("anon_uid_oauth", "anon_id_token_2",
+                                "anon_refresh_token_2");
+  ASSERT_TRUE(storage_->WaitForSaveCount(1));
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyAssertion")] =
+      FakeSuccessfulResponse("VerifyAssertionResponse",
+                             "\"isNewUser\": false,"
+                             "\"localId\": \"anon_uid_oauth\","
+                             "\"idToken\": \"linked_oauth_id_token\","
+                             "\"providerId\": \"google.com\","
+                             "\"refreshToken\": \"linked_oauth_refresh_token\","
+                             "\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeSuccessfulResponse(
+      "GetAccountInfoResponse",
+      "\"users\": [{"
+      "  \"localId\": \"anon_uid_oauth\","
+      "  \"email\": \"oauth_user@example.com\","
+      "  \"displayName\": \"OAuth Linked User\","
+      "  \"photoUrl\": \"https://example.com/oauth.png\","
+      "  \"emailVerified\": true,"
+      "  \"lastLoginAt\": \"3000\","
+      "  \"createdAt\": \"900\","
+      "  \"providerUserInfo\": [{"
+      "    \"federatedId\": \"google_federated_42\","
+      "    \"email\": \"oauth_user@example.com\","
+      "    \"displayName\": \"OAuth Linked User\","
+      "    \"photoUrl\": \"https://example.com/oauth.png\","
+      "    \"providerId\": \"google.com\","
+      "    \"phoneNumber\": \"\""
+      "  }]"
+      "}]");
+  InitializeConfigWithFakes(fakes);
+
+  const Credential credential =
+      GoogleAuthProvider::GetCredential("fake_google_id_token", "");
+  AuthResult link_result = WaitForFuture(user.LinkWithCredential(credential));
+  ASSERT_FALSE(link_result.user.is_anonymous());
+  ASSERT_TRUE(storage_->WaitForSaveCount(2));
+
+  RestartAndRestoreFromPersistence();
+
+  User restored = firebase_auth_->current_user();
+  ASSERT_TRUE(restored.is_valid());
+  EXPECT_FALSE(restored.is_anonymous());
+  EXPECT_EQ(restored.uid(), "anon_uid_oauth");
+  EXPECT_EQ(restored.email(), "oauth_user@example.com");
+  EXPECT_EQ(restored.display_name(), "OAuth Linked User");
+  EXPECT_EQ(restored.photo_url(), "https://example.com/oauth.png");
+  EXPECT_TRUE(restored.is_email_verified());
+  ASSERT_EQ(restored.provider_data().size(), 1u);
+  EXPECT_EQ(restored.provider_data()[0].provider_id(), "google.com");
+  EXPECT_EQ(restored.provider_data()[0].uid(), "google_federated_42");
+
+  const UserView::Reader reader = UserView::GetReader(auth_data());
+  ASSERT_TRUE(reader.IsValid());
+  EXPECT_EQ(reader->id_token, "linked_oauth_id_token");
+  EXPECT_EQ(reader->refresh_token, "linked_oauth_refresh_token");
+}
+
+// Regression test for #1935: User::Reload() updates profile, verification
+// flags, and provider data in place without changing UID, and must persist the
+// reloaded state across restarts.
+TEST_F(AuthDesktopPersistenceTest, ReloadPersistsUpdatedUserAcrossRestart) {
+  User user = SignInAnonymously("reload_uid", "reload_id_token",
+                                "reload_refresh_token");
+  ASSERT_TRUE(storage_->WaitForSaveCount(1));
+
+  InitializeConfigWithAFake(
+      GetUrlForApi(API_KEY, "getAccountInfo"),
+      FakeSuccessfulResponse(
+          "GetAccountInfoResponse",
+          "\"users\": [{"
+          "  \"localId\": \"reload_uid\","
+          "  \"email\": \"reloaded@example.com\","
+          "  \"displayName\": \"Reloaded Name\","
+          "  \"photoUrl\": \"https://example.com/pic.png\","
+          "  \"passwordHash\": \"reloaded_hash\","
+          "  \"emailVerified\": true,"
+          "  \"lastLoginAt\": \"4000\","
+          "  \"createdAt\": \"900\","
+          "  \"providerUserInfo\": [{"
+          "    \"federatedId\": \"reloaded@example.com\","
+          "    \"email\": \"reloaded@example.com\","
+          "    \"displayName\": \"Reloaded Name\","
+          "    \"photoUrl\": \"https://example.com/pic.png\","
+          "    \"providerId\": \"password\","
+          "    \"phoneNumber\": \"\""
+          "  }]"
+          "}]"));
+
+  WaitForFuture(user.Reload());
+  ASSERT_TRUE(storage_->WaitForSaveCount(2));
+
+  RestartAndRestoreFromPersistence();
+
+  User restored = firebase_auth_->current_user();
+  ASSERT_TRUE(restored.is_valid());
+  EXPECT_FALSE(restored.is_anonymous());
+  EXPECT_EQ(restored.uid(), "reload_uid");
+  EXPECT_EQ(restored.email(), "reloaded@example.com");
+  EXPECT_EQ(restored.display_name(), "Reloaded Name");
+  EXPECT_EQ(restored.photo_url(), "https://example.com/pic.png");
+  EXPECT_TRUE(restored.is_email_verified());
+  ASSERT_EQ(restored.provider_data().size(), 1u);
+  EXPECT_EQ(restored.provider_data()[0].provider_id(), "password");
+}
+
+// Verifies that force-refreshing tokens via EnsureFreshToken persists the
+// updated ID token and rotated refresh token across restarts.
+TEST_F(AuthDesktopPersistenceTest,
+       GetTokenForceRefreshPersistsUpdatedTokensAcrossRestart) {
+  User user = SignInAnonymously("refresh_uid", "initial_id_token",
+                                "initial_refresh_token");
+  ASSERT_TRUE(storage_->WaitForSaveCount(1));
+
+  const std::string token_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+  InitializeConfigWithAFake(
+      token_url,
+      FakeSuccessfulResponse("\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"rotated_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"refresh_uid\","
+                             "\"project_id\": \"53101460582\""));
+
+  const std::string token =
+      WaitForFuture(user.GetToken(/*force_refresh=*/true));
+  EXPECT_EQ(token, "refreshed_id_token");
+  ASSERT_TRUE(storage_->WaitForSaveCount(2));
+
+  RestartAndRestoreFromPersistence();
+
+  const UserView::Reader reader = UserView::GetReader(auth_data());
+  ASSERT_TRUE(reader.IsValid());
+  EXPECT_EQ(reader->uid, "refresh_uid");
+  EXPECT_EQ(reader->id_token, "refreshed_id_token");
+  EXPECT_EQ(reader->refresh_token, "rotated_refresh_token");
 }
 
 }  // namespace auth
