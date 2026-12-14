@@ -125,21 +125,14 @@ IdTokenRefreshListener::~IdTokenRefreshListener() {}
 
 void IdTokenRefreshListener::OnIdTokenChanged(Auth* auth) {
   if (auth->current_user().is_valid()) {
-    {
-      MutexLock lock(mutex_);
-      token_timestamp_ = internal::GetTimestampEpoch();
-    }
+    token_timestamp_.store(internal::GetTimestampEpoch(),
+                           std::memory_order_release);
     ResetTokenRefreshCounter(auth->auth_data_);
   }
 }
 
-uint64_t IdTokenRefreshListener::GetTokenTimestamp() {
-  uint64_t token_timestamp;
-  {
-    MutexLock lock(mutex_);
-    token_timestamp = token_timestamp_;
-  }
-  return token_timestamp;
+uint64_t IdTokenRefreshListener::GetTokenTimestamp() const {
+  return token_timestamp_.load(std::memory_order_acquire);
 }
 
 // This is the static version of GetAuthToken, with a function signature
@@ -308,7 +301,6 @@ void Auth::InitPlatformAuth(AuthData* const auth_data) {
 void Auth::DestroyPlatformAuth(AuthData* const auth_data) {
   FIREBASE_ASSERT_RETURN_VOID(auth_data);
   auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  auth_impl->scheduler_.CancelAllAndShutdownWorkerThread();
   // Unregister from the function registry.
   auth_data->app->function_registry()->UnregisterFunction(
       internal::FnAuthRemoveAuthStateListener);
@@ -327,7 +319,12 @@ void Auth::DestroyPlatformAuth(AuthData* const auth_data) {
 
   DestroyFunctionRegistryListener(auth_data);
 
+  // Stop and join the token refresher thread before shutting down the
+  // scheduler so any in-flight GetTokenInternal() future can still complete
+  // and unblock the refresh thread.
   DestroyTokenRefresher(auth_data);
+
+  auth_impl->scheduler_.CancelAllAndShutdownWorkerThread();
 
   DestroyUserDataPersist(auth_data);
 
@@ -657,17 +654,21 @@ void LoadFinishTriggerListeners(AuthData* auth_data) {
 void IdTokenRefreshThread::WakeThread() { wakeup_sem_.Post(); }
 
 IdTokenRefreshThread::IdTokenRefreshThread()
-    : ref_count_(0), is_shutting_down_(false), wakeup_sem_(0) {}
+    : ref_count_(0), is_shutting_down_(false), wakeup_sem_(0), auth(nullptr) {}
 
 // Called once, at startup.
 // Should only be used by the Auth object, on construction.
 void IdTokenRefreshThread::Initialize(AuthData* auth_data) {
-  MutexLock lock(ref_count_mutex_);
-  set_is_shutting_down(false);
   auth = auth_data->auth;
   IdTokenListener* listener = &token_refresh_listener_;
   auth->AddIdTokenListener(listener);
-  ref_count_ = 0;
+  {
+    MutexLock lock(ref_count_mutex_);
+    is_shutting_down_ = false;
+    // AddIdTokenListener() increments ref_count_ via EnableTokenAutoRefresh();
+    // reset to 0 so the internal listener alone does not trigger refreshes.
+    ref_count_ = 0;
+  }
 
   thread_ = firebase::Thread(
       [](IdTokenRefreshThread* refresh_thread) {
@@ -675,25 +676,48 @@ void IdTokenRefreshThread::Initialize(AuthData* auth_data) {
         ExponentialBackoff backoff;
 
         while (!refresh_thread->is_shutting_down()) {
-          // Note:  Make sure to always make future_impl.mutex the innermost
-          // lock, to prevent deadlocks!
-          refresh_thread->ref_count_mutex_.Acquire();
-          auth->auth_data_->future_impl.mutex().Acquire();
-          if (auth->auth_data_->user_impl && refresh_thread->ref_count_ > 0) {
-            // The internal identifier kInternalFn_GetTokenForRefresher,
-            // ensures that we won't mess with the LastResult for the
-            // user-facing one.
+          bool auto_refresh_enabled = false;
+          {
+            MutexLock lock(refresh_thread->ref_count_mutex_);
+            auto_refresh_enabled = !refresh_thread->is_shutting_down_ &&
+                                   refresh_thread->ref_count_ > 0;
+          }
 
-            uint64_t ms_since_last_refresh =
-                internal::GetTimestampEpoch() -
+          bool has_user = false;
+          if (auto_refresh_enabled) {
+            // Never hold future_impl.mutex() while acquiring another lock or
+            // calling into User::GetTokenInternal().
+            MutexLock lock(auth->auth_data_->future_impl.mutex());
+            has_user = (auth->auth_data_->user_impl != nullptr);
+          }
+
+          if (auto_refresh_enabled && has_user) {
+            const uint64_t token_timestamp =
                 refresh_thread->token_refresh_listener_.GetTokenTimestamp();
+            const uint64_t now = internal::GetTimestampEpoch();
+            const uint64_t ms_since_last_refresh =
+                (now > token_timestamp) ? (now - token_timestamp) : 0;
 
             if (ms_since_last_refresh >= kMsPerTokenRefresh) {
-              Future<std::string> future =
-                  refresh_thread->auth->auth_data_->current_user
-                      .GetTokenInternal(true, kInternalFn_GetTokenForRefresher);
-              auth->auth_data_->future_impl.mutex().Release();
-              refresh_thread->ref_count_mutex_.Release();
+              // Synchronize with Auth::DeleteInternal() so we never schedule a
+              // refresh onto a shutting-down Auth or terminated scheduler.
+              Future<std::string> future;
+              {
+                MutexLock destructing_lock(auth->auth_data_->destructing_mutex);
+                if (auth->auth_data_->destructing ||
+                    refresh_thread->is_shutting_down()) {
+                  break;
+                }
+                // The internal identifier kInternalFn_GetTokenForRefresher
+                // ensures that we won't mess with the LastResult for the
+                // user-facing one.
+                future = auth->auth_data_->current_user.GetTokenInternal(
+                    true, kInternalFn_GetTokenForRefresher);
+              }
+              if (future.status() == kFutureStatusInvalid) {
+                // User signed out concurrently before GetTokenInternal() ran.
+                continue;
+              }
 
               Semaphore future_sem(0);
               future.OnCompletion(
@@ -720,9 +744,6 @@ void IdTokenRefreshThread::Initialize(AuthData* auth_data) {
                 // Refresh succeeded! Reset backoff to minimum interval.
                 backoff.Reset();
               }
-            } else {
-              auth->auth_data_->future_impl.mutex().Release();
-              refresh_thread->ref_count_mutex_.Release();
             }
 
             // Now that we've got a token, wait until it needs to be refreshed.
@@ -732,23 +753,26 @@ void IdTokenRefreshThread::Initialize(AuthData* auth_data) {
                 if (refresh_thread->ref_count_ <= 0) break;
               }
 
-              ms_since_last_refresh =
-                  internal::GetTimestampEpoch() -
+              const uint64_t latest_token_timestamp =
                   refresh_thread->token_refresh_listener_.GetTokenTimestamp();
+              const uint64_t current_time = internal::GetTimestampEpoch();
+              const uint64_t elapsed_ms =
+                  (current_time > latest_token_timestamp)
+                      ? (current_time - latest_token_timestamp)
+                      : 0;
+              if (elapsed_ms >= kMsPerTokenRefresh) {
+                break;
+              }
 
               // If the timed-wait returns true, then it means we were
               // interrupted early - either it's time to shut down, or we
               // got a new token and should restart the clock.
               if (!refresh_thread->wakeup_sem_.TimedWait(
-                      kMsPerTokenRefresh - ms_since_last_refresh)) {
+                      static_cast<int>(kMsPerTokenRefresh - elapsed_ms))) {
                 break;
               }
             }
-
           } else {
-            auth->auth_data_->future_impl.mutex().Release();
-            refresh_thread->ref_count_mutex_.Release();
-
             // No user, so we just wait for something to wake up the thread.
             if (!refresh_thread->is_shutting_down()) {
               refresh_thread->wakeup_sem_.Wait();

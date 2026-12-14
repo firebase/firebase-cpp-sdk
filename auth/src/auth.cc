@@ -137,19 +137,26 @@ Auth::Auth(App* app, void* auth_impl) : auth_data_(new AuthData) {
 }
 
 void Auth::DeleteInternal() {
-  MutexLock lock(*g_auths_mutex);
-
-  if (!auth_data_) return;
-
+  AuthData* auth_data = nullptr;
   {
-    MutexLock destructing_lock(auth_data_->destructing_mutex);
-    auth_data_->destructing = true;
+    MutexLock lock(*g_auths_mutex);
+    if (!auth_data_) return;
+    auth_data = auth_data_;
+    {
+      MutexLock destructing_lock(auth_data->destructing_mutex);
+      auth_data->destructing = true;
+    }
   }
 
   // Make sure we don't have any pending futures in flight before we disappear.
-  while (!auth_data_->future_impl.IsSafeToDelete()) {
+  // Release *g_auths_mutex while waiting because in-flight desktop RPCs (such
+  // as AuthRequest::GetUrl()) acquire *g_auths_mutex via Auth::GetAuth().
+  while (!auth_data->future_impl.IsSafeToDelete()) {
     internal::Sleep(100);
   }
+
+  MutexLock lock(*g_auths_mutex);
+  if (!auth_data_) return;
 
   CleanupNotifier* notifier = CleanupNotifier::FindByOwner(auth_data_->app);
   assert(notifier);

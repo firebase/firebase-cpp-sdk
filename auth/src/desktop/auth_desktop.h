@@ -16,6 +16,7 @@
 #define FIREBASE_AUTH_SRC_DESKTOP_AUTH_DESKTOP_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,20 +37,17 @@ namespace auth {
 
 // Token listener used by the IdTokenRefreshThread object. Listens for ID token
 // changes and records the timestamp of the last refresh so the thread knows
-// when to schedule the next refresh. All functions are thread-safe and locked
-// with the mutex.
+// when to schedule the next refresh. All functions are thread-safe.
 class IdTokenRefreshListener : public IdTokenListener {
  public:
   IdTokenRefreshListener();
-  ~IdTokenRefreshListener();
+  ~IdTokenRefreshListener() override;
 
   void OnIdTokenChanged(Auth* auth) override;
-  uint64_t GetTokenTimestamp();
+  uint64_t GetTokenTimestamp() const;
 
  private:
-  // Guards all members of this class.
-  Mutex mutex_;
-  uint64_t token_timestamp_;
+  std::atomic<uint64_t> token_timestamp_;
 };
 
 // This class handles the full lifecycle of the token refresh thread.  It

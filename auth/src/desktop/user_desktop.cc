@@ -678,9 +678,7 @@ Future<std::string> User::GetTokenInternal(const bool force_refresh,
       });
 
   if (!is_user_logged_in) {
-    auto future = promise.future();
-    future.Release();
-    return future;
+    return promise.InvalidateLastResult();
   }
   if (current_token.IsValid()) {
     promise.CompleteWithResult(current_token.token());

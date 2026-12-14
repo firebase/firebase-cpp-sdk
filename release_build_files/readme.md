@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed a deadlock in `IdTokenRefreshThread` by making the
+      refresh listener's token timestamp atomic and releasing
+      `future_impl.mutex()` before acquiring other locks or starting token
+      refreshes.
+      ([#1445](https://github.com/firebase/firebase-cpp-sdk/issues/1445))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

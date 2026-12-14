@@ -260,7 +260,9 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
@@ -381,6 +383,222 @@ TEST_F(AuthDesktopTest, SignOutDoesNotDeadlockWithConcurrentCurrentUser) {
   EXPECT_EQ(probe.notifications.load(std::memory_order_relaxed), 1);
   EXPECT_FALSE(worker_saw_valid_user);
   EXPECT_FALSE(firebase_auth_->current_user().is_valid());
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1445:
+// Concurrent IdTokenRefreshListener::OnIdTokenChanged(), GetTokenTimestamp(),
+// and IdTokenRefreshThread ticks must not deadlock on future_impl.mutex(),
+// ref_count_mutex_, or any listener mutex.
+TEST_F(AuthDesktopTest, IdTokenRefreshThreadDoesNotDeadlockWithTokenChanges) {
+  ASSERT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+
+  const auto securetoken_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+  InitializeConfigWithAFake(
+      securetoken_url,
+      FakeSuccessfulResponse("\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"refreshed_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"persist_id\","
+                             "\"project_id\": \"53101460582\""));
+
+  SetupAuthDataForPersist(auth_data());
+  ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+
+  // Phase 1: deterministically exercise IdTokenRefreshThread's unlocked
+  // GetTokenInternal() path while token_timestamp_ is still 0 (expired) and
+  // verify that a real refresh updates the current user's ID token.
+  struct RefreshObserver : public IdTokenListener {
+    Semaphore refreshed{0};
+    std::atomic<bool> observed{false};
+
+    void OnIdTokenChanged(Auth* auth) override {
+      std::string token;
+      if (auth &&
+          auth->app().function_registry()->CallFunction(
+              ::firebase::internal::FnAuthGetCurrentToken, &auth->app(),
+              /*args=*/nullptr, &token) &&
+          token == "refreshed_id_token") {
+        if (!observed.exchange(true, std::memory_order_acq_rel)) {
+          refreshed.Post();
+        }
+      }
+    }
+  };
+
+  RefreshObserver refresh_observer;
+  firebase_auth_->AddIdTokenListener(&refresh_observer);
+  ResetTokenRefreshCounter(auth_data());
+  refresh_observer.refreshed.Wait();
+  firebase_auth_->RemoveIdTokenListener(&refresh_observer);
+
+  while (auth_data()
+             ->future_impl.LastResult(kInternalFn_GetTokenForRefresher)
+             .status() == kFutureStatusPending) {
+    firebase::internal::Sleep(1);
+  }
+
+  std::string refreshed_token;
+  ASSERT_TRUE(firebase_app_->function_registry()->CallFunction(
+      ::firebase::internal::FnAuthGetCurrentToken, firebase_app_.get(),
+      /*args=*/nullptr, &refreshed_token));
+  EXPECT_EQ(refreshed_token, "refreshed_id_token");
+
+  // Phase 2: stress concurrent token notifications, refresh-thread lock
+  // cycles, and direct GetTokenTimestamp()/OnIdTokenChanged() contention.
+  // Keep total wakeup_sem_ posts well below macOS SEM_VALUE_MAX (32767).
+  constexpr int kIterations = 200;
+  IdTokenRefreshListener standalone_listener;
+  std::atomic<bool> start{false};
+
+  // Thread 1: repeatedly triggers NotifyIdTokenListeners() ->
+  // IdTokenRefreshListener::OnIdTokenChanged() -> WakeThread().
+  std::thread notify_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kIterations; ++i) {
+      NotifyIdTokenListeners(auth_data());
+    }
+  });
+
+  // Thread 2: toggles auto-refresh ref count and wakes IdTokenRefreshThread so
+  // it repeatedly cycles through ref_count_mutex_, future_impl.mutex(), and
+  // GetTokenTimestamp().
+  std::thread refresh_toggle_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kIterations; ++i) {
+      DisableTokenAutoRefresh(auth_data());
+      ResetTokenRefreshCounter(auth_data());
+      EnableTokenAutoRefresh(auth_data());
+    }
+  });
+
+  // Thread 3: calls GetTokenTimestamp() while holding future_impl.mutex() to
+  // directly stress the historical AB-BA lock order against OnIdTokenChanged().
+  std::thread timestamp_reader_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kIterations; ++i) {
+      MutexLock lock(auth_data()->future_impl.mutex());
+      (void)standalone_listener.GetTokenTimestamp();
+    }
+  });
+
+  // Thread 4: concurrently drives OnIdTokenChanged() on standalone_listener.
+  std::thread listener_writer_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kIterations; ++i) {
+      standalone_listener.OnIdTokenChanged(firebase_auth_.get());
+    }
+  });
+
+  start.store(true, std::memory_order_release);
+
+  notify_thread.join();
+  refresh_toggle_thread.join();
+  timestamp_reader_thread.join();
+  listener_writer_thread.join();
+
+  // Drain any in-flight internal refresh future before TearDown() calls
+  // id_token_listener.VerifyAndReset().
+  while (auth_data()
+             ->future_impl.LastResult(kInternalFn_GetTokenForRefresher)
+             .status() == kFutureStatusPending) {
+    firebase::internal::Sleep(1);
+  }
+
+  EXPECT_GT(standalone_listener.GetTokenTimestamp(), 0U);
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1445:
+// Concurrent Auth::SignOut() during GetTokenInternal() / IdTokenRefreshThread
+// ticks must neither hang in future_sem.Wait() nor leak a pending Future in
+// last_results_, and ~Auth() must tear down cleanly while IdTokenRefreshThread
+// is actively waking up to refresh an expired token.
+TEST_F(AuthDesktopTest,
+       IdTokenRefreshThreadHandlesConcurrentSignOutAndDestruction) {
+  ASSERT_FALSE(auth_data()->persistent_cache_load_pending.load(
+      std::memory_order_acquire));
+
+  const auto securetoken_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+  InitializeConfigWithAFake(
+      securetoken_url,
+      FakeSuccessfulResponse("\"access_token\": \"refreshed_access_token\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"refreshed_refresh_token\","
+                             "\"id_token\": \"refreshed_id_token\","
+                             "\"user_id\": \"persist_id\","
+                             "\"project_id\": \"53101460582\""));
+
+  // Remove fixture counters so background refreshes cannot race TearDown().
+  firebase_auth_->RemoveIdTokenListener(&id_token_listener);
+  firebase_auth_->RemoveAuthStateListener(&auth_state_listener);
+  EnableTokenAutoRefresh(auth_data());
+
+  // Phase 1: race User::GetToken(true) and IdTokenRefreshThread wakeups
+  // against Auth::SignOut().
+  constexpr int kRounds = 50;
+  std::atomic<bool> start{false};
+  std::thread refresh_driver([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kRounds; ++i) {
+      SetupAuthDataForPersist(auth_data());
+      ResetTokenRefreshCounter(auth_data());
+      User user = firebase_auth_->current_user();
+      if (user.is_valid()) {
+        (void)user.GetToken(true);
+      }
+      std::this_thread::yield();
+    }
+  });
+  std::thread signout_driver([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kRounds; ++i) {
+      firebase_auth_->SignOut();
+      std::this_thread::yield();
+    }
+  });
+
+  start.store(true, std::memory_order_release);
+  refresh_driver.join();
+  signout_driver.join();
+
+  // Destroying Auth here proves no pending Future leaked into last_results_
+  // (which would hang Auth::DeleteInternal()'s IsSafeToDelete() loop) and that
+  // DestroyTokenRefresher() joins cleanly while auto-refresh is enabled.
+  firebase_auth_.reset();
+
+  // Phase 2: create a fresh Auth (token_timestamp_ == 0), install a user,
+  // enable auto-refresh, wake IdTokenRefreshThread to trigger
+  // GetTokenInternal(), and immediately destroy Auth to verify there is no
+  // shutdown deadlock with scheduler_ teardown.
+  firebase_auth_.reset(Auth::GetAuth(firebase_app_.get()));
+  ASSERT_NE(nullptr, firebase_auth_);
+  WaitOnLoadPersistence(auth_data());
+  SetupAuthDataForPersist(auth_data());
+  EnableTokenAutoRefresh(auth_data());
+  ResetTokenRefreshCounter(auth_data());
+  firebase_auth_.reset();
+
+  // Recreate Auth so TearDown() has a valid instance.
+  firebase_auth_.reset(Auth::GetAuth(firebase_app_.get()));
+  ASSERT_NE(nullptr, firebase_auth_);
+  WaitOnLoadPersistence(auth_data());
 }
 
 // Verifies FnAuthGetCurrentToken returns the persisted user's ID token even
