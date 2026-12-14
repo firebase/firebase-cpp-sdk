@@ -36,7 +36,9 @@ build_flatbuffers("${flatbuffer_schemas}"
 # Common source files used by all platforms
 set(common_SRCS
     src/common.cc
-    src/listener.cc)
+    src/listener.cc
+    src/message_deduplicator.cc
+    src/message_deduplicator.h)
 
 # Source files used by the Android implementation.
 set(android_SRCS

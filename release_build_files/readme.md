@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Messaging (iOS): Fixed duplicate `Listener::OnMessage()` callbacks for
+      silent (`content_available: true`) and overlapping remote notification
+      deliveries. (#716)
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

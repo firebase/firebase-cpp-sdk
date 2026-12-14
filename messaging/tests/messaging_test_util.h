@@ -17,6 +17,10 @@
 #ifndef FIREBASE_MESSAGING_TESTS_MESSAGING_TEST_UTIL_H_
 #define FIREBASE_MESSAGING_TESTS_MESSAGING_TEST_UTIL_H_
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif  // defined(__APPLE__)
+
 namespace firebase {
 namespace messaging {
 
@@ -50,6 +54,28 @@ void OnMessageReceived(const Message& message);
 void OnMessageSent(const char* message_id);
 
 void OnMessageSentError(const char* message_id, const char* error);
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+enum class IosApplicationState {
+  kActive,
+  kInactive,
+  kBackground,
+};
+
+// Simulates UIKit invoking
+// application:didReceiveRemoteNotification:fetchCompletionHandler: on a
+// hooked AppDelegate whose completion-handler implementation forwards to
+// application:didReceiveRemoteNotification:.
+void OnMessageReceivedViaForwardingFetchHandler(
+    const Message& message, IosApplicationState application_state);
+
+#if TARGET_OS_IOS
+// Simulates UIKit invoking
+// userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:
+// when the user taps a notification.
+void OnNotificationResponseReceived(const Message& message);
+#endif  // TARGET_OS_IOS
+#endif  // defined(__APPLE__) && TARGET_OS_IPHONE
 
 }  // namespace messaging
 }  // namespace firebase

@@ -49,6 +49,13 @@ if(ANDROID OR IOS)
             gmock
     )
 
+    if(IOS)
+        target_compile_options(firebase_messaging_test_util
+            PRIVATE
+                "-fobjc-arc"
+        )
+    endif()
+
     firebase_cpp_cc_test(
         firebase_messaging_test
     SOURCES
@@ -76,6 +83,14 @@ if(ANDROID OR IOS)
     )
 
 endif()
+
+firebase_cpp_cc_test(
+  firebase_messaging_message_deduplicator_test
+  SOURCES
+    message_deduplicator_test.cc
+  DEPENDS
+    firebase_messaging
+)
 
 firebase_cpp_cc_test(
   firebase_messaging_static_destruction_test

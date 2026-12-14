@@ -357,6 +357,93 @@ TEST_F(MessagingTest, TestNotificationReceived) {
 #endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP)
 }
 
+#if TARGET_OS_IPHONE
+TEST_F(MessagingTest, TestDuplicateMessageWithSameIdIgnored) {
+  Message send_message;
+  send_message.from = "my_from";
+  send_message.message_id = "duplicate_id";
+  send_message.data["my_key"] = "my_value";
+  OnMessageReceived(send_message);
+  OnMessageReceived(send_message);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq("duplicate_id"));
+}
+
+TEST_F(MessagingTest, TestEmptyMessageIdNotDeduplicated) {
+  Message send_message;
+  send_message.from = "my_from";
+  send_message.data["my_key"] = "my_value";
+  OnMessageReceived(send_message);
+  OnMessageReceived(send_message);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+}
+
+TEST_F(MessagingTest, TestForwardingAppDelegateDeliversOnce) {
+  Message send_message;
+  send_message.from = "my_from";
+  send_message.message_id = "forwarding_id";
+  send_message.data["my_key"] = "my_value";
+  OnMessageReceivedViaForwardingFetchHandler(send_message,
+                                             IosApplicationState::kActive);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq("forwarding_id"));
+  EXPECT_FALSE(listener_.GetMessage().notification_opened);
+}
+
+TEST_F(MessagingTest, TestForwardingAppDelegateDeliversEmptyMessageIdOnce) {
+  Message send_message;
+  send_message.from = "my_from";
+  send_message.data["my_key"] = "my_value";
+  // Empty message IDs bypass MessageDeduplicator, so a single callback proves
+  // HookAppDelegateMethods did not hook both fetchCompletionHandler: and
+  // didReceiveRemoteNotification: on the forwarding AppDelegate.
+  OnMessageReceivedViaForwardingFetchHandler(send_message,
+                                             IosApplicationState::kBackground);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq(""));
+  EXPECT_FALSE(listener_.GetMessage().notification_opened);
+}
+
+#if TARGET_OS_IOS
+TEST_F(MessagingTest, TestBackgroundDeliveryFollowedByNotificationTapUpgrade) {
+  Message send_message;
+  send_message.from = "my_from";
+  send_message.message_id = "bg_then_tap_id";
+  send_message.data["my_key"] = "my_value";
+  send_message.notification = new Notification;
+  send_message.notification->title = "my_title";
+  send_message.notification->body = "my_body";
+
+  // Background delivery is not a user tap and must not lock out later taps.
+  OnMessageReceivedViaForwardingFetchHandler(send_message,
+                                             IosApplicationState::kBackground);
+  // Duplicate background delivery for the same message ID is suppressed.
+  OnMessageReceivedViaForwardingFetchHandler(send_message,
+                                             IosApplicationState::kBackground);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq("bg_then_tap_id"));
+  EXPECT_FALSE(listener_.GetMessage().notification_opened);
+
+  // User later taps the notification in Notification Center.
+  OnNotificationResponseReceived(send_message);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq("bg_then_tap_id"));
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+
+  // Duplicate tap callback for the same message ID is suppressed.
+  OnNotificationResponseReceived(send_message);
+  SleepMessagingTest(1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 2);
+}
+#endif  // TARGET_OS_IOS
+#endif  // TARGET_OS_IPHONE
+
 #if defined(FIREBASE_ANDROID_FOR_DESKTOP)
 
 TEST_F(MessagingTest, TestOnDeletedMessages) {

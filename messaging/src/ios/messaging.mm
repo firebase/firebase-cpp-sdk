@@ -25,6 +25,7 @@
 #include <memory.h>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "app/src/assert.h"
 #include "app/src/include/firebase/app.h"
@@ -35,6 +36,7 @@
 #include "app/src/no_destructor.h"
 #include "app/src/util_ios.h"
 #include "messaging/src/common.h"
+#include "messaging/src/message_deduplicator.h"
 
 #import "FIRMessaging.h"
 
@@ -117,7 +119,8 @@ static NSString *const kLink = @"gcm.n.link";
 static NSString *const kAlert = @"alert";
 
 static void HookAppDelegateMethods(Class clazz);
-static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info);
+static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info,
+                                                 bool notification_opened);
 
 // Global reference to the Firebase App.
 static const ::firebase::App *g_app = nullptr;
@@ -127,12 +130,16 @@ static id<UNUserNotificationCenterDelegate> g_user_delegate = nil;
 // Caches the notification used to launch the application.  This is delivered when the API is
 // initialized.
 static NSDictionary *g_launch_notification;
-
-static bool g_message_notification_opened = false;
+static bool g_launch_notification_opened = false;
 
 static SafeFutureHandle<void>& PermissionPromptFutureHandle() {
   static NoDestructor<SafeFutureHandle<void>> handle;
   return *handle;
+}
+
+static internal::MessageDeduplicator& DeliveredMessageDeduplicator() {
+  static NoDestructor<internal::MessageDeduplicator> deduplicator;
+  return *deduplicator;
 }
 
 static void RetrieveRegistrationToken();
@@ -168,6 +175,7 @@ InitResult Initialize(
   }
   FutureData::Create();
   g_messaging_options = options;
+  DeliveredMessageDeduplicator().Clear();
   SetListenerIfNotNull(listener);
   internal::RegisterTerminateOnDefaultAppDestroy();
   return kInitResultSuccess;
@@ -253,8 +261,9 @@ Future<void> RequestPermission() {
 
     // Notify the application of the launch notification.
     if (g_launch_notification != nil) {
-      NotifyApplicationAndServiceOfMessage(g_launch_notification);
+      NotifyApplicationAndServiceOfMessage(g_launch_notification, g_launch_notification_opened);
       g_launch_notification = nil;
+      g_launch_notification_opened = false;
     }
   });
   return MakeFuture(api, PermissionPromptFutureHandle());
@@ -294,6 +303,7 @@ void Terminate() {
     g_delegate.cachedRegistrationId = nil;
   }
   SetListener(nullptr);
+  DeliveredMessageDeduplicator().Clear();
   g_app = nullptr;
 }
 
@@ -489,7 +499,17 @@ static void NSDictionaryToStringMap(const NSDictionary *dictionary,
 }
 
 // Notify the application of the message and the service.
-static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
+static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info,
+                                                 bool notification_opened) {
+  if (!HasListener()) {
+    return;
+  }
+  std::string message_id = NSDictionaryGetString(user_info, kMessageID);
+  if (!DeliveredMessageDeduplicator().ShouldDeliver(message_id, notification_opened)) {
+    LogDebug("FCM: Ignoring duplicate message with ID %s", message_id.c_str());
+    return;
+  }
+
   Message message;
   Notification notification;
 
@@ -516,7 +536,7 @@ static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
   message.from = NSDictionaryGetString(user_info, kFrom);
   message.to = NSDictionaryGetString(user_info, kTo);
   message.collapse_key = NSDictionaryGetString(user_info, kCollapseKey);
-  message.message_id = NSDictionaryGetString(user_info, kMessageID);
+  message.message_id = std::move(message_id);
   message.message_type = NSDictionaryGetString(user_info, kMessageType);
   message.priority = NSDictionaryGetString(user_info, kPriority);
   message.time_to_live = NSDictionaryGetInteger(user_info, kTimeToLive);
@@ -524,14 +544,11 @@ static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
   message.error_description = NSDictionaryGetString(user_info, kErrorDescription);
   NSDictionaryToStringMap(user_info, &message.data);
   message.raw_data = NSDictionaryGetByteVector(user_info, kRawData);
-  message.notification_opened = g_message_notification_opened;
+  message.notification_opened = notification_opened;
   message.link = NSDictionaryGetString(user_info, kLink);
-  g_message_notification_opened = false;
   // TODO(smiles): Do we need to handle binary / raw payloads?
-  if (HasListener()) {
-    NotifyListenerOnMessage(message);
-    [[FIRMessaging messaging] appDidReceiveMessage:user_info];
-  }
+  NotifyListenerOnMessage(message);
+  [[FIRMessaging messaging] appDidReceiveMessage:user_info];
   message.notification = nullptr;
 }
 
@@ -552,12 +569,13 @@ static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL sel
     [user_notification_center setDelegate:(id<UNUserNotificationCenterDelegate>)application];
   }
 
-  g_message_notification_opened = false;
   #if FIREBASE_PLATFORM_IOS
   // If the app was launched with a notification, cache it until we're connected.
   g_launch_notification =
       [launch_options objectForKey:UIApplicationLaunchOptionsRemoteNotificationKey];
-  g_message_notification_opened = g_launch_notification != nil;
+  g_launch_notification_opened =
+      (g_launch_notification != nil &&
+       application.applicationState != UIApplicationStateBackground);
   #endif // FIREBASE_PLATFORM_IOS
 
   IMP app_delegate_application_did_finish_launching_with_options =
@@ -588,8 +606,7 @@ static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL sel
 static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL selector_value,
                                                                UIApplication *application,
                                                                NSDictionary *user_info) {
-  g_message_notification_opened = (application.applicationState == UIApplicationStateInactive ||
-                                   application.applicationState == UIApplicationStateBackground);
+  const bool notification_opened = (application.applicationState == UIApplicationStateInactive);
 #if !defined(NDEBUG)
   LogInfo("FCM: Received notification (no handler): %s", [user_info description].UTF8String);
 #else
@@ -597,7 +614,7 @@ static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL sele
 #endif
 
   if (MessagingIsInitialized()) {
-    NotifyApplicationAndServiceOfMessage(user_info);
+    NotifyApplicationAndServiceOfMessage(user_info, notification_opened);
   }
   IMP app_delegate_application_did_receive_remote_notification =
       SwizzledMethodCache().GetMethodForObject(
@@ -623,15 +640,14 @@ static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL sele
 static void AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHandler(
     id self, SEL selector_value, UIApplication *application, NSDictionary *user_info,
     util::UIBackgroundFetchResultFunction handler) {
-  g_message_notification_opened = (application.applicationState == UIApplicationStateInactive ||
-                                   application.applicationState == UIApplicationStateBackground);
+  const bool notification_opened = (application.applicationState == UIApplicationStateInactive);
 #if !defined(NDEBUG)
   LogInfo("FCM: Received notification (using handler): %s", [user_info description].UTF8String);
 #else
   LogInfo("FCM: Received notification (using handler)");
 #endif
   if (MessagingIsInitialized()) {
-    NotifyApplicationAndServiceOfMessage(user_info);
+    NotifyApplicationAndServiceOfMessage(user_info, notification_opened);
   }
   IMP app_delegate_application_did_receive_remote_notification_fetch_completion_handler =
       SwizzledMethodCache().GetMethodForObject(
@@ -675,7 +691,7 @@ static void AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHan
 //   Captures any errors that occur if remote notification registration fails.
 // * application:didReceiveRemoteNotification:
 //   Intercepts a notification (message).
-//   NOTE: This should never be called since we've implemented the fetchCompletionHandler variant.
+//   Only hooked when the AppDelegate does not implement the fetchCompletionHandler variant.
 // * application:didReceiveRemoteNotification:fetchCompletionHandler:
 //   Intercepts a notification (message), provides a completion handler which is called when the
 //   notification payload has been downloaded.
@@ -699,16 +715,21 @@ static void HookAppDelegateMethods(Class clazz) {
       clazz, @selector(application:didFailToRegisterForRemoteNotificationsWithError:),
       (IMP)AppDelegateApplicationDidFailToRegisterForRemoteNotificationsWithError,
       method_encoding_class);
-  method_cache.ReplaceOrAddMethod(
-      clazz, @selector(application:didReceiveRemoteNotification:),
-      (IMP)AppDelegateApplicationDidReceiveRemoteNotification, method_encoding_class);
-  // application:didReceiveRemoteNotification:fetchCompletionHandler: is called in preference to
-  // application:didReceiveRemoteNotification: so if the UIApplicationDelegate does not implement
-  // application:didReceiveRemoteNotification:fetchCompletionHandler: do not hook it.
-  method_cache.ReplaceMethod(
-      clazz, @selector(application:didReceiveRemoteNotification:fetchCompletionHandler:),
-      (IMP)AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHandler,
-      method_encoding_class);
+  SEL fetch_completion_selector =
+      @selector(application:didReceiveRemoteNotification:fetchCompletionHandler:);
+  if (class_getInstanceMethod(clazz, fetch_completion_selector)) {
+    // UIKit calls application:didReceiveRemoteNotification:fetchCompletionHandler: in preference
+    // to application:didReceiveRemoteNotification:. Only hook the completion-handler variant so
+    // an AppDelegate that forwards between the two does not deliver the same message twice.
+    method_cache.ReplaceMethod(
+        clazz, fetch_completion_selector,
+        (IMP)AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHandler,
+        method_encoding_class);
+  } else {
+    method_cache.ReplaceOrAddMethod(
+        clazz, @selector(application:didReceiveRemoteNotification:),
+        (IMP)AppDelegateApplicationDidReceiveRemoteNotification, method_encoding_class);
+  }
 }
 
 static const char kErrorMessageNoRegistrationToken[] =
@@ -950,8 +971,7 @@ extern "C" void FirebaseMessagingHookAppDelegate(Class app_delegate) {
 #if !defined(NDEBUG)
     ::firebase::LogInfo("FCM: userInfo: %s.", userInfo.description.UTF8String);
 #endif
-    ::firebase::messaging::g_message_notification_opened = false;
-    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
+    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo, false);
     id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
     [user_delegate userNotificationCenter:notificationCenter
                   willPresentNotification:notification
@@ -967,8 +987,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 #if !defined(NDEBUG)
     ::firebase::LogInfo("FCM: userInfo: %s.", userInfo.description.UTF8String);
 #endif
-    ::firebase::messaging::g_message_notification_opened = true;
-    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
+    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo, true);
   }
   id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
   [user_delegate userNotificationCenter:notificationCenter
