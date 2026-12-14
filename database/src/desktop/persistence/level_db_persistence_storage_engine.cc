@@ -301,16 +301,16 @@ bool LevelDbPersistenceStorageEngine::Initialize(
     const std::string& level_db_path) {
   Options options;
   options.create_if_missing = true;
-  DB* database;
+  DB* database = nullptr;
   Status status = DB::Open(options, level_db_path, &database);
   if (!status.ok()) {
     logger_->LogError(
         "Failed to initialize persistence storage engine at path %s: %s",
         level_db_path.c_str(), status.ToString().c_str());
-    assert(false);
+    return false;
   }
   database_.reset(database);
-  return status.ok();
+  return true;
 }
 
 LevelDbPersistenceStorageEngine::~LevelDbPersistenceStorageEngine() {}

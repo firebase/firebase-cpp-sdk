@@ -17,6 +17,7 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "app/src/callback.h"
@@ -445,8 +446,63 @@ void Repo::AckWriteAndRerunTransactions(WriteId write_id, const Path& path,
   PostEvents(events);
 }
 
+// Replaces characters that are invalid in a single filesystem path component
+// across desktop platforms (for example, ':' in host:port emulator URLs or '?'
+// on Windows NTFS) while leaving standard Firebase hostnames unchanged.
+static std::string SanitizePathComponent(std::string_view input) {
+  std::string sanitized(input);
+  for (char& ch : sanitized) {
+    unsigned char uch = static_cast<unsigned char>(ch);
+    if (uch < 0x20 || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+        ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+      ch = '_';
+    }
+  }
+  return sanitized;
+}
+
 static std::unique_ptr<PersistenceManagerInterface> CreatePersistenceManager(
-    const char* app_data_path, LoggerBase* logger) {
+    const char* package_name, std::string_view url, LoggerBase* logger) {
+  if (!package_name || package_name[0] == '\0') {
+    logger->LogError("Could not initialize persistence: No package_name.");
+    return nullptr;
+  }
+
+  if (url.empty()) {
+    logger->LogError("Could not initialize persistence: No database url.");
+    return nullptr;
+  }
+
+  // Skip past the https:// or http:// scheme prefix.
+  constexpr std::string_view kSchemeSeparator = "//";
+  auto scheme_pos = url.find(kSchemeSeparator);
+  std::string_view raw_domain =
+      (scheme_pos != std::string_view::npos)
+          ? url.substr(scheme_pos + kSchemeSeparator.size())
+          : url;
+  std::string url_domain = SanitizePathComponent(raw_domain);
+  if (url_domain.empty()) {
+    logger->LogError("Could not initialize persistence: Invalid database url.");
+    return nullptr;
+  }
+
+  // The path to the on-disk persistence cache, relative to the per-application
+  // data directory.
+  std::string database_path = std::string(package_name) + "/" + url_domain;
+
+  std::string app_data_path_error;
+  std::string app_data_path =
+      AppDataDir(database_path.c_str(),
+                 /* should_create = */ true, &app_data_path_error);
+  if (app_data_path.empty()) {
+    logger->LogError(
+        "Could not initialize persistence: App data directory error: %s",
+        app_data_path_error.c_str());
+    return nullptr;
+  }
+
+  logger->LogDebug("app_data_path: %s", app_data_path.c_str());
+
   static const uint64_t kDefaultCacheSize = 10 * 1024 * 1024;
 
   auto persistence_storage_engine =
@@ -454,7 +510,7 @@ static std::unique_ptr<PersistenceManagerInterface> CreatePersistenceManager(
 
   if (!persistence_storage_engine->Initialize(app_data_path)) {
     logger->LogError("Could not initialize persistence");
-    return std::unique_ptr<PersistenceManager>();
+    return nullptr;
   }
   auto tracked_query_manager = std::make_unique<TrackedQueryManager>(
       persistence_storage_engine.get(), logger);
@@ -478,51 +534,23 @@ void Repo::DeferredInitialization() {
 
   // Set up server sync tree.
   {
-    // The path path to the on-disk persistence cache, relative to the
-    // per-application data directory.
-    std::string database_path;
-
-    const char* package_name = database_->GetApp()->options().package_name();
-    if (!package_name) {
-      logger_->LogError("Could not initialize persistence: No package_name.");
-      return;
-    }
-
-    if (url_.empty()) {
-      logger_->LogError("Could not initialize persistence: No database url.");
-      return;
-    }
-
-    // Skip past the https:// or http://
-    auto start = url_.find("//") + strlen("//");
-    std::string url_domain = url_.substr(start);
-
-    database_path += package_name;
-    database_path += "/";
-    database_path += url_domain;
-
-    std::string app_data_path_error;
-    std::string app_data_path =
-        AppDataDir(database_path.c_str(),
-                   /* should_create = */ true, &app_data_path_error);
-    if (app_data_path.empty()) {
-      logger_->LogError(
-          "Could not initialize persistence: App data directory error: %s",
-          app_data_path_error.c_str());
-      return;
-    }
-
-    logger_->LogDebug("app_data_path: %s", app_data_path.c_str());
-
     // Set up write tree.
     auto pending_write_tree = std::make_unique<WriteTree>();
 
-    // Set up persistence manager
+    // Set up persistence manager. Only resolve/create the on-disk cache path
+    // when persistence is enabled, and fall back to NoopPersistenceManager if
+    // on-disk persistence cannot be initialized so server_sync_tree_ and
+    // info_sync_tree_ are always created.
     std::unique_ptr<PersistenceManagerInterface> persistence_manager;
     if (persistence_enabled_) {
-      persistence_manager =
-          CreatePersistenceManager(app_data_path.c_str(), logger_);
-    } else {
+      persistence_manager = CreatePersistenceManager(
+          database_->GetApp()->options().package_name(), url_, logger_);
+      if (!persistence_manager) {
+        logger_->LogWarning(
+            "Falling back to in-memory (non-persistent) database cache.");
+      }
+    }
+    if (!persistence_manager) {
       persistence_manager = std::make_unique<NoopPersistenceManager>();
     }
 

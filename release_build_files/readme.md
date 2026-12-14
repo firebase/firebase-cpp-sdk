@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Database (Desktop): Fixed a crash on the first write when the persistence
+      cache directory cannot be created (for example, against the Realtime
+      Database emulator on Windows). Persistence setup now skips disk access
+      when persistence is disabled and falls back to an in-memory cache if
+      on-disk persistence fails to initialize.
+      ([#1981](https://github.com/firebase/firebase-cpp-sdk/issues/1981))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
