@@ -1,3 +1,62 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -36,6 +36,6 @@
+ # don't complain about doing so. Our dependencies aren't good about declaring
+ # BYPRODUCTS and we mix them all into a single superbuild so we can't enable
+ # this policy until all dependencies are capable of doing so.
+-if(POLICY CMP0058)
++if(POLICY CMP0058 AND CMAKE_VERSION VERSION_LESS 4.0)
+   cmake_policy(SET CMP0058 OLD)
+ endif()
+diff --git a/cmake/external/grpc.cmake b/cmake/external/grpc.cmake
+--- a/cmake/external/grpc.cmake
++++ b/cmake/external/grpc.cmake
+@@ -36,5 +36,20 @@
+   TEST_COMMAND ""
+   INSTALL_COMMAND ""
+ 
++  PATCH_COMMAND "${CMAKE_COMMAND}" -DSRC_DIR=<SOURCE_DIR> -P "${CMAKE_CURRENT_BINARY_DIR}/patch_grpc_glob.cmake"
+   HTTP_HEADER "${EXTERNAL_PROJECT_HTTP_HEADER}"
+ )
++file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/patch_grpc_glob.cmake" [=[
++set(_glob "${SRC_DIR}/src/core/util/glob.cc")
++if(EXISTS "${_glob}")
++  file(READ "${_glob}" _content)
++  if(NOT _content MATCHES "#include <algorithm>")
++    string(REPLACE
++      "#include \"absl/strings/string_view.h\""
++      "#include <algorithm>\n\n#include \"absl/strings/string_view.h\""
++      _content "${_content}")
++    file(WRITE "${_glob}" "${_content}")
++  endif()
++endif()
++]=])
++
+diff --git a/cmake/external/protobuf.cmake b/cmake/external/protobuf.cmake
+--- a/cmake/external/protobuf.cmake
++++ b/cmake/external/protobuf.cmake
+@@ -36,5 +36,20 @@
+   BUILD_COMMAND ""
+   INSTALL_COMMAND ""
+   TEST_COMMAND ""
++  PATCH_COMMAND "${CMAKE_COMMAND}" -DSRC_DIR=<SOURCE_DIR> -P "${CMAKE_CURRENT_BINARY_DIR}/patch_protobuf_utf8.cmake"
+   HTTP_HEADER "${EXTERNAL_PROJECT_HTTP_HEADER}"
+ )
++file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/patch_protobuf_utf8.cmake" [=[
++set(_utf8 "${SRC_DIR}/third_party/utf8_range/utf8_validity.cc")
++if(EXISTS "${_utf8}")
++  file(READ "${_utf8}" _content)
++  if(NOT _content MATCHES "#include <cstring>")
++    string(REPLACE
++      "#include <cstdint>"
++      "#include <cstdint>\n#include <cstring>"
++      _content "${_content}")
++    file(WRITE "${_utf8}" "${_content}")
++  endif()
++endif()
++]=])
++
 diff --git a/cmake/external/leveldb.cmake b/cmake/external/leveldb.cmake
 index 920bf2928..c5c9cc7ee 100644
 --- a/cmake/external/leveldb.cmake

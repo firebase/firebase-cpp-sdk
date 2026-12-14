@@ -14,6 +14,7 @@
 
 #include "app/src/secure/user_secure_windows_internal.h"
 
+#include <algorithm>
 #include <cstring>
 
 #define NOMINMAX

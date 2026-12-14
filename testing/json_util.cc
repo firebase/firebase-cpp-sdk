@@ -14,8 +14,10 @@
 
 #include "testing/json_util.h"
 
+#include <cstdint>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "flatbuffers/flatbuffers.h"
 #include "flatbuffers/flexbuffers.h"

@@ -22,6 +22,24 @@ endif()
 # (from firebase-ios-sdk, matching gRPC v1.69.0).
 set(commit b8b3e6e11166719a8ebfa43c0cde9ad7d57a84f6)
 
+# Interim glibc 2.43 + GCC 15/Clang 19 fix: _GNU_SOURCE in bcm.c,
+# fork_detect.c, and urandom.c enables _ISOC23_SOURCE even under -std=gnu11,
+# making memchr() return const void* for const inputs. Dropped when PR #2013
+# updates BoringSSL to C++17 (2b44a3701a47).
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/patch_boringssl_memchr.cmake" [=[
+set(_hdr "${SRC_DIR}/src/crypto/internal.h")
+if(EXISTS "${_hdr}")
+  file(READ "${_hdr}" _content)
+  string(REPLACE
+    "static inline void *OPENSSL_memchr(const void *s, int c, size_t n) {\n  if (n == 0) {\n    return NULL;\n  }\n\n  return memchr(s, c, n);\n}"
+    "static inline void *OPENSSL_memchr(const void *s, int c, size_t n) {\n  if (n == 0) {\n    return NULL;\n  }\n\n  return (void *)memchr(s, c, n);\n}"
+    _updated "${_content}")
+  if(NOT _updated STREQUAL _content)
+    file(WRITE "${_hdr}" "${_updated}")
+  endif()
+endif()
+]=])
+
 ExternalProject_Add(
   boringssl
 
@@ -36,6 +54,7 @@ ExternalProject_Add(
   BUILD_COMMAND     ""
   INSTALL_COMMAND   ""
   TEST_COMMAND      ""
+  PATCH_COMMAND     "${CMAKE_COMMAND}" -DSRC_DIR=<SOURCE_DIR> -P "${CMAKE_CURRENT_BINARY_DIR}/patch_boringssl_memchr.cmake"
   HTTP_HEADER       "${EXTERNAL_PROJECT_HTTP_HEADER}"
 )
 

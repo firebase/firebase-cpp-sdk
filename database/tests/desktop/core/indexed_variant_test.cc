@@ -14,6 +14,7 @@
 
 #include "database/src/desktop/core/indexed_variant.h"
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <sstream>

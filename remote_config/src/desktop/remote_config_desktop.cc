@@ -18,6 +18,7 @@
 #include <chrono>  // NOLINT
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <sstream>

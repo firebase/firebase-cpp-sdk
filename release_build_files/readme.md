@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): Added support for building with CMake 4, GCC 15 (with
+      glibc 2.43), Linux Clang, and Ninja without extra workaround flags.
+      ([#1979](https://github.com/firebase/firebase-cpp-sdk/issues/1979))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

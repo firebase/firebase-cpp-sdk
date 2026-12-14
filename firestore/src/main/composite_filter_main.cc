@@ -18,6 +18,7 @@
 #error "This header should not be used on Android."
 #endif
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 

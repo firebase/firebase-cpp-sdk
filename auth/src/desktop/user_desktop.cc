@@ -14,6 +14,7 @@
 
 #include "auth/src/desktop/user_desktop.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>

@@ -22,6 +22,27 @@ endif()
 # https://github.com/firebase/firebase-cpp-sdk/blob/fd054fa016/.github/workflows/update-dependencies.yml#L81
 set(version 13.2.0)
 
+set(_firestore_patch "${CMAKE_CURRENT_LIST_DIR}/firestore.patch.txt")
+set(_firestore_patch_script "${CMAKE_CURRENT_BINARY_DIR}/patch_firestore.cmake")
+file(WRITE "${_firestore_patch_script}" [=[
+execute_process(
+  COMMAND patch -Np1 -f --dry-run -R -i "${PATCH_FILE}"
+  WORKING_DIRECTORY "${SRC_DIR}"
+  RESULT_VARIABLE _already_applied
+  OUTPUT_QUIET ERROR_QUIET
+)
+if(NOT _already_applied EQUAL 0)
+  execute_process(
+    COMMAND patch -Np1 -i "${PATCH_FILE}"
+    WORKING_DIRECTORY "${SRC_DIR}"
+    RESULT_VARIABLE _apply_rc
+  )
+  if(NOT _apply_rc EQUAL 0)
+    message(FATAL_ERROR "Failed to apply firestore patch: ${_apply_rc}")
+  endif()
+endif()
+]=])
+
 function(GetReleasedDep)
   message("Getting released firebase-ios-sdk @ ${version}")
   ExternalProject_Add(
@@ -36,7 +57,10 @@ function(GetReleasedDep)
     BUILD_COMMAND ""
     INSTALL_COMMAND ""
     TEST_COMMAND ""
-    PATCH_COMMAND patch -Np1 -i ${CMAKE_CURRENT_LIST_DIR}/firestore.patch.txt
+    PATCH_COMMAND "${CMAKE_COMMAND}"
+      "-DSRC_DIR=<SOURCE_DIR>"
+      "-DPATCH_FILE=${_firestore_patch}"
+      -P "${_firestore_patch_script}"
     HTTP_HEADER "${EXTERNAL_PROJECT_HTTP_HEADER}"
     )
 endfunction()
@@ -54,11 +78,15 @@ function(GetTag t)
 
     PREFIX ${PROJECT_BINARY_DIR}
 
+    UPDATE_COMMAND ""
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ""
     INSTALL_COMMAND ""
     TEST_COMMAND ""
-    PATCH_COMMAND patch -Np1 -i ${CMAKE_CURRENT_LIST_DIR}/firestore.patch.txt
+    PATCH_COMMAND "${CMAKE_COMMAND}"
+      "-DSRC_DIR=<SOURCE_DIR>"
+      "-DPATCH_FILE=${_firestore_patch}"
+      -P "${_firestore_patch_script}"
     HTTP_HEADER "${EXTERNAL_PROJECT_HTTP_HEADER}"
     )
 endfunction()

@@ -17,6 +17,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 #include "app/src/include/firebase/internal/mutex.h"
 #include "flatbuffers/idl.h"

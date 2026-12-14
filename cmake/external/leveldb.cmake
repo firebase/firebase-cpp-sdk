@@ -18,13 +18,35 @@ if(TARGET leveldb)
   return()
 endif()
 
-# Only apply the Windows UTF-16 path patch on Windows builds.
-# leveldb.cmake is only included for DESKTOP builds (see CMakeLists.txt);
-# DESKTOP is not defined in this sub-project, so check WIN32 directly.
-if(WIN32)
+# Only apply the Windows UTF-16 path patch on Windows targets.
+# download_external_sources() passes FIREBASE_TARGET_WINDOWS explicitly because
+# the download subproject uses LANGUAGES NONE without a target toolchain file.
+if(FIREBASE_TARGET_WINDOWS)
+  set(_leveldb_patch
+    "${CMAKE_CURRENT_LIST_DIR}/../../scripts/git/patches/leveldb/0001-leveldb-1.23-windows-paths.patch")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/patch_leveldb_windows.cmake" [=[
+execute_process(
+  COMMAND git apply --check --reverse "${PATCH_FILE}"
+  WORKING_DIRECTORY "${SRC_DIR}"
+  RESULT_VARIABLE _already_applied
+  OUTPUT_QUIET ERROR_QUIET
+)
+if(NOT _already_applied EQUAL 0)
+  execute_process(
+    COMMAND git apply "${PATCH_FILE}"
+    WORKING_DIRECTORY "${SRC_DIR}"
+    RESULT_VARIABLE _apply_rc
+  )
+  if(NOT _apply_rc EQUAL 0)
+    message(FATAL_ERROR "Failed to apply leveldb Windows patch: ${_apply_rc}")
+  endif()
+endif()
+]=])
   set(leveldb_patch_args
-    PATCH_COMMAND git apply
-      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/git/patches/leveldb/0001-leveldb-1.23-windows-paths.patch")
+    PATCH_COMMAND "${CMAKE_COMMAND}"
+      "-DSRC_DIR=<SOURCE_DIR>"
+      "-DPATCH_FILE=${_leveldb_patch}"
+      -P "${CMAKE_CURRENT_BINARY_DIR}/patch_leveldb_windows.cmake")
 else()
   set(leveldb_patch_args)
 endif()
@@ -43,6 +65,7 @@ ExternalProject_Add(
 
   PREFIX ${PROJECT_BINARY_DIR}
 
+  UPDATE_COMMAND    ""
   CONFIGURE_COMMAND ""
   BUILD_COMMAND     ""
   INSTALL_COMMAND   ""

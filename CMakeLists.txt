@@ -16,6 +16,25 @@
 
 cmake_minimum_required(VERSION 3.22)
 
+# CMake 4.0 removed compatibility with cmake_minimum_required(VERSION < 3.5).
+# Transitive Firestore dependencies (c-ares, snappy, nanopb) still declare
+# versions below 3.5. Default the directory-scoped compatibility floor to 3.5
+# on CMake 4+ unless the caller supplied an explicit value (safe range:
+# 3.5..3.26; >= 3.27 activates CMP0148 NEW and removes FindPythonInterp).
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.0)
+  if(DEFINED CMAKE_POLICY_VERSION_MINIMUM AND
+     NOT "${CMAKE_POLICY_VERSION_MINIMUM}" STREQUAL "")
+    set(_firebase_policy_version_minimum "${CMAKE_POLICY_VERSION_MINIMUM}")
+  elseif(DEFINED ENV{CMAKE_POLICY_VERSION_MINIMUM} AND
+         NOT "$ENV{CMAKE_POLICY_VERSION_MINIMUM}" STREQUAL "")
+    set(_firebase_policy_version_minimum "$ENV{CMAKE_POLICY_VERSION_MINIMUM}")
+  else()
+    set(_firebase_policy_version_minimum "3.5")
+  endif()
+  set(CMAKE_POLICY_VERSION_MINIMUM "${_firebase_policy_version_minimum}")
+  unset(_firebase_policy_version_minimum)
+endif()
+
 set (CMAKE_CXX_STANDARD 17)
 set (CMAKE_CXX_STANDARD_REQUIRED YES)  # Don't fall back to an earlier version.
 
@@ -166,7 +185,8 @@ endif()
 # For OSX, if the architectures we are building for do not match the current
 # host, treat it as cross-compiling.
 if(DESKTOP AND APPLE)
-  if(NOT "${CMAKE_OSX_ARCHITECTURES}" MATCHES "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+  if(CMAKE_OSX_ARCHITECTURES AND
+     NOT "${CMAKE_OSX_ARCHITECTURES}" MATCHES "${CMAKE_HOST_SYSTEM_PROCESSOR}")
     message("Cross-compiling ENABLED")
     set(CMAKE_CROSSCOMPILING ON CACHE BOOL "" FORCE)
   endif()
@@ -188,9 +208,15 @@ if(APPLE)
 endif()
 
 if(DESKTOP AND NOT MSVC AND NOT APPLE)
-  # Linux-specific option.
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-maybe-uninitialized")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-maybe-uninitialized")
+  # -Wno-maybe-uninitialized is GCC-only; Clang treats it as
+  # -Wunknown-warning-option, which becomes a hard error under dependencies
+  # that enable -Werror (leveldb, snappy, and Firestore/core).
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-maybe-uninitialized")
+  endif()
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-maybe-uninitialized")
+  endif()
   if (FIREBASE_LINUX_USE_CXX11_ABI)
     add_definitions(-D_GLIBCXX_USE_CXX11_ABI=1)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=1")
@@ -317,18 +343,24 @@ if(DESKTOP)
 
     # The call below to build_external_dependencies will make sure that these
     # libraries exist before the libraries are imported via add_library.
-    if (MSVC)
-      if (CMAKE_BUILD_TYPE)
-        set(BORINGSSL_LIB_SUBDIR "${CMAKE_BUILD_TYPE}")
+    get_property(_firebase_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_firebase_is_multi_config)
+      if(CMAKE_BUILD_TYPE)
+        set(BORINGSSL_LIB_SUBDIR "/${CMAKE_BUILD_TYPE}")
       else()
-        set(BORINGSSL_LIB_SUBDIR "Debug")
+        set(BORINGSSL_LIB_SUBDIR "/Release")
       endif()
-      set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/ssl.lib CACHE FILEPATH "" FORCE)
-      set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/${BORINGSSL_LIB_SUBDIR}/crypto.lib CACHE FILEPATH "" FORCE)
     else()
-      set(OPENSSL_SSL_LIBRARY ${BORINGSSL_BINARY_DIR}/libssl.a CACHE FILEPATH "" FORCE)
-      set(OPENSSL_CRYPTO_LIBRARY ${BORINGSSL_BINARY_DIR}/libcrypto.a CACHE FILEPATH "" FORCE)
+      set(BORINGSSL_LIB_SUBDIR "")
     endif()
+    if(MSVC)
+      set(OPENSSL_SSL_LIBRARY "${BORINGSSL_BINARY_DIR}${BORINGSSL_LIB_SUBDIR}/ssl.lib" CACHE FILEPATH "" FORCE)
+      set(OPENSSL_CRYPTO_LIBRARY "${BORINGSSL_BINARY_DIR}${BORINGSSL_LIB_SUBDIR}/crypto.lib" CACHE FILEPATH "" FORCE)
+    else()
+      set(OPENSSL_SSL_LIBRARY "${BORINGSSL_BINARY_DIR}${BORINGSSL_LIB_SUBDIR}/libssl.a" CACHE FILEPATH "" FORCE)
+      set(OPENSSL_CRYPTO_LIBRARY "${BORINGSSL_BINARY_DIR}${BORINGSSL_LIB_SUBDIR}/libcrypto.a" CACHE FILEPATH "" FORCE)
+    endif()
+    unset(_firebase_is_multi_config)
   endif()
 endif()
 
@@ -399,7 +431,29 @@ if(FIRESTORE_USE_EXTERNAL_CMAKE_BUILD)
   # BMI2 instructions cause Illegal Instruction crashes on older CPUs that don't support BMI2.
   set(SNAPPY_HAVE_BMI2 0 CACHE INTERNAL "Disable BMI2 for CPU compatibility" FORCE)
 
+  # Mirror CMAKE_POLICY_VERSION_MINIMUM into the environment strictly across
+  # Firestore's add_subdirectory() so its nested downloader inherits the floor
+  # without leaking process env state to embedding add_subdirectory/FetchContent
+  # consumers.
+  set(_firebase_had_env_policy_min FALSE)
+  if(DEFINED ENV{CMAKE_POLICY_VERSION_MINIMUM})
+    set(_firebase_had_env_policy_min TRUE)
+    set(_firebase_saved_env_policy_min "$ENV{CMAKE_POLICY_VERSION_MINIMUM}")
+  endif()
+  if(DEFINED CMAKE_POLICY_VERSION_MINIMUM AND
+     NOT "${CMAKE_POLICY_VERSION_MINIMUM}" STREQUAL "")
+    set(ENV{CMAKE_POLICY_VERSION_MINIMUM} "${CMAKE_POLICY_VERSION_MINIMUM}")
+  endif()
+
   add_subdirectory(${FIRESTORE_SOURCE_DIR} ${FIRESTORE_BINARY_DIR})
+
+  if(_firebase_had_env_policy_min)
+    set(ENV{CMAKE_POLICY_VERSION_MINIMUM} "${_firebase_saved_env_policy_min}")
+  else()
+    unset(ENV{CMAKE_POLICY_VERSION_MINIMUM})
+  endif()
+  unset(_firebase_had_env_policy_min)
+  unset(_firebase_saved_env_policy_min)
 
   copy_subdirectory_definition(${FIRESTORE_SOURCE_DIR} NANOPB_SOURCE_DIR)
 endif()
@@ -425,8 +479,8 @@ else()
   add_external_library(flatbuffers)
 endif()
 
-if(FIREBASE_CPP_BUILD_TESTS OR FIREBASE_CPP_BUILD_STUB_TESTSAND)
-  if (NOT FIRESTORE_USE_EXTERNAL_CMAKE_BUILD)
+if(FIREBASE_CPP_BUILD_TESTS OR FIREBASE_CPP_BUILD_STUB_TESTS)
+  if(NOT FIRESTORE_USE_EXTERNAL_CMAKE_BUILD)
     # Firestore's external build pulls in GoogleTest
     add_external_library(googletest)
   endif()
@@ -553,74 +607,58 @@ if(DESKTOP)
 endif()
 
 if(DESKTOP AND NOT CMAKE_CROSSCOMPILING)
-  # Desktop platforms do not need to declare this dependency, as they will build
-  # flatc correctly when needed.
   set(FIREBASE_FLATBUFFERS_DEPENDENCIES "")
 else()
-  # Mobile platforms build flatc externally so that it works on the platform
-  # performing the build.
   set(firebase_external_flatc_build_dir "${FLATBUFFERS_BINARY_DIR}-flatc")
-  set(firebase_external_flatc "${firebase_external_flatc_build_dir}/flatc")
+  set(_flatc_gen_args)
+  set(_flatc_build_config_args)
 
   if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
-    # Fix path slash direction (windows paths use '\' instead of '/')
-    string(REPLACE "/" "\\"
-                  firebase_external_flatc_build_dir_win
-                  ${firebase_external_flatc_build_dir})
-    set(firebase_external_flatc_build_dir
-        ${firebase_external_flatc_build_dir_win})
-    unset(firebase_external_flatc_build_dir_win)
-
-    # Building on Windows places the executable in a /Debug/ folder
     set(firebase_external_flatc
-        "${firebase_external_flatc_build_dir}/Debug/flatc")
-  endif()
-
-  set(FLATBUFFERS_FLATC_EXECUTABLE ${firebase_external_flatc} CACHE STRING "")
-
-  # Setup the flatc custom build target.
-  # These commands are executed from within the current context, which has set
-  # variables for the target platform. We use "env -i" to clear these
-  # variables, and manually keep the PATH to regular bash path.
-  # If we didn't do this, we'd end up building flatc for the target platform
-  # instead of the building platform, and thus couldn't use flatc on the
-  # building platform.
-  set(firebase_command_line_path "$ENV{PATH}")
-
-  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
-    # OS - Specific Command Joiner
-    set(COMMAND_CONCAT &)
-
-    #Windows doesn't have an 'env' command
-    set(ENV_COMMAND "")
+      "${firebase_external_flatc_build_dir}/Release/flatc.exe")
+    list(APPEND _flatc_build_config_args --config Release)
   else()
-    set(COMMAND_CONCAT &&)
-    set(ENV_COMMAND env -i PATH=${firebase_command_line_path})
+    set(firebase_external_flatc "${firebase_external_flatc_build_dir}/flatc")
+    if(CMAKE_GENERATOR STREQUAL "Ninja")
+      find_program(_firebase_host_ninja ninja NO_CMAKE_FIND_ROOT_PATH)
+      if(_firebase_host_ninja)
+        list(APPEND _flatc_gen_args
+          -G Ninja
+          "-DCMAKE_MAKE_PROGRAM=${_firebase_host_ninja}")
+      endif()
+      unset(_firebase_host_ninja CACHE)
+    endif()
   endif()
 
-  # The cmake executable to use when compiling flatc. Normally, the default
-  # value (finding cmake in the PATH) is fine; however, in cases where cmake is
-  # *not* in the PATH (e.g. when building from CLion using the Android
-  # toolchain) it must be specified via via this cache variable.
-  set(FIREBASE_FLATC_CMAKE_COMMAND "cmake" CACHE FILEPATH
+  set(FLATBUFFERS_FLATC_EXECUTABLE "${firebase_external_flatc}" CACHE STRING "")
+
+  firebase_build_clean_env_command(ENV_COMMAND)
+  firebase_get_parallel_job_count(_firebase_flatc_cpu_count)
+
+  set(FIREBASE_FLATC_CMAKE_COMMAND "${CMAKE_COMMAND}" CACHE FILEPATH
     "The cmake command to use when compiling flatc.")
 
-  # Build flatc by invoking the cmake build, with only the flatc target.
-  file(MAKE_DIRECTORY ${firebase_external_flatc_build_dir})
+  file(MAKE_DIRECTORY "${firebase_external_flatc_build_dir}")
   add_custom_command(
-    OUTPUT ${firebase_external_flatc}
-    COMMAND cd ${firebase_external_flatc_build_dir} ${COMMAND_CONCAT}
-            ${ENV_COMMAND} ${FIREBASE_FLATC_CMAKE_COMMAND} ${FLATBUFFERS_SOURCE_DIR} ${COMMAND_CONCAT}
-            ${ENV_COMMAND} ${FIREBASE_FLATC_CMAKE_COMMAND} --build . --target flatc
-    COMMENT "Building flatc (the FlatBuffer schema compiler)")
+    OUTPUT "${firebase_external_flatc}"
+    COMMAND ${ENV_COMMAND} "${FIREBASE_FLATC_CMAKE_COMMAND}"
+            ${_flatc_gen_args}
+            -DFLATBUFFERS_BUILD_TESTS=OFF
+            -DFLATBUFFERS_INSTALL=OFF
+            -DFLATBUFFERS_FLATHASH=OFF
+            "${FLATBUFFERS_SOURCE_DIR}"
+    COMMAND ${ENV_COMMAND} "${FIREBASE_FLATC_CMAKE_COMMAND}"
+            --build . ${_flatc_build_config_args}
+            --parallel "${_firebase_flatc_cpu_count}"
+            --target flatc
+    WORKING_DIRECTORY "${firebase_external_flatc_build_dir}"
+    COMMENT "Building flatc (the FlatBuffer schema compiler)"
+    VERBATIM)
 
-  # Add a target so that we can run the custom commands before the code build.
   add_custom_target(
     firebase_flatc_prebuild
-    DEPENDS ${firebase_external_flatc})
+    DEPENDS "${firebase_external_flatc}")
 
-  # Set a variable that the dependencies can use, to trigger the build before
-  # using flatbuffers.
   set(FIREBASE_FLATBUFFERS_DEPENDENCIES "firebase_flatc_prebuild")
 endif()
 

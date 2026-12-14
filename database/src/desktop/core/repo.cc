@@ -14,8 +14,10 @@
 
 #include "database/src/desktop/core/repo.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 

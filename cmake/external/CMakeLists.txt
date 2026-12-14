@@ -18,7 +18,10 @@
 # project, which is done via external_rules.cmake, one directory above.
 
 cmake_minimum_required(VERSION 3.22)
-project(Firebase-cpp-download C CXX)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+project(Firebase-cpp-download NONE)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR})
 

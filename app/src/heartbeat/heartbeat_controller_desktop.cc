@@ -16,7 +16,9 @@
 
 #include "app/src/heartbeat/heartbeat_controller_desktop.h"
 
+#include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <map>
 #include <memory>
