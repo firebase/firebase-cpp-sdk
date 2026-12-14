@@ -416,7 +416,7 @@ void ReferenceCountedFutureImpl::CompleteHandle(const FutureHandle& handle) {
   backing->status = kFutureStatusComplete;
 }
 
-void ReferenceCountedFutureImpl::ReleaseMutexAndRunCallbacks(
+bool ReferenceCountedFutureImpl::ReleaseMutexAndRunCallbacks(
     const FutureHandle& handle) {
   FutureBackingData* backing = BackingFromHandle(handle.id());
   FIREBASE_ASSERT(backing != nullptr);
@@ -425,51 +425,48 @@ void ReferenceCountedFutureImpl::ReleaseMutexAndRunCallbacks(
   // removing them from the list as we go.
   if (backing->completion_single_callback != nullptr ||
       !backing->completion_multiple_callbacks.empty()) {
-    FutureBase future_base(this, handle);
-    if (backing->completion_single_callback != nullptr) {
-      CompletionCallbackData* data = backing->completion_single_callback;
-      auto callback = data->completion_callback;
-      auto user_data = data->callback_user_data;
-      backing->completion_single_callback = nullptr;
-      RunCallback(&future_base, callback, user_data);
-      // ClearSingleCallbackData calls delete_fn, deletes data, and decrements
-      // refcount.
-      backing->ClearSingleCallbackData(&data);
+    ++running_callback_count_;
+    {
+      FutureBase future_base(this, handle);
+      if (backing->completion_single_callback != nullptr) {
+        CompletionCallbackData* data = backing->completion_single_callback;
+        auto callback = data->completion_callback;
+        auto user_data = data->callback_user_data;
+        backing->completion_single_callback = nullptr;
+        RunCallback(&future_base, callback, user_data);
+        // ClearSingleCallbackData calls delete_fn, deletes data, and decrements
+        // refcount.
+        backing->ClearSingleCallbackData(&data);
+      }
+      while (!backing->completion_multiple_callbacks.empty()) {
+        CompletionCallbackData* data =
+            &backing->completion_multiple_callbacks.front();
+        auto callback = data->completion_callback;
+        auto user_data = data->callback_user_data;
+        backing->completion_multiple_callbacks.pop_front();
+        RunCallback(&future_base, callback, user_data);
+        // ClearSingleCallbackData calls delete_fn, deletes data, and decrements
+        // refcount.
+        backing->ClearSingleCallbackData(&data);
+      }
     }
-    while (!backing->completion_multiple_callbacks.empty()) {
-      CompletionCallbackData* data =
-          &backing->completion_multiple_callbacks.front();
-      auto callback = data->completion_callback;
-      auto user_data = data->callback_user_data;
-      backing->completion_multiple_callbacks.pop_front();
-      RunCallback(&future_base, callback, user_data);
-      // ClearSingleCallbackData calls delete_fn, deletes data, and decrements
-      // refcount.
-      backing->ClearSingleCallbackData(&data);
-    }
+    --running_callback_count_;
   }
+  const bool should_delete = is_orphaned_ && running_callback_count_ == 0;
   mutex_.Release();
+  return should_delete;
 }
 
 void ReferenceCountedFutureImpl::RunCallback(
     FutureBase* future_base, FutureBase::CompletionCallback callback,
     void* user_data) {
-  // Make sure we're not deallocated while running the callback, because it
-  // would make `future_base` invalid.
-  is_running_callback_ = true;
-
   // Release the lock, which is assumed to be obtained by the caller, before
-  // calling the callback.
+  // calling the callback. `running_callback_count_` is kept > 0 by
+  // ReleaseMutexAndRunCallbacks() across callback execution, callback cleanup,
+  // and `future_base` destruction so `this` cannot be deleted while in use.
   mutex_.Release();
   callback(*future_base, user_data);
   mutex_.Acquire();
-
-  is_running_callback_ = false;
-}
-
-bool ReferenceCountedFutureImpl::is_orphaned() const {
-  MutexLock lock(mutex_);
-  return is_orphaned_;
 }
 
 static void CleanupFuture(FutureBase* future) { future->Release(); }
@@ -590,7 +587,9 @@ ReferenceCountedFutureImpl::AddCompletionCallback(
   // If the future was already completed, call the callback now.
   if (backing->status == kFutureStatusComplete) {
     // ReleaseMutexAndRunCallbacks is in charge of releasing the mutex.
-    ReleaseMutexAndRunCallbacks(handle);
+    if (ReleaseMutexAndRunCallbacks(handle)) {
+      delete this;
+    }
     return detail::CompletionCallbackHandle();
   } else {
     mutex_.Release();
@@ -691,7 +690,9 @@ ReferenceCountedFutureImpl::AddCompletionCallbackLambda(
   // If the future was already completed, call the callback(s) now.
   if (backing->status == kFutureStatusComplete) {
     // ReleaseMutexAndRunCallbacks is in charge of releasing the mutex.
-    ReleaseMutexAndRunCallbacks(handle);
+    if (ReleaseMutexAndRunCallbacks(handle)) {
+      delete this;
+    }
     return detail::CompletionCallbackHandle();
   } else {
     mutex_.Release();
@@ -710,7 +711,7 @@ bool ReferenceCountedFutureImpl::IsSafeToDelete() const {
     if (i->second->status == kFutureStatusPending) return false;
   }
 
-  if (is_running_callback_) {
+  if (running_callback_count_ > 0) {
     return false;
   }
 
@@ -719,7 +720,7 @@ bool ReferenceCountedFutureImpl::IsSafeToDelete() const {
 
 bool ReferenceCountedFutureImpl::IsRunningCallback() const {
   MutexLock lock(mutex_);
-  return is_running_callback_;
+  return running_callback_count_ > 0;
 }
 
 bool ReferenceCountedFutureImpl::IsReferencedExternally() const {

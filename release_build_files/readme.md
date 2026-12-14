@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Functions (Desktop): Decoupled in-flight callable RPCs from
+      `HttpsCallableReference` handles and moved asynchronous REST completions
+      off the libcurl I/O thread so destroying temporary callable handles no
+      longer cancels or blocks in-flight calls and nested calls inside
+      `Future::OnCompletion()` no longer deadlock.
+      ([#51](https://github.com/firebase/firebase-cpp-sdk/issues/51), [#1621](https://github.com/firebase/firebase-cpp-sdk/issues/1621))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

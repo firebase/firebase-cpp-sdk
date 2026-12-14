@@ -15,8 +15,14 @@
 #ifndef FIREBASE_FUNCTIONS_SRC_DESKTOP_FUNCTIONS_DESKTOP_H_
 #define FIREBASE_FUNCTIONS_SRC_DESKTOP_FUNCTIONS_DESKTOP_H_
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+
 #include "app/src/cleanup_notifier.h"
-#include "app/src/future_manager.h"
+#include "app/src/reference_counted_future_impl.h"
 #include "functions/src/desktop/callable_reference_desktop.h"
 #include "functions/src/include/firebase/functions/callable_reference.h"
 
@@ -31,10 +37,10 @@ class FunctionsInternal {
   ~FunctionsInternal();
 
   // Get the firebase::App that this Functions was created with.
-  App* app() const;
+  App* app() const { return app_; }
 
   // Get the region that this Functions was created with.
-  const char* region() const;
+  const char* region() const { return region_.c_str(); }
 
   // Get a FunctionsReference for the specified path.
   HttpsCallableReferenceInternal* GetHttpsCallable(const char* name) const;
@@ -54,8 +60,6 @@ class FunctionsInternal {
   // Returns the URL for the endpoint with the given name.
   std::string GetUrl(const std::string& name) const;
 
-  FutureManager& future_manager() { return future_manager_; }
-
   // Whether this object was successfully initialized by the constructor.
   bool initialized() const { return true; }
 
@@ -63,17 +67,38 @@ class FunctionsInternal {
   // objects.
   CleanupNotifier& cleanup() { return cleanup_; }
 
+  const std::shared_ptr<ReferenceCountedFutureImpl>& future_impl() const {
+    return future_impl_;
+  }
+
+  const std::shared_ptr<CallableOperationCoordinator>& coordinator() const {
+    return coordinator_;
+  }
+
+  // Test-only override forwarded to rest::RequestOptions::timeout_ms when > 0.
+  void SetRequestTimeoutMsForTesting(int64_t timeout_ms) {
+    request_timeout_ms_for_testing_.store(timeout_ms,
+                                          std::memory_order_relaxed);
+  }
+
+  int64_t request_timeout_ms_for_testing() const {
+    return request_timeout_ms_for_testing_.load(std::memory_order_relaxed);
+  }
+
  private:
   // The firebase::App that this Functions was created with.
   App* app_;
   std::string region_;
 
-  // In non-empty, the origin to use for constructing emulator functions URLs.
+  mutable std::mutex emulator_mutex_;
+  // If non-empty, the origin to use for constructing emulator functions URLs.
   std::string emulator_origin_;
 
-  FutureManager future_manager_;
+  std::atomic<int64_t> request_timeout_ms_for_testing_{0};
 
   CleanupNotifier cleanup_;
+  std::shared_ptr<ReferenceCountedFutureImpl> future_impl_;
+  std::shared_ptr<CallableOperationCoordinator> coordinator_;
 };
 
 }  // namespace internal

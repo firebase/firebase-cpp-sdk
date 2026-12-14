@@ -17,12 +17,11 @@
 #ifndef FIREBASE_APP_REST_CONTROLLER_CURL_H_
 #define FIREBASE_APP_REST_CONTROLLER_CURL_H_
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 
 #include "app/rest/controller_interface.h"
-#include "app/rest/response.h"
-#include "app/src/include/firebase/internal/common.h"
-#include "app/src/include/firebase/internal/mutex.h"
 
 namespace firebase {
 namespace rest {
@@ -36,25 +35,45 @@ enum TransferDirection {
   kTransferDirectionDownload,
 };
 
+namespace internal {
+
+// Shared lock-free state between ControllerCurl and CurlThread for a single
+// transfer identified by monotonic `transfer_id`.
+struct ControllerState {
+  ControllerState(TransferDirection dir, uint64_t id)
+      : direction(dir), transfer_id(id) {}
+
+  const TransferDirection direction;
+  const uint64_t transfer_id;
+  std::atomic<bool> transferring{true};
+  std::atomic<bool> is_paused{false};
+  std::atomic<int64_t> bytes_transferred{0};
+  std::atomic<int64_t> transfer_size{0};
+
+  // Monotonically updates progress counters via atomic CAS max (ignoring -1).
+  void UpdateBytesTransferred(int64_t value);
+  void UpdateTransferSize(int64_t value);
+};
+
+}  // namespace internal
+
 // An implementation of a Controller that controls a running curl
-// operation. This can be used to monitor progress, pause, restart or cancel a
+// operation. This can be used to monitor progress, pause, resume, or cancel a
 // running operation.
 class ControllerCurl : public Controller {
  public:
-  // Transport and Response are pointers to the transport layer and curl
-  // response, respectively.  ControllerCurl does not take ownership of these,
-  // but needs access to them to perform controller operations.
-  // The owner of this class is responsible for ensuring that transport and
-  // response remain valid throughout the lifetime of the controller.  (and
-  // conversely, that ControllerCurl's methods are not invoked after transport
-  // and response are no longer valid.)
-  ControllerCurl(TransportCurl* transport, TransferDirection direction,
-                 Response* response);
+  // Transport is a non-owning pointer to the transport layer. The owner of
+  // this class must ensure transport remains valid while controller methods
+  // are invoked.
+  ControllerCurl(TransportCurl* transport,
+                 std::shared_ptr<internal::ControllerState> state);
 
-  ~ControllerCurl() override;
+  ~ControllerCurl() override = default;
+
+  ControllerCurl(const ControllerCurl& other) = delete;
+  ControllerCurl& operator=(const ControllerCurl& other) = delete;
 
   ControllerCurl(ControllerCurl&& other) noexcept;
-
   ControllerCurl& operator=(ControllerCurl&& other) noexcept;
 
   // Pauses whatever the handle is doing.
@@ -71,62 +90,19 @@ class ControllerCurl : public Controller {
   bool Cancel() override;
 
   // Returns a float in the range [0.0 - 1.0], representing the progress of the
-  // operation so far, if known. (percent bytes transferred, usually.)
+  // operation so far, if known.
   float Progress() override;
 
-  // Returns the number of bytes being transferred in this operation. (either
-  // upload or download.)
+  // Returns the number of bytes being transferred in this operation (either
+  // upload or download).
   int64_t TransferSize() override;
 
   // Returns the number of bytes that have been transferred so far.
   int64_t BytesTransferred() override;
 
-  // The following methods are called by TransportCurl to set the status of this
-  // object.
-  // Set whether a transfer is active.
-  void set_transferring(bool transferring) { transferring_ = transferring; }
-
-  // Set the current number of bytes transferred.
-  void set_bytes_transferred(int64_t bytes_transferred);
-
-  // Set the total size of the transfer.
-  void set_transfer_size(int64_t transfer_size);
-
-  // Set the controller handle and mutex.
-  void InitializeControllerHandle(ControllerCurl** handle, Mutex* mutex) {
-    this_handle_ = handle;
-    this_handle_mutex_ = mutex;
-  }
-
-  // Direction of the transfer.
-  TransferDirection direction() const { return direction_; }
-
  private:
-  ControllerCurl(const ControllerCurl& other) = delete;
-  ControllerCurl& operator=(const ControllerCurl& other) = delete;
-
-  TransportCurl* transport_;
-
-  // Whether this is an upload or a download.
-  TransferDirection direction_;
-
-  // Whether this operation is currently paused or not.
-  bool is_paused_;
-
-  // The response that this controller is associated with.
-  Response* response_;
-
-  // Whether the transfer is running.
-  bool transferring_;
-  // Number of bytes transferred.
-  int64_t bytes_transferred_;
-  // Total size of the transfer.
-  int64_t transfer_size_;
-
-  // Handle to this controller which is updated when it's moved.
-  ControllerCurl** this_handle_;
-  // Guards this_handle.
-  Mutex* this_handle_mutex_;
+  TransportCurl* transport_ = nullptr;
+  std::shared_ptr<internal::ControllerState> state_;
 };
 
 }  // namespace rest

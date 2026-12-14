@@ -19,3 +19,23 @@ firebase_cpp_cc_test(
   DEPENDS
     firebase_functions
 )
+
+set(callable_lifecycle_test_DEPENDS
+  firebase_functions
+  firebase_rest_lib
+)
+set(callable_lifecycle_test_DEFINES)
+if(WIN32)
+  list(APPEND callable_lifecycle_test_DEPENDS ws2_32)
+  list(APPEND callable_lifecycle_test_DEFINES -DWIN32_LEAN_AND_MEAN)
+endif()
+
+firebase_cpp_cc_test(
+  firebase_functions_callable_lifecycle_test
+  SOURCES
+    desktop/callable_lifecycle_test.cc
+  DEPENDS
+    ${callable_lifecycle_test_DEPENDS}
+  DEFINES
+    ${callable_lifecycle_test_DEFINES}
+)

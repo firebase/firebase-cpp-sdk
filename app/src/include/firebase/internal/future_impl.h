@@ -173,17 +173,30 @@ inline void DeleteTypedCompletionCallbackData(void* data_ptr) {
 template <class T>
 void Future<T>::OnCompletion(TypedCompletionCallback callback,
                              void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != nullptr) {
+  Future<T> keep_alive;
+  detail::FutureApiInterface* api = nullptr;
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != nullptr) {
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
+    }
+  }
+  if (api != nullptr) {
     if (callback == nullptr) {
-      api_->AddCompletionCallback(
-          handle_, [](const FutureBase&, void*) {}, nullptr, nullptr,
+      api->AddCompletionCallback(
+          handle, [](const FutureBase&, void*) {}, nullptr, nullptr,
           /*clear_existing_callbacks=*/true);
     } else {
       auto* data =
           new detail::TypedCompletionCallbackData<T>{callback, user_data};
-      api_->AddCompletionCallback(
-          handle_, detail::TypedCompletionCallbackTrampoline<T>, data,
+      api->AddCompletionCallback(
+          handle, detail::TypedCompletionCallbackTrampoline<T>, data,
           detail::DeleteTypedCompletionCallbackData<T>,
           /*clear_existing_callbacks=*/true);
     }
@@ -206,15 +219,28 @@ inline void Future<ResultType>::OnCompletion(
 template <class T>
 FutureBase::CompletionCallbackHandle Future<T>::AddOnCompletion(
     TypedCompletionCallback callback, void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != nullptr) {
-    if (callback == nullptr) {
-      return CompletionCallbackHandle();
+  if (callback == nullptr) {
+    return CompletionCallbackHandle();
+  }
+  Future<T> keep_alive;
+  detail::FutureApiInterface* api = nullptr;
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != nullptr) {
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
     }
+  }
+  if (api != nullptr) {
     auto* data =
         new detail::TypedCompletionCallbackData<T>{callback, user_data};
-    return api_->AddCompletionCallback(
-        handle_, detail::TypedCompletionCallbackTrampoline<T>, data,
+    return api->AddCompletionCallback(
+        handle, detail::TypedCompletionCallbackTrampoline<T>, data,
         detail::DeleteTypedCompletionCallbackData<T>,
         /*clear_existing_callbacks=*/false);
   }
@@ -342,20 +368,46 @@ inline const void* FutureBase::result_void() const {
 
 inline void FutureBase::OnCompletion(CompletionCallback callback,
                                      void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    api_->AddCompletionCallback(handle_, callback, user_data, nullptr,
-                                /*clear_existing_callbacks=*/true);
+  FutureBase keep_alive;
+  detail::FutureApiInterface* api = NULL;  // NOLINT
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != NULL) {  // NOLINT
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
+    }
+  }
+  if (api != NULL) {  // NOLINT
+    api->AddCompletionCallback(handle, callback, user_data, nullptr,
+                               /*clear_existing_callbacks=*/true);
   }
 }
 
 #if defined(INTERNAL_EXPERIMENTAL)
 inline FutureBase::CompletionCallbackHandle FutureBase::AddOnCompletion(
     CompletionCallback callback, void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    return api_->AddCompletionCallback(handle_, callback, user_data, nullptr,
-                                       /*clear_existing_callbacks=*/false);
+  FutureBase keep_alive;
+  detail::FutureApiInterface* api = NULL;  // NOLINT
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != NULL) {  // NOLINT
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
+    }
+  }
+  if (api != NULL) {  // NOLINT
+    return api->AddCompletionCallback(handle, callback, user_data, nullptr,
+                                      /*clear_existing_callbacks=*/false);
   }
   return CompletionCallbackHandle();
 }
@@ -371,21 +423,46 @@ inline void FutureBase::RemoveOnCompletion(
 
 inline void FutureBase::OnCompletion(
     std::function<void(const FutureBase&)> callback) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    api_->AddCompletionCallbackLambda(handle_, callback,
-                                      /*clear_existing_callbacks=*/true);
+  FutureBase keep_alive;
+  detail::FutureApiInterface* api = NULL;  // NOLINT
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != NULL) {  // NOLINT
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
+    }
+  }
+  if (api != NULL) {  // NOLINT
+    api->AddCompletionCallbackLambda(handle, callback,
+                                     /*clear_existing_callbacks=*/true);
   }
 }
 
 #if defined(INTERNAL_EXPERIMENTAL)
 inline FutureBase::CompletionCallbackHandle FutureBase::AddOnCompletion(
     std::function<void(const FutureBase&)> callback) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    return api_->AddCompletionCallbackLambda(
-        handle_, callback,
-        /*clear_existing_callbacks=*/false);
+  FutureBase keep_alive;
+  detail::FutureApiInterface* api = NULL;  // NOLINT
+  FutureHandle handle;
+  {
+    MutexLock lock(mutex_);
+    api = api_;
+    handle = handle_;
+    if (api != NULL) {  // NOLINT
+      keep_alive.api_ = api;
+      keep_alive.handle_ = handle;
+      api->ReferenceFuture(handle);
+      detail::RegisterForCleanup(api, &keep_alive);
+    }
+  }
+  if (api != NULL) {  // NOLINT
+    return api->AddCompletionCallbackLambda(handle, callback,
+                                            /*clear_existing_callbacks=*/false);
   }
   return CompletionCallbackHandle();
 }

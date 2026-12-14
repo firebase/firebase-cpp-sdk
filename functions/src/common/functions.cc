@@ -127,34 +127,41 @@ Functions::Functions(::firebase::App* app, const char* region) {
 Functions::~Functions() { DeleteInternal(); }
 
 void Functions::DeleteInternal() {
-  MutexLock lock(FunctionsLock());
+  internal::FunctionsInternal* internal_to_delete = nullptr;
+  {
+    MutexLock lock(FunctionsLock());
 
-  if (!internal_) return;
+    if (!internal_) return;
 
-  // An instance whose initialization failed was never registered with the
-  // App's CleanupNotifier or added to g_functions, and app() may be null.
-  if (!internal_->initialized()) {
-    delete internal_;
-    internal_ = nullptr;
-    return;
+    // An instance whose initialization failed was never registered with the
+    // App's CleanupNotifier or added to g_functions, and app() may be null.
+    if (!internal_->initialized()) {
+      internal_to_delete = internal_;
+      internal_ = nullptr;
+    } else {
+      CleanupNotifier* app_notifier = CleanupNotifier::FindByOwner(app());
+      assert(app_notifier);
+      app_notifier->UnregisterObject(this);
+      // Force cleanup to happen first.
+      internal_->cleanup().CleanupAll();
+      // If a Functions is explicitly deleted, remove it from our cache.
+      std::string region = internal_->region();
+      std::string region_idx = region.empty() ? kDefaultRegion : region;
+      if (g_functions) {
+        g_functions->erase(std::make_pair(app(), region_idx));
+        // If it's the last one, delete the map.
+        if (g_functions->empty()) {
+          delete g_functions;
+          g_functions = nullptr;
+        }
+      }
+      internal_to_delete = internal_;
+      internal_ = nullptr;
+    }
   }
-
-  CleanupNotifier* app_notifier = CleanupNotifier::FindByOwner(app());
-  assert(app_notifier);
-  app_notifier->UnregisterObject(this);
-  // Force cleanup to happen first.
-  internal_->cleanup().CleanupAll();
-  // If a Functions is explicitly deleted, remove it from our cache.
-  std::string region = internal_->region();
-  std::string region_idx = region.empty() ? kDefaultRegion : region;
-  g_functions->erase(std::make_pair(app(), region_idx));
-  delete internal_;
-  internal_ = nullptr;
-  // If it's the last one, delete the map.
-  if (g_functions->empty()) {
-    delete g_functions;
-    g_functions = nullptr;
-  }
+  // Delete FunctionsInternal strictly outside FunctionsLock() so callbacks
+  // draining during teardown can safely call Functions::GetInstance().
+  delete internal_to_delete;
 }
 
 ::firebase::App* Functions::app() {

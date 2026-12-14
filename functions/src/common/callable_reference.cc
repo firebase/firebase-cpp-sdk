@@ -80,6 +80,7 @@ HttpsCallableReference::HttpsCallableReference(
 
 HttpsCallableReference& HttpsCallableReference::operator=(
     const HttpsCallableReference& other) {
+  if (this == &other) return *this;
   UnregisterForCleanup(this, internal_);
   delete internal_;
   internal_ = other.internal_
@@ -98,6 +99,7 @@ HttpsCallableReference::HttpsCallableReference(HttpsCallableReference&& other) {
 
 HttpsCallableReference& HttpsCallableReference::operator=(
     HttpsCallableReference&& other) {
+  if (this == &other) return *this;
   UnregisterForCleanup(this, internal_);
   delete internal_;
   UnregisterForCleanup(&other, other.internal_);

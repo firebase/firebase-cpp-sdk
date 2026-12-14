@@ -24,6 +24,7 @@ enable_language(C)
 enable_language(CXX)
 
 set(rest_SRCS
+    completion_dispatcher.cc
     controller_curl.cc
     controller_interface.cc
     curl/curl_handles.cc
@@ -84,6 +85,8 @@ if (MSVC)
   set(FIREBASE_CURL_DEPENDENCY ${FIREBASE_CURL_DEPENDENCY} crypt32 bcrypt iphlpapi secur32)
 endif()
 
+find_package(Threads REQUIRED)
+
 # firebase_rest_lib has a dependency on flatbuffers, which needs to be included.
 target_link_libraries(firebase_rest_lib
   PUBLIC
@@ -92,6 +95,7 @@ target_link_libraries(firebase_rest_lib
     flatbuffers
     ${FIREBASE_CURL_DEPENDENCY}
     zlibstatic
+    Threads::Threads
     ${CMAKE_DL_LIBS}
 )
 

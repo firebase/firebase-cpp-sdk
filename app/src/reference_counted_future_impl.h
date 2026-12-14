@@ -519,13 +519,10 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
     CompleteProxy(backing);
 
     // Call callbacks, if any were registered, releasing the mutex that
-    // was previously acquired in any case.
-    ReleaseMutexAndRunCallbacks(handle);
-
-    bool orphaned = is_orphaned();
-    // If the owner was destroyed as a result of running callbacks, this API
-    // is orphaned and should delete itself.
-    if (orphaned) {
+    // was previously acquired in any case. If the owner was destroyed as a
+    // result of running callbacks, this API is orphaned and should delete
+    // itself once the final callback unwinds.
+    if (ReleaseMutexAndRunCallbacks(handle)) {
       delete this;
     }
   }
@@ -549,12 +546,12 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
 
   /// Releases the mutex, calling the Future's completion callbacks, if any.
   /// (The mutex is released before calling the callbacks.)
-  void ReleaseMutexAndRunCallbacks(const FutureHandle& handle);
+  /// Returns true if this API was marked orphaned and no callbacks remain
+  /// active, indicating the caller must execute `delete this`.
+  bool ReleaseMutexAndRunCallbacks(const FutureHandle& handle);
 
   void RunCallback(FutureBase* future_base,
                    FutureBase::CompletionCallback callback, void* user_data);
-
-  bool is_orphaned() const;
 
   /// Mutex protecting all asynchronous data operations.
   /// Marked as `mutable` so that const functions can still be protected.
@@ -580,11 +577,11 @@ class ReferenceCountedFutureImpl : public detail::FutureApiInterface {
   /// Clean up any stale FutureHandle instances.
   TypedCleanupNotifier<FutureHandle> cleanup_handles_;
 
-  /// True while running the user-supplied callback upon a future's completion.
-  /// This flag prevents this instance from being considered safe to delete
-  /// before the callback is finished, which would be unsafe because it would
-  /// clean up the future that is passed to the callback.
-  bool is_running_callback_ = false;
+  /// Count of user-supplied callbacks currently executing on this API.
+  /// Non-zero prevents this instance from being considered safe to delete
+  /// before all callbacks finish, which would invalidate futures passed to
+  /// callbacks or double-delete an orphaned API.
+  int running_callback_count_ = 0;
 
   bool is_orphaned_ = false;
 };

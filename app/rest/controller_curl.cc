@@ -16,129 +16,123 @@
 
 #include "app/rest/controller_curl.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 #include "app/rest/transport_curl.h"
-#include "app/src/include/firebase/internal/common.h"
-#include "app/src/include/firebase/internal/mutex.h"
-#include "app/src/log.h"
 
 namespace firebase {
 namespace rest {
+namespace internal {
 
-ControllerCurl::ControllerCurl(TransportCurl* transport,
-                               TransferDirection direction, Response* response)
-    : transport_(transport),
-      direction_(direction),
-      is_paused_(false),
-      response_(response),
-      transferring_(false),
-      bytes_transferred_(0),
-      transfer_size_(0),
-      this_handle_(nullptr),
-      this_handle_mutex_(nullptr) {}
+namespace {
 
-ControllerCurl::~ControllerCurl() {
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    *this_handle_ = nullptr;
+void UpdateMaxAtomic(std::atomic<int64_t>& target, int64_t value) {
+  // Curl reports -1 when the transfer is starting, unknown, or complete.
+  if (value <= 0) {
+    return;
+  }
+  int64_t current = target.load(std::memory_order_relaxed);
+  while (value > current && !target.compare_exchange_weak(
+                                current, value, std::memory_order_relaxed,
+                                std::memory_order_relaxed)) {
   }
 }
 
-ControllerCurl::ControllerCurl(ControllerCurl&& other) noexcept {
-  *this = std::move(other);
+}  // namespace
+
+void ControllerState::UpdateBytesTransferred(int64_t value) {
+  UpdateMaxAtomic(bytes_transferred, value);
+}
+
+void ControllerState::UpdateTransferSize(int64_t value) {
+  UpdateMaxAtomic(transfer_size, value);
+}
+
+}  // namespace internal
+
+ControllerCurl::ControllerCurl(TransportCurl* transport,
+                               std::shared_ptr<internal::ControllerState> state)
+    : transport_(transport), state_(std::move(state)) {}
+
+ControllerCurl::ControllerCurl(ControllerCurl&& other) noexcept
+    : transport_(other.transport_), state_(std::move(other.state_)) {
+  other.transport_ = nullptr;
+  other.state_.reset();
 }
 
 ControllerCurl& ControllerCurl::operator=(ControllerCurl&& other) noexcept {
-  direction_ = other.direction_;
-  transport_ = other.transport_;
-  is_paused_ = other.is_paused_;
-  response_ = other.response_;
-  transferring_ = other.transferring_;
-  bytes_transferred_ = other.bytes_transferred_;
-  transfer_size_ = other.transfer_size_;
-  this_handle_ = other.this_handle_;
-  this_handle_mutex_ = other.this_handle_mutex_;
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    *this_handle_ = this;
+  if (this == &other) {
+    return *this;
   }
-  other.this_handle_mutex_ = nullptr;
+  transport_ = other.transport_;
+  state_ = std::move(other.state_);
   other.transport_ = nullptr;
+  other.state_.reset();
   return *this;
 }
 
 bool ControllerCurl::Pause() {
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    if (transferring_ && !is_paused_) {
-      transport_->PauseRequest(response_);
-      is_paused_ = true;
-      return true;
-    }
+  if (!state_ || !transport_) {
+    return false;
   }
-  return false;
+  if (!state_->transferring.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (state_->is_paused.exchange(true, std::memory_order_acq_rel)) {
+    return false;
+  }
+  transport_->PauseRequest(state_->transfer_id);
+  return true;
 }
 
 bool ControllerCurl::Resume() {
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    if (transferring_ && is_paused_) {
-      transport_->ResumeRequest(response_);
-      is_paused_ = false;
-      return true;
-    }
+  if (!state_ || !transport_) {
+    return false;
   }
-  return false;
+  if (!state_->transferring.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!state_->is_paused.exchange(false, std::memory_order_acq_rel)) {
+    return false;
+  }
+  transport_->ResumeRequest(state_->transfer_id);
+  return true;
 }
 
 bool ControllerCurl::IsPaused() {
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    return is_paused_;
-  }
-  return false;
+  return state_ && state_->transferring.load(std::memory_order_acquire) &&
+         state_->is_paused.load(std::memory_order_acquire);
 }
 
 bool ControllerCurl::Cancel() {
-  if (this_handle_mutex_) {
-    MutexLock lock(*this_handle_mutex_);
-    if (transferring_) {
-      transport_->CancelRequest(response_);
-      transferring_ = false;
-      return true;
-    }
+  if (!state_ || !transport_) {
+    return false;
+  }
+  state_->is_paused.store(false, std::memory_order_release);
+  if (state_->transferring.exchange(false, std::memory_order_acq_rel)) {
+    transport_->CancelRequest(state_->transfer_id);
+    return true;
   }
   return false;
 }
 
 float ControllerCurl::Progress() {
-  auto transferred = static_cast<float>(BytesTransferred());
-  auto size = static_cast<float>(TransferSize());
-  return transferred / size;
+  int64_t size = TransferSize();
+  if (size <= 0) {
+    return 0.0f;
+  }
+  return static_cast<float>(BytesTransferred()) / static_cast<float>(size);
 }
 
-int64_t ControllerCurl::TransferSize() { return transfer_size_; }
-
-int64_t ControllerCurl::BytesTransferred() { return bytes_transferred_; }
-
-void ControllerCurl::set_bytes_transferred(int64_t bytes_transferred) {
-  // Only set the bytes transferred if it is larger than the current value.
-  // Curl reports -1 for the bytes transferred if the transfer is just starting
-  // or is complete.
-  if (bytes_transferred > bytes_transferred_) {
-    bytes_transferred_ = bytes_transferred;
-  }
+int64_t ControllerCurl::TransferSize() {
+  return state_ ? state_->transfer_size.load(std::memory_order_relaxed) : 0;
 }
 
-void ControllerCurl::set_transfer_size(int64_t transfer_size) {
-  // Only set the transfer size if it is larger than the current value.
-  // Curl reports -1 for the transfer size if the transfer is just starting or
-  // is complete.
-  if (transfer_size > transfer_size_) {
-    transfer_size_ = transfer_size;
-  }
+int64_t ControllerCurl::BytesTransferred() {
+  return state_ ? state_->bytes_transferred.load(std::memory_order_relaxed) : 0;
 }
 
 }  // namespace rest

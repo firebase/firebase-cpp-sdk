@@ -15,111 +15,162 @@
 #ifndef FIREBASE_FUNCTIONS_SRC_DESKTOP_CALLABLE_REFERENCE_DESKTOP_H_
 #define FIREBASE_FUNCTIONS_SRC_DESKTOP_CALLABLE_REFERENCE_DESKTOP_H_
 
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
+#include "app/rest/controller_interface.h"
+#include "app/rest/request.h"
+#include "app/rest/response.h"
 #include "app/rest/transport_curl.h"
-#include "app/rest/transport_interface.h"
 #include "app/src/include/firebase/future.h"
 #include "app/src/reference_counted_future_impl.h"
+#include "flatbuffers/stl_emulation.h"
 #include "functions/src/include/firebase/functions.h"
 #include "functions/src/include/firebase/functions/callable_reference.h"
+#include "functions/src/include/firebase/functions/callable_result.h"
+#include "functions/src/include/firebase/functions/common.h"
 
 namespace firebase {
 namespace functions {
 namespace internal {
 
-class HttpsCallableRequest : public rest::Request {
+class FunctionsInternal;
+class CallableOperation;
+
+// Tracks all in-flight CallableOperations owned by a FunctionsInternal
+// instance and coordinates cancellation and completion draining on teardown.
+class CallableOperationCoordinator {
  public:
-  // Mark the transfer completed.
-  void MarkCompleted() override;
+  CallableOperationCoordinator() = default;
+  ~CallableOperationCoordinator() = default;
 
-  // Mark the transfer failed.
-  void MarkFailed() override;
+  CallableOperationCoordinator(const CallableOperationCoordinator&) = delete;
+  CallableOperationCoordinator& operator=(const CallableOperationCoordinator&) =
+      delete;
 
-  void set_future_impl(ReferenceCountedFutureImpl* impl) {
-    future_impl_ = impl;
-  }
-
-  void set_future_handle(SafeFutureHandle<HttpsCallableResult> handle) {
-    future_handle_ = handle;
-  }
-
-  void set_response(rest::Response* response) { response_ = response; }
+  bool TryRegister(const std::shared_ptr<CallableOperation>& op);
+  void EnterCompletionCallback(const std::shared_ptr<CallableOperation>& op,
+                               std::thread::id tid);
+  void Unregister(const std::shared_ptr<CallableOperation>& op,
+                  std::thread::id tid);
+  void ShutdownAndDrain();
+  bool IsShuttingDown() const;
 
  private:
-  ReferenceCountedFutureImpl* future_impl_;
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  bool shutting_down_ = false;
+  std::unordered_set<std::shared_ptr<CallableOperation>> active_ops_;
+  std::unordered_map<const CallableOperation*, std::thread::id>
+      completion_threads_;
+};
+
+enum class CallableOpState {
+  kCreated,
+  kAwaitingAppCheck,
+  kInFlight,
+  kCompleting,
+  kDone,
+};
+
+// Self-owning per-Call() RPC state decoupled from HttpsCallableReference.
+class CallableOperation
+    : public std::enable_shared_from_this<CallableOperation> {
+ public:
+  CallableOperation(std::shared_ptr<CallableOperationCoordinator> coordinator,
+                    std::shared_ptr<ReferenceCountedFutureImpl> future_impl,
+                    SafeFutureHandle<HttpsCallableResult> future_handle,
+                    std::string url, std::string auth_token,
+                    std::string json_body, int64_t timeout_ms);
+  ~CallableOperation();
+
+  CallableOperation(const CallableOperation&) = delete;
+  CallableOperation& operator=(const CallableOperation&) = delete;
+
+  bool MarkAwaitingAppCheck();
+  void LaunchHttp(const std::string* app_check_token);
+  void OnAppCheckAbandoned();
+  // Returns true if this operation was canceled before launching HTTP and
+  // needs CompleteCanceledBeforeHttp() to be scheduled.
+  bool CancelForShutdown();
+  void CompleteCanceledBeforeHttp();
+
+ private:
+  class CallableResponse : public rest::Response {
+   public:
+    explicit CallableResponse(CallableOperation* owner) : owner_(owner) {}
+    void MarkCompleted() override;
+    void MarkFailed() override;
+
+   private:
+    CallableOperation* owner_;
+  };
+
+  void OnHttpFinished(bool failed);
+  void ParseResponse(bool failed, Error* error_out,
+                     std::string* error_description_out,
+                     Variant* data_out) const;
+
+  std::shared_ptr<CallableOperationCoordinator> coordinator_;
+  std::shared_ptr<ReferenceCountedFutureImpl>
+      future_impl_;  // Declared before future_handle_.
   SafeFutureHandle<HttpsCallableResult> future_handle_;
-  rest::Response* response_;
+
+  std::mutex state_mutex_;
+  CallableOpState state_ = CallableOpState::kCreated;
+  bool canceled_ = false;
+  int64_t timeout_ms_ = 0;
+
+  // Reverse destruction order: controller_ -> transport_ -> response_ ->
+  // request_.
+  rest::Request request_;
+  CallableResponse response_;
+  std::unique_ptr<rest::TransportCurl> transport_;
+  flatbuffers::unique_ptr<rest::Controller> controller_;
+  std::shared_ptr<CallableOperation> in_flight_self_;
 };
 
 class HttpsCallableReferenceInternal {
  public:
   HttpsCallableReferenceInternal(FunctionsInternal* functions, const char* url,
                                  const HttpsCallableOptions& options);
-  ~HttpsCallableReferenceInternal();
+  ~HttpsCallableReferenceInternal() = default;
 
-  // Copy constructor. It's totally okay (and efficient) to copy
-  // HttpsCallableReferenceInternal instances, as they simply point to the same
-  // location.
-  HttpsCallableReferenceInternal(const HttpsCallableReferenceInternal& other);
-
-  // Copy assignment operator. It's totally okay (and efficient) to copy
-  // HttpsCallableReferenceInternal instances, as they simply point to the same
-  // location.
+  HttpsCallableReferenceInternal(const HttpsCallableReferenceInternal&) =
+      default;
   HttpsCallableReferenceInternal& operator=(
-      const HttpsCallableReferenceInternal& other);
-
-  // Move constructor. Moving is an efficient operation for
-  // HttpsCallableReferenceInternal instances.
-  HttpsCallableReferenceInternal(HttpsCallableReferenceInternal&& other);
-
-  // Move assignment operator. Moving is an efficient operation for
-  // HttpsCallableReferenceInternal instances.
+      const HttpsCallableReferenceInternal&) = default;
+  HttpsCallableReferenceInternal(HttpsCallableReferenceInternal&&) noexcept =
+      default;
   HttpsCallableReferenceInternal& operator=(
-      HttpsCallableReferenceInternal&& other);
+      HttpsCallableReferenceInternal&&) noexcept = default;
 
-  // Gets the functions to which we refer.
-  // TODO(klimt): Do we really need this method?
+  // Gets the Functions instance to which this reference refers.
   Functions* functions() const;
 
   // Asynchronously calls this CallableReference.
   Future<HttpsCallableResult> Call() { return Call(Variant::Null()); }
   Future<HttpsCallableResult> Call(const Variant& data);
-  Future<HttpsCallableResult> CallLastResult();
 
-  // This is a static method so that the Request can construct an
-  // HttpsCallableResult, since this is a friend class for it.
-  static void ResolveFuture(ReferenceCountedFutureImpl* future_impl,
-                            SafeFutureHandle<HttpsCallableResult> future_handle,
-                            rest::Response* response);
-
-  // Pointer to the FunctionsInternal instance we are a part of.
+  // Pointer to the FunctionsInternal instance this reference belongs to.
   FunctionsInternal* functions_internal() const { return functions_; }
 
+  static HttpsCallableResult MakeCallableResult(Variant&& data);
+
  private:
-  // Returns the auth token for the current user, if there is a current user,
-  // and they have a token, and auth exists as part of the app.
-  // Otherwise, returns an empty string.
+  // Returns the auth token for the current user, if Auth is present and has a
+  // signed-in user with a token. Otherwise returns an empty string.
   std::string GetAuthToken() const;
 
-  // Get the Future for the HttpsCallableReferenceInternal.
-  ReferenceCountedFutureImpl* future();
-
-  // Keep track of the Functions object for managing Futures.
   FunctionsInternal* functions_;
-
-  // The URL of the endpoint this reference points to.
   std::string url_;
-
-  // Options for the callable reference.
   HttpsCallableOptions options_;
-
-  rest::TransportCurl transport_;
-  // For now, we only allow one request per reference at a time in C++.
-  // TODO(klimt): Figure out the lifetime issues enough to allow multiple
-  // simultaneous requests.
-  HttpsCallableRequest request_;
-  rest::Response response_;
 };
 
 }  // namespace internal

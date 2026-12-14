@@ -136,6 +136,32 @@ firebase_cpp_cc_test(firebase_app_rest_transport_mock_test
     firebase_testing
 )
 
+firebase_cpp_cc_test(firebase_app_rest_completion_dispatcher_test
+  SOURCES
+    completion_dispatcher_test.cc
+  DEPENDS
+    firebase_rest_lib
+)
+
+set(transport_curl_async_test_DEPENDS
+  firebase_rest_lib
+)
+set(transport_curl_async_test_DEFINES)
+if(WIN32)
+  list(APPEND transport_curl_async_test_DEPENDS ws2_32)
+  list(APPEND transport_curl_async_test_DEFINES -DWIN32_LEAN_AND_MEAN)
+endif()
+
+firebase_cpp_cc_test(firebase_app_rest_transport_curl_async_test
+  SOURCES
+    transport_curl_async_test.cc
+    loopback_http_server.h
+  DEPENDS
+    ${transport_curl_async_test_DEPENDS}
+  DEFINES
+    ${transport_curl_async_test_DEFINES}
+)
+
 #[[
 
 # google3 Dependency: FLAGS_test_tmpdir, CHECK(), CHECK_EQ

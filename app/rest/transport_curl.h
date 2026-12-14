@@ -17,17 +17,25 @@
 #ifndef FIREBASE_APP_REST_TRANSPORT_CURL_H_
 #define FIREBASE_APP_REST_TRANSPORT_CURL_H_
 
-#include <limits>
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <memory>
-#include <vector>
 
 #include "app/rest/transport_interface.h"
-#include "app/src/include/firebase/internal/mutex.h"
-#include "app/src/semaphore.h"
 #include "flatbuffers/stl_emulation.h"
 
 namespace firebase {
 namespace rest {
+
+namespace internal {
+class CurlRuntime;
+class TransferTracker;
+enum class PumpResult;
+
+bool EnqueueCompletionTask(std::function<void()> task);
+PumpResult PumpCompletionIfOnWorkerThread(std::chrono::milliseconds timeout);
+}  // namespace internal
 
 // This must be called before performing any curl operations. Calls to this
 // function are reference counted, so it is safe to call multiple times.
@@ -42,63 +50,49 @@ class TransportCurl : public Transport {
   TransportCurl();
   ~TransportCurl() override;
 
-  TransportCurl(const TransportCurl& transport);
-  TransportCurl& operator=(const TransportCurl& transport);
+  TransportCurl(const TransportCurl&) = delete;
+  TransportCurl& operator=(const TransportCurl&) = delete;
 
   // Sets whether this transport operation will be performed asynchronously.
   // This should only be modified when an operation on this transport is not
   // currently running.
   // NOTE: This should be set once before starting any transfers.
-  // TODO(b/67899466): This is just a stop-gap until we can make all operations
-  // async all the time. Since some code currently relies on operations being
-  // synchronous this defaults to false and must be manually turned on.
   void set_is_async(bool is_async) { is_async_ = is_async; }
-  bool is_async() { return is_async_; }
+  bool is_async() const { return is_async_; }
 
-  // Perform a HTTP request and put result in response.
-  // This function does not actually perform the transfer, but rather informs
-  // the background thread that there is a transfer waiting to be performed.
+  // Perform an HTTP request and put the result in response.
   // If a controller pointer is provided, it will be populated with a controller
-  // that can pause, resume, cancel and query that status of the transfer. The
+  // that can pause, resume, cancel, and query the status of the transfer. The
   // caller owns the returned controller.
-  // NOTE: The controller should *not* be destroyed while a transfer is active.
   //
-  // When the transfer is complete Response::MarkComplete will be called, and if
-  // there was an error the error code on the response will be populated. This
-  // call does not take ownership of any arguments passed in. The request and
-  // response and must both live until Response::MarkComplete is called.
+  // When the transfer completes, Request::MarkCompleted / MarkFailed and
+  // Response::MarkCompleted / MarkFailed are called. In synchronous mode,
+  // completion executes on the calling thread before PerformInternal returns.
+  // In asynchronous mode, completion executes off CurlThread on a dedicated
+  // FIFO worker thread. This call does not take ownership of request or
+  // response; both must remain valid until completion runs or this
+  // TransportCurl is destroyed.
   void PerformInternal(
       Request* request, Response* response,
       flatbuffers::unique_ptr<Controller>* controller_out) override;
 
  private:
   friend class ControllerCurl;
-  friend class BackgroundTransportCurl;
 
-  // Used by the ControllerCurl to cancel a running transfer.
-  void CancelRequest(Response* response);
-  // Used by the ControllerCurl to pause a running transfer.
-  void PauseRequest(Response* response);
-  // Used by the ControllerCurl to resumt a running transfer.
-  void ResumeRequest(Response* response);
+  // Used by ControllerCurl to cancel a running or queued transfer.
+  void CancelRequest(uint64_t transfer_id);
+  // Used by ControllerCurl to pause a running transfer.
+  void PauseRequest(uint64_t transfer_id);
+  // Used by ControllerCurl to resume a paused transfer.
+  void ResumeRequest(uint64_t transfer_id);
 
-  // Signal that a scheduled transfer is complete or canceled.
-  void SignalTransferComplete();
-  // Wait for all requests associated with this transport to complete.
-  void WaitForAllTransfersToComplete();
-
-  // The Curl handle. This class owns the handle.
+  // Reverse destruction: body marks tracker_ destroyed, waits for CurlThread
+  // I/O and any in-progress async completion on another thread, and destroys
+  // curl_; then tracker_ drops; runtime_ drops last.
+  std::shared_ptr<internal::CurlRuntime> runtime_;
+  std::shared_ptr<internal::TransferTracker> tracker_;
   void* curl_;
-
-  // Whether this request should be made asynchronously.
   bool is_async_;
-
-  // Guards running_transfers.
-  Mutex running_transfers_mutex_;
-  // Number of ongoing transfers.
-  int running_transfers_;
-  // Signaled when a transfer is complete.
-  Semaphore running_transfers_semaphore_;
 };
 
 }  // namespace rest
