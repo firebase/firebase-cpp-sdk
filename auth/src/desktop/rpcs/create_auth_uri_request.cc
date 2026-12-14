@@ -26,7 +26,8 @@ namespace auth {
 
 CreateAuthUriRequest::CreateAuthUriRequest(::firebase::App& app,
                                            const char* api_key,
-                                           const char* identifier)
+                                           const char* identifier,
+                                           const char* tenant_id)
     : AuthRequest(app, request_resource_data, true) {
   FIREBASE_ASSERT_RETURN_VOID(api_key);
 
@@ -45,6 +46,7 @@ CreateAuthUriRequest::CreateAuthUriRequest(::firebase::App& app,
   // This parameter is only relevant for the web SDK; for desktop, it can have
   // any value as long as it passes the backend validation for a valid URL.
   application_data_->continueUri = "http://localhost";
+  SetTenantIdInternal(tenant_id);
   UpdatePostFields();
 }
 

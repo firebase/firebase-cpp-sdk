@@ -501,6 +501,73 @@ TEST_F(AuthTest, TestCreateUserWithEmailAndPasswordFailed) {
   Verify(kAuthErrorEmailAlreadyInUse, result);
 }
 
+TEST_F(AuthTest, TestSignInWithEmailAndPasswordTenantIdMismatch) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInWithEmailAndPassword',"
+      "     futuregeneric:{throwexception:true,"
+      "                    "
+      "exceptionmsg:'[FirebaseAuthException:ERROR_TENANT_ID_MISMATCH] "
+      "tenant id mismatch',"
+      "                    ticker:1}},"
+      "    {fake:'FIRAuth.signInWithEmail:password:completion:',"
+      "     futuregeneric:{throwexception:true,"
+      "                    "
+      "exceptionmsg:'[FirebaseAuthException:ERROR_TENANT_ID_MISMATCH] "
+      "tenant id mismatch',"
+      "                    ticker:1}}"
+      "  ]"
+      "}");
+  MakeAuth();
+  Future<AuthResult> result =
+      firebase_auth_->SignInWithEmailAndPassword("abc@xyz.com", "password");
+  Verify(kAuthErrorTenantIdMismatch, result);
+}
+
+TEST_F(AuthTest, TestSignInAnonymouslyUnsupportedTenantOperation) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInAnonymously',"
+      "     futuregeneric:{throwexception:true,"
+      "                    "
+      "exceptionmsg:'[FirebaseAuthException:ERROR_UNSUPPORTED_TENANT_OPERATION]"
+      " unsupported tenant operation',"
+      "                    ticker:1}},"
+      "    {fake:'FIRAuth.signInAnonymouslyWithCompletion:',"
+      "     futuregeneric:{throwexception:true,"
+      "                    "
+      "exceptionmsg:'[FirebaseAuthException:ERROR_UNSUPPORTED_TENANT_OPERATION]"
+      " unsupported tenant operation',"
+      "                    ticker:1}}"
+      "  ]"
+      "}");
+  MakeAuth();
+  Future<AuthResult> result = firebase_auth_->SignInAnonymously();
+  Verify(kAuthErrorUnsupportedTenantOperation, result);
+}
+
+#if defined(FIREBASE_ANDROID_FOR_DESKTOP)
+TEST_F(AuthTest, TestSignInWithEmailAndPasswordInvalidTenantId) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInWithEmailAndPassword',"
+      "     futuregeneric:{throwexception:true,"
+      "                    "
+      "exceptionmsg:'[FirebaseAuthException:ERROR_INVALID_TENANT_ID] "
+      "invalid tenant id',"
+      "                    ticker:1}}"
+      "  ]"
+      "}");
+  MakeAuth();
+  Future<AuthResult> result =
+      firebase_auth_->SignInWithEmailAndPassword("abc@xyz.com", "password");
+  Verify(kAuthErrorInvalidTenantId, result);
+}
+#endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP)
+
 #endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP) || FIREBASE_PLATFORM_IOS ||
         // FIREBASE_PLATFORM_TVOS
 
@@ -591,6 +658,39 @@ TEST_F(AuthTest, TestSendPasswordResetEmailFailed) {
 }
 #endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP) || FIREBASE_PLATFORM_IOS ||
         // FIREBASE_PLATFORM_TVOS
+
+TEST_F(AuthTest, TestTenantId) {
+  MakeAuth();
+  EXPECT_EQ("", firebase_auth_->tenant_id());
+
+  // Clearing while unset is a silent no-op on all platforms.
+  firebase_auth_->set_tenant_id(nullptr);
+  EXPECT_EQ("", firebase_auth_->tenant_id());
+  firebase_auth_->set_tenant_id("");
+  EXPECT_EQ("", firebase_auth_->tenant_id());
+
+  firebase_auth_->set_tenant_id("tenant-a");
+  EXPECT_EQ("tenant-a", firebase_auth_->tenant_id());
+
+  firebase_auth_->set_tenant_id("tenant-b");
+  EXPECT_EQ("tenant-b", firebase_auth_->tenant_id());
+
+#if defined(FIREBASE_ANDROID_FOR_DESKTOP)
+  // Android SDK rejects empty/null tenant IDs; clearing logs a warning and
+  // preserves the active tenant ID without throwing.
+  firebase_auth_->set_tenant_id("");
+  EXPECT_EQ("tenant-b", firebase_auth_->tenant_id());
+  firebase_auth_->set_tenant_id(nullptr);
+  EXPECT_EQ("tenant-b", firebase_auth_->tenant_id());
+#else
+  firebase_auth_->set_tenant_id("");
+  EXPECT_EQ("", firebase_auth_->tenant_id());
+  firebase_auth_->set_tenant_id("tenant-c");
+  EXPECT_EQ("tenant-c", firebase_auth_->tenant_id());
+  firebase_auth_->set_tenant_id(nullptr);
+  EXPECT_EQ("", firebase_auth_->tenant_id());
+#endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP)
+}
 
 }  // namespace auth
 }  // namespace firebase

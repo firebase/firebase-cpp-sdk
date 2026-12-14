@@ -88,6 +88,9 @@ table UserDataDesktop {
 
   // other providers for current user
   provider_data:[UserProviderData];
+
+  // The tenant ID associated with the user, if any.
+  tenant_id:string;
 }
 // LINT.ThenChange(//depot_firebase_cpp/auth/client/cpp/src/desktop/user_desktop.h)
 

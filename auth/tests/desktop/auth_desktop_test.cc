@@ -16,18 +16,24 @@
 
 #include <atomic>
 #include <cstddef>
+#include <ctime>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "app/rest/transport_builder.h"
 #include "app/rest/transport_curl.h"
 #include "app/rest/transport_mock.h"
+#include "app/src/base64.h"
 #include "app/src/function_registry.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/secure/user_secure_internal.h"
+#include "app/src/secure/user_secure_manager.h"
 #include "app/src/semaphore.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "auth/src/desktop/sign_in_flow.h"
@@ -37,6 +43,8 @@
 #include "auth/src/include/firebase/auth/user.h"
 #include "auth/tests/desktop/fakes.h"
 #include "auth/tests/desktop/test_utils.h"
+#include "auth/user_data_generated.h"
+#include "flatbuffers/flatbuffers.h"
 #include "flatbuffers/stl_emulation.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -227,6 +235,167 @@ bool WaitOnLoadPersistence(AuthData* auth_data) {
   return load_finished;
 }
 
+struct RecordedRequest {
+  std::string url;
+  std::string post_fields;
+};
+
+struct RecordedRequests {
+  std::mutex mutex;
+  std::vector<RecordedRequest> requests;
+
+  void Record(const std::string& url, const std::string& post_fields) {
+    std::lock_guard<std::mutex> lock(mutex);
+    requests.push_back({url, post_fields});
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    requests.clear();
+  }
+
+  std::vector<RecordedRequest> Snapshot() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return requests;
+  }
+};
+
+std::atomic<RecordedRequests*> g_active_recorder{nullptr};
+
+class RecordingTransport : public rest::Transport {
+ public:
+  void PerformInternal(
+      rest::Request* request, rest::Response* response,
+      flatbuffers::unique_ptr<rest::Controller>* controller_out) override {
+    if (request != nullptr) {
+      RecordedRequests* recorder =
+          g_active_recorder.load(std::memory_order_acquire);
+      if (recorder != nullptr) {
+        recorder->Record(request->options().url,
+                         request->options().post_fields);
+      }
+    }
+    mock_.PerformInternal(request, response, controller_out);
+  }
+
+ private:
+  rest::TransportMock mock_;
+};
+
+class ScopedRecordingTransport {
+ public:
+  ScopedRecordingTransport() {
+    g_active_recorder.store(&log_, std::memory_order_release);
+    rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+      return flatbuffers::unique_ptr<rest::Transport>(new RecordingTransport());
+    });
+  }
+
+  ~ScopedRecordingTransport() {
+    rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+      return flatbuffers::unique_ptr<rest::Transport>(
+          new rest::TransportMock());
+    });
+    g_active_recorder.store(nullptr, std::memory_order_release);
+  }
+
+  RecordedRequests& log() { return log_; }
+
+ private:
+  RecordedRequests log_;
+};
+
+class FakeUserSecureInternal
+    : public firebase::app::secure::UserSecureInternal {
+ public:
+  std::string LoadUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = storage_.find(app_name);
+    return it != storage_.end() ? it->second : std::string();
+  }
+
+  void SaveUserData(const std::string& app_name,
+                    const std::string& user_data) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    storage_[app_name] = user_data;
+  }
+
+  void DeleteUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    storage_.erase(app_name);
+  }
+
+  void DeleteAllData() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    storage_.clear();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<std::string, std::string> storage_;
+};
+
+std::string MakeTenantJwt(const std::string& uid,
+                          const std::string& tenant_id) {
+  std::string header_b64;
+  std::string payload_b64;
+  internal::Base64EncodeUrlSafe("{\"alg\":\"RS256\",\"typ\":\"JWT\"}",
+                                &header_b64);
+  std::string payload = "{\"sub\":\"" + uid + "\"";
+  if (!tenant_id.empty()) {
+    payload += ",\"firebase\":{\"tenant\":\"" + tenant_id + "\"}";
+  }
+  payload += "}";
+  internal::Base64EncodeUrlSafe(payload, &payload_b64);
+  return header_b64 + "." + payload_b64 + ".sig";
+}
+
+std::string CreateGetAccountInfoResponseForUser(const std::string& uid,
+                                                const std::string& tenant_id) {
+  std::string tenant_field;
+  if (!tenant_id.empty()) {
+    tenant_field = ",\"tenantId\": \"" + tenant_id + "\"";
+  }
+  return FakeSuccessfulResponse("GetAccountInfoResponse",
+                                "\"users\": [{"
+                                "  \"localId\": \"" +
+                                    uid +
+                                    "\","
+                                    "  \"email\": \"testsignin@example.com\","
+                                    "  \"emailVerified\": false,"
+                                    "  \"passwordHash\": \"abcdefg\","
+                                    "  \"lastLoginAt\": \"123\","
+                                    "  \"createdAt\": \"123\"," +
+                                    GetFakeProviderInfo() + tenant_field +
+                                    "}]");
+}
+
+std::string CreateAnonymousGetAccountInfoResponse(
+    const std::string& uid, const std::string& tenant_id) {
+  std::string tenant_field;
+  if (!tenant_id.empty()) {
+    tenant_field = ",\"tenantId\": \"" + tenant_id + "\"";
+  }
+  return FakeSuccessfulResponse("GetAccountInfoResponse",
+                                "\"users\": [{"
+                                "  \"localId\": \"" +
+                                    uid +
+                                    "\","
+                                    "  \"lastLoginAt\": \"123\","
+                                    "  \"createdAt\": \"123\"" +
+                                    tenant_field + "}]");
+}
+
+const RecordedRequest* FindRequestByUrlSubstring(
+    const std::vector<RecordedRequest>& requests, const std::string& substr) {
+  for (const auto& req : requests) {
+    if (req.url.find(substr) != std::string::npos) {
+      return &req;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 class AuthDesktopTest : public ::testing::Test {
@@ -260,7 +429,9 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
@@ -1065,6 +1236,675 @@ TEST(UserViewTest, TestMoveUserView) {
   EXPECT_EQ("dangerm", view4.user_data().uid);
   view2 = std::move(view1);
   EXPECT_EQ("mrsspoon", view2.user_data().uid);
+}
+
+TEST_F(AuthDesktopTest, TenantIdWirePayload_UnauthenticatedRpcsSendTenantId) {
+  ScopedRecordingTransport recorder;
+  firebase_auth_->set_tenant_id("tenant-wire");
+  EXPECT_EQ("tenant-wire", firebase_auth_->tenant_id());
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+      "VerifyPasswordResponse",
+      "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"tok1\","
+      "\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+      "SignupNewUserResponse",
+      "\"localId\": \"u2\",\"idToken\": \"tok2\","
+      "\"refreshToken\": \"ref2\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "verifyCustomToken")] = FakeSuccessfulResponse(
+      "VerifyCustomTokenResponse",
+      "\"localId\": \"u3\",\"idToken\": \"tok3\","
+      "\"refreshToken\": \"ref3\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "verifyAssertion")] = FakeSuccessfulResponse(
+      "VerifyAssertionResponse",
+      "\"localId\": \"u4\",\"idToken\": \"tok4\",\"providerId\": "
+      "\"google.com\","
+      "\"refreshToken\": \"ref4\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoResponseForUser("u1", "tenant-wire");
+  fakes[GetUrlForApi(API_KEY, "createAuthUri")] = FakeSuccessfulResponse(
+      "CreateAuthUriResponse",
+      "\"allProviders\": [\"password\"],\"registered\": true");
+  fakes[GetUrlForApi(API_KEY, "getOobConfirmationCode")] =
+      FakeSuccessfulResponse("GetOobConfirmationCodeResponse",
+                             "\"email\": \"a@b.com\"");
+  InitializeConfigWithFakes(fakes);
+
+  // 1. SignInWithEmailAndPassword -> verifyPassword sends tenantId,
+  //    getAccountInfo omits tenantId.
+  recorder.log().Clear();
+  WaitForFuture(
+      firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* verify_pwd = FindRequestByUrlSubstring(reqs, "verifyPassword");
+    ASSERT_NE(nullptr, verify_pwd);
+    EXPECT_NE(std::string::npos,
+              verify_pwd->post_fields.find("\"tenantId\": \"tenant-wire\""));
+    const auto* acct_info = FindRequestByUrlSubstring(reqs, "getAccountInfo");
+    ASSERT_NE(nullptr, acct_info);
+    EXPECT_EQ(std::string::npos, acct_info->post_fields.find("tenantId"));
+  }
+
+  // 2. CreateUserWithEmailAndPassword -> signupNewUser sends tenantId.
+  recorder.log().Clear();
+  WaitForFuture(
+      firebase_auth_->CreateUserWithEmailAndPassword("a@b.com", "password"));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* sign_up = FindRequestByUrlSubstring(reqs, "signupNewUser");
+    ASSERT_NE(nullptr, sign_up);
+    EXPECT_NE(std::string::npos,
+              sign_up->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 3. SignInWithCustomToken -> verifyCustomToken sends tenantId.
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->SignInWithCustomToken("custom-token"));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* custom_tok =
+        FindRequestByUrlSubstring(reqs, "verifyCustomToken");
+    ASSERT_NE(nullptr, custom_tok);
+    EXPECT_NE(std::string::npos,
+              custom_tok->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 4. SignInWithCredential (email) -> verifyPassword sends tenantId.
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->SignInWithCredential(
+      EmailAuthProvider::GetCredential("a@b.com", "password")));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* verify_pwd = FindRequestByUrlSubstring(reqs, "verifyPassword");
+    ASSERT_NE(nullptr, verify_pwd);
+    EXPECT_NE(std::string::npos,
+              verify_pwd->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 5. SignInAndRetrieveDataWithCredential (IdP) -> verifyAssertion sends
+  //    tenantId.
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->SignInAndRetrieveDataWithCredential(
+      GoogleAuthProvider::GetCredential("google-id-token", "")));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* assertion = FindRequestByUrlSubstring(reqs, "verifyAssertion");
+    ASSERT_NE(nullptr, assertion);
+    EXPECT_NE(std::string::npos,
+              assertion->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 6. SignInAnonymously -> signupNewUser sends tenantId.
+  firebase_auth_->SignOut();
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->SignInAnonymously());
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* sign_up = FindRequestByUrlSubstring(reqs, "signupNewUser");
+    ASSERT_NE(nullptr, sign_up);
+    EXPECT_NE(std::string::npos,
+              sign_up->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 7. FetchProvidersForEmail -> createAuthUri sends tenantId.
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->FetchProvidersForEmail("a@b.com"));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* auth_uri = FindRequestByUrlSubstring(reqs, "createAuthUri");
+    ASSERT_NE(nullptr, auth_uri);
+    EXPECT_NE(std::string::npos,
+              auth_uri->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+
+  // 8. SendPasswordResetEmail -> getOobConfirmationCode sends tenantId.
+  recorder.log().Clear();
+  WaitForFuture(firebase_auth_->SendPasswordResetEmail("a@b.com"));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* oob = FindRequestByUrlSubstring(reqs, "getOobConfirmationCode");
+    ASSERT_NE(nullptr, oob);
+    EXPECT_NE(std::string::npos,
+              oob->post_fields.find("\"tenantId\": \"tenant-wire\""));
+  }
+}
+
+TEST_F(AuthDesktopTest, TenantIdWirePayload_AuthenticatedRpcsOmitTenantId) {
+  ScopedRecordingTransport recorder;
+  firebase_auth_->set_tenant_id("tenant-wire");
+
+  const std::string kSignUpV1Url =
+      std::string(
+          "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=") +
+      API_KEY;
+  const std::string kSecureTokenUrl =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+      "SignupNewUserResponse",
+      "\"localId\": \"u1\",\"idToken\": \"tok1\","
+      "\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoResponseForUser("u1", "tenant-wire");
+  fakes[GetUrlForApi(API_KEY, "setAccountInfo")] =
+      FakeSuccessfulResponse("SetAccountInfoResponse",
+                             "\"localId\": \"u1\",\"email\": \"a@b.com\","
+                             "\"idToken\": \"tok2\",\"refreshToken\": "
+                             "\"ref2\",\"expiresIn\": \"3600\"");
+  fakes[kSignUpV1Url] = FakeSuccessfulResponse(
+      "SignupNewUserResponse",
+      "\"localId\": \"u1\",\"idToken\": \"tok3\","
+      "\"refreshToken\": \"ref3\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "verifyAssertion")] = FakeSuccessfulResponse(
+      "VerifyAssertionResponse",
+      "\"localId\": \"u1\",\"idToken\": \"tok4\",\"providerId\": "
+      "\"google.com\","
+      "\"refreshToken\": \"ref4\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getOobConfirmationCode")] =
+      FakeSuccessfulResponse("GetOobConfirmationCodeResponse",
+                             "\"email\": \"a@b.com\"");
+  fakes[kSecureTokenUrl] = FakeSuccessfulResponse(
+      "\"access_token\": \"acc1\",\"expires_in\": \"3600\","
+      "\"token_type\": \"Bearer\",\"refresh_token\": \"ref5\","
+      "\"id_token\": \"tok5\",\"user_id\": \"u1\",\"project_id\": \"p1\"");
+  fakes[GetUrlForApi(API_KEY, "deleteAccount")] =
+      FakeSuccessfulResponse("DeleteAccountResponse", "");
+  InitializeConfigWithFakes(fakes);
+
+  AuthResult sign_in = WaitForFuture(firebase_auth_->SignInAnonymously());
+  User user = sign_in.user;
+  ASSERT_TRUE(user.is_valid());
+
+  // All subsequent authenticated user operations must omit tenantId.
+  recorder.log().Clear();
+  WaitForFuture(user.Reload());
+  WaitForFuture(user.UpdatePassword("new-password"));
+  User::UserProfile profile;
+  profile.display_name = "Updated Name";
+  WaitForFuture(user.UpdateUserProfile(profile));
+  WaitForFuture(user.LinkWithCredential(
+      EmailAuthProvider::GetCredential("a@b.com", "password")));
+  WaitForFuture(user.LinkWithCredential(
+      GoogleAuthProvider::GetCredential("google-id-token", "")));
+  WaitForFuture(user.SendEmailVerification());
+  WaitForFuture(user.SendEmailVerificationBeforeUpdatingEmail("new@b.com"));
+  WaitForFuture(user.GetToken(true));
+  // Reload so provider_data contains "fake_provider_id" before Unlink.
+  WaitForFuture(user.Reload());
+  WaitForFuture(user.Unlink("fake_provider_id"));
+  WaitForFuture(user.Delete());
+
+  const auto reqs = recorder.log().Snapshot();
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "getAccountInfo"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "setAccountInfo"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "accounts:signUp"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "verifyAssertion"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "getOobConfirmationCode"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "securetoken"));
+  ASSERT_NE(nullptr, FindRequestByUrlSubstring(reqs, "deleteAccount"));
+
+  for (const auto& req : reqs) {
+    EXPECT_EQ(std::string::npos, req.post_fields.find("tenantId"))
+        << "Unexpected tenantId on authenticated RPC " << req.url << ": "
+        << req.post_fields;
+  }
+}
+
+TEST_F(AuthDesktopTest, UserTenantIdPopulatesFromGetAccountInfoAndJwtFallback) {
+  const std::string jwt_tenant = MakeTenantJwt("u1", "tenant-from-jwt");
+
+  // 1. Server GetAccountInfoResponse tenantId wins when present.
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+        "VerifyPasswordResponse",
+        "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+            jwt_tenant +
+            "\",\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateGetAccountInfoResponseForUser("u1", "tenant-from-account-info");
+    InitializeConfigWithFakes(fakes);
+
+    AuthResult res = WaitForFuture(
+        firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+    EXPECT_EQ("tenant-from-account-info", res.user.tenant_id());
+    EXPECT_EQ("tenant-from-account-info",
+              firebase_auth_->current_user().tenant_id());
+  }
+
+  // 2. Falls back to JWT firebase.tenant claim when GetAccountInfo omits it.
+  firebase_auth_->SignOut();
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+        "VerifyPasswordResponse",
+        "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+            jwt_tenant +
+            "\",\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateGetAccountInfoResponseForUser("u1", "");
+    InitializeConfigWithFakes(fakes);
+
+    AuthResult res = WaitForFuture(
+        firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+    EXPECT_EQ("tenant-from-jwt", res.user.tenant_id());
+    EXPECT_EQ("tenant-from-jwt", firebase_auth_->current_user().tenant_id());
+  }
+}
+
+TEST_F(AuthDesktopTest, SignInAnonymouslyIsolatesTenants) {
+  ScopedRecordingTransport recorder;
+
+  // Sign in anonymously in tenant-a.
+  firebase_auth_->set_tenant_id("tenant-a");
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+        "SignupNewUserResponse",
+        "\"localId\": \"anon-a\",\"idToken\": \"" +
+            MakeTenantJwt("anon-a", "tenant-a") +
+            "\",\"refreshToken\": \"ref-a\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateAnonymousGetAccountInfoResponse("anon-a", "tenant-a");
+    InitializeConfigWithFakes(fakes);
+
+    recorder.log().Clear();
+    AuthResult res1 = WaitForFuture(firebase_auth_->SignInAnonymously());
+    EXPECT_TRUE(res1.user.is_anonymous());
+    EXPECT_EQ("anon-a", res1.user.uid());
+    EXPECT_EQ("tenant-a", res1.user.tenant_id());
+    const auto reqs = recorder.log().Snapshot();
+    const auto* sign_up = FindRequestByUrlSubstring(reqs, "signupNewUser");
+    ASSERT_NE(nullptr, sign_up);
+    EXPECT_NE(std::string::npos,
+              sign_up->post_fields.find("\"tenantId\": \"tenant-a\""));
+  }
+
+  // Repeating SignInAnonymously with the same tenant reuses the user (0 RPCs).
+  recorder.log().Clear();
+  AuthResult res_reuse = WaitForFuture(firebase_auth_->SignInAnonymously());
+  EXPECT_EQ("anon-a", res_reuse.user.uid());
+  EXPECT_EQ("tenant-a", res_reuse.user.tenant_id());
+  EXPECT_TRUE(recorder.log().Snapshot().empty());
+
+  // Switching to tenant-b issues a new signupNewUser with tenant-b.
+  firebase_auth_->set_tenant_id("tenant-b");
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+        "SignupNewUserResponse",
+        "\"localId\": \"anon-b\",\"idToken\": \"" +
+            MakeTenantJwt("anon-b", "tenant-b") +
+            "\",\"refreshToken\": \"ref-b\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateAnonymousGetAccountInfoResponse("anon-b", "tenant-b");
+    InitializeConfigWithFakes(fakes);
+
+    recorder.log().Clear();
+    AuthResult res2 = WaitForFuture(firebase_auth_->SignInAnonymously());
+    EXPECT_TRUE(res2.user.is_anonymous());
+    EXPECT_EQ("anon-b", res2.user.uid());
+    EXPECT_EQ("tenant-b", res2.user.tenant_id());
+    const auto reqs = recorder.log().Snapshot();
+    const auto* sign_up = FindRequestByUrlSubstring(reqs, "signupNewUser");
+    ASSERT_NE(nullptr, sign_up);
+    EXPECT_NE(std::string::npos,
+              sign_up->post_fields.find("\"tenantId\": \"tenant-b\""));
+  }
+
+  // Clearing to single-tenant mode issues a new signupNewUser without tenantId.
+  firebase_auth_->set_tenant_id(nullptr);
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "signupNewUser")] = FakeSuccessfulResponse(
+        "SignupNewUserResponse",
+        "\"localId\": \"anon-root\",\"idToken\": \"" +
+            MakeTenantJwt("anon-root", "") +
+            "\",\"refreshToken\": \"ref-root\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateAnonymousGetAccountInfoResponse("anon-root", "");
+    InitializeConfigWithFakes(fakes);
+
+    recorder.log().Clear();
+    AuthResult res3 = WaitForFuture(firebase_auth_->SignInAnonymously());
+    EXPECT_TRUE(res3.user.is_anonymous());
+    EXPECT_EQ("anon-root", res3.user.uid());
+    EXPECT_EQ("", res3.user.tenant_id());
+    const auto reqs = recorder.log().Snapshot();
+    const auto* sign_up = FindRequestByUrlSubstring(reqs, "signupNewUser");
+    ASSERT_NE(nullptr, sign_up);
+    EXPECT_EQ(std::string::npos, sign_up->post_fields.find("tenantId"));
+  }
+}
+
+TEST_F(AuthDesktopTest, ReauthenticateUsesUserTenantIdAfterAuthTenantChanges) {
+  ScopedRecordingTransport recorder;
+  firebase_auth_->set_tenant_id("tenant-a");
+
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+      "VerifyPasswordResponse",
+      "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+          MakeTenantJwt("u1", "tenant-a") +
+          "\",\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "verifyAssertion")] = FakeSuccessfulResponse(
+      "VerifyAssertionResponse",
+      "\"localId\": \"u1\",\"idToken\": \"" + MakeTenantJwt("u1", "tenant-a") +
+          "\",\"providerId\": \"google.com\","
+          "\"refreshToken\": \"ref1\",\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoResponseForUser("u1", "tenant-a");
+  InitializeConfigWithFakes(fakes);
+
+  AuthResult sign_in = WaitForFuture(
+      firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+  User user = sign_in.user;
+  ASSERT_EQ("tenant-a", user.tenant_id());
+
+  // Switch Auth tenant without signing out; reauth must still use user's
+  // original tenant ("tenant-a").
+  firebase_auth_->set_tenant_id("tenant-other");
+
+  recorder.log().Clear();
+  WaitForFuture(user.Reauthenticate(
+      EmailAuthProvider::GetCredential("a@b.com", "password")));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* verify_pwd = FindRequestByUrlSubstring(reqs, "verifyPassword");
+    ASSERT_NE(nullptr, verify_pwd);
+    EXPECT_NE(std::string::npos,
+              verify_pwd->post_fields.find("\"tenantId\": \"tenant-a\""));
+    EXPECT_EQ(std::string::npos, verify_pwd->post_fields.find("tenant-other"));
+  }
+
+  recorder.log().Clear();
+  WaitForFuture(user.ReauthenticateAndRetrieveData(
+      GoogleAuthProvider::GetCredential("google-id-token", "")));
+  {
+    auto reqs = recorder.log().Snapshot();
+    const auto* assertion = FindRequestByUrlSubstring(reqs, "verifyAssertion");
+    ASSERT_NE(nullptr, assertion);
+    EXPECT_NE(std::string::npos,
+              assertion->post_fields.find("\"tenantId\": \"tenant-a\""));
+    EXPECT_EQ(std::string::npos, assertion->post_fields.find("tenant-other"));
+  }
+}
+
+TEST_F(AuthDesktopTest,
+       SameUidDifferentTenantFiresAuthStateChangedAndRejectsCrossTenantReauth) {
+  // Initial notification from SetUp() is 1, sign-in tenant-a is 2,
+  // sign-in same-UID tenant-b is 3.
+  auth_state_listener.ExpectChanges(3);
+
+  // Sign in (uid="u1", tenant="tenant-a").
+  firebase_auth_->set_tenant_id("tenant-a");
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+        "VerifyPasswordResponse",
+        "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+            MakeTenantJwt("u1", "tenant-a") +
+            "\",\"refreshToken\": \"ref-a\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateGetAccountInfoResponseForUser("u1", "tenant-a");
+    InitializeConfigWithFakes(fakes);
+    AuthResult res = WaitForFuture(
+        firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+    EXPECT_EQ("u1", res.user.uid());
+    EXPECT_EQ("tenant-a", res.user.tenant_id());
+  }
+
+  // Switch to (uid="u1", tenant="tenant-b"): same UID, different tenant MUST
+  // fire OnAuthStateChanged.
+  firebase_auth_->set_tenant_id("tenant-b");
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+        "VerifyPasswordResponse",
+        "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+            MakeTenantJwt("u1", "tenant-b") +
+            "\",\"refreshToken\": \"ref-b\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateGetAccountInfoResponseForUser("u1", "tenant-b");
+    InitializeConfigWithFakes(fakes);
+    AuthResult res = WaitForFuture(
+        firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"));
+    EXPECT_EQ("u1", res.user.uid());
+    EXPECT_EQ("tenant-b", res.user.tenant_id());
+    EXPECT_EQ("tenant-b", firebase_auth_->current_user().tenant_id());
+  }
+
+  // Reauthenticating (u1, tenant-b) with backend response for (u1, tenant-a)
+  // must fail with kAuthErrorUserMismatch.
+  {
+    FakeSetT fakes;
+    fakes[GetUrlForApi(API_KEY, "verifyPassword")] = FakeSuccessfulResponse(
+        "VerifyPasswordResponse",
+        "\"localId\": \"u1\",\"email\": \"a@b.com\",\"idToken\": \"" +
+            MakeTenantJwt("u1", "tenant-a") +
+            "\",\"refreshToken\": \"ref-a\",\"expiresIn\": \"3600\"");
+    fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+        CreateGetAccountInfoResponseForUser("u1", "tenant-a");
+    InitializeConfigWithFakes(fakes);
+    WaitForFuture(firebase_auth_->current_user().Reauthenticate(
+                      EmailAuthProvider::GetCredential("a@b.com", "password")),
+                  kAuthErrorUserMismatch);
+    EXPECT_EQ("tenant-b", firebase_auth_->current_user().tenant_id());
+  }
+}
+
+TEST_F(AuthDesktopTest, TokenRefreshSelfHealsEmptyTenantIdFromJwt) {
+  UserData legacy_user;
+  legacy_user.uid = "u1";
+  legacy_user.id_token = "legacy-non-jwt-token";
+  legacy_user.access_token = "legacy-non-jwt-token";
+  legacy_user.refresh_token = "refresh-123";
+  legacy_user.tenant_id = "";
+  UserView::ResetUser(auth_data(), legacy_user);
+  ASSERT_EQ("", firebase_auth_->current_user().tenant_id());
+
+  const std::string refreshed_jwt = MakeTenantJwt("u1", "tenant-healed");
+  const std::string kSecureTokenUrl =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+  InitializeConfigWithAFake(
+      kSecureTokenUrl,
+      FakeSuccessfulResponse(
+          "\"access_token\": \"acc-healed\",\"expires_in\": \"3600\","
+          "\"token_type\": \"Bearer\",\"refresh_token\": \"refresh-456\","
+          "\"id_token\": \"" +
+          refreshed_jwt + "\",\"user_id\": \"u1\",\"project_id\": \"p1\""));
+
+  std::string token =
+      WaitForFuture(firebase_auth_->current_user().GetToken(true));
+  EXPECT_EQ(refreshed_jwt, token);
+  EXPECT_EQ("tenant-healed", firebase_auth_->current_user().tenant_id());
+}
+
+TEST_F(AuthDesktopTest, BackendTenantErrorCodesMapCorrectly) {
+  const std::pair<const char*, AuthError> kCases[] = {
+      {"INVALID_TENANT_ID", kAuthErrorInvalidTenantId},
+      {"TENANT_ID_MISMATCH", kAuthErrorTenantIdMismatch},
+      {"UNSUPPORTED_TENANT_OPERATION", kAuthErrorUnsupportedTenantOperation},
+  };
+  for (const auto& tc : kCases) {
+    InitializeConfigWithAFake(GetUrlForApi(API_KEY, "verifyPassword"),
+                              CreateErrorHttpResponse(tc.first));
+    AuthResult res = WaitForFuture(
+        firebase_auth_->SignInWithEmailAndPassword("a@b.com", "password"),
+        tc.second);
+    EXPECT_FALSE(res.user.is_valid());
+  }
+}
+
+TEST_F(AuthDesktopTest, TenantIdConcurrentReadWriteStress) {
+  constexpr int kIterations = 500;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([this, t]() {
+      for (int i = 0; i < kIterations; ++i) {
+        switch ((i + t) % 4) {
+          case 0:
+            firebase_auth_->set_tenant_id("tenant-a");
+            break;
+          case 1:
+            firebase_auth_->set_tenant_id("tenant-b");
+            break;
+          case 2:
+            firebase_auth_->set_tenant_id("");
+            break;
+          case 3:
+            firebase_auth_->set_tenant_id(nullptr);
+            break;
+        }
+      }
+    });
+  }
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([this]() {
+      for (int i = 0; i < kIterations; ++i) {
+        const std::string value = firebase_auth_->tenant_id();
+        EXPECT_TRUE(value.empty() || value == "tenant-a" ||
+                    value == "tenant-b");
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST_F(AuthDesktopTest, PersistenceRoundTripRestoresTenantId) {
+  auto fake_internal = std::make_unique<FakeUserSecureInternal>();
+  UserDataPersist persist(
+      std::make_unique<firebase::app::secure::UserSecureManager>(
+          std::move(fake_internal)));
+
+  UserData saved_user;
+  saved_user.uid = "persist_uid";
+  saved_user.email = "persist@example.com";
+  saved_user.display_name = "Persist Name";
+  saved_user.photo_url = "https://example.com/photo.png";
+  saved_user.provider_id = "Firebase";
+  saved_user.phone_number = "";
+  saved_user.is_anonymous = false;
+  saved_user.is_email_verified = true;
+  saved_user.id_token = "cached-non-jwt-token";
+  saved_user.refresh_token = "persist_refresh";
+  saved_user.access_token = "cached-non-jwt-token";
+  saved_user.access_token_expiration_date = std::time(nullptr) + 3600;
+  saved_user.has_email_password_credential = true;
+  saved_user.last_sign_in_timestamp = 67890;
+  saved_user.creation_timestamp = 98765;
+  saved_user.tenant_id = "tenant-persisted";
+  UserView::ResetUser(auth_data(), saved_user);
+
+  Future<void> save_future = persist.SaveUserData(auth_data());
+  WaitForFuture(save_future);
+
+  firebase_auth_->SignOut();
+  ASSERT_FALSE(firebase_auth_->current_user().is_valid());
+
+  {
+    MutexLock lock(auth_data()->listeners_mutex);
+    auth_data()->persistent_cache_load_pending.store(true,
+                                                     std::memory_order_release);
+  }
+  Future<std::string> load_future = persist.LoadUserData(auth_data());
+  while (load_future.status() == kFutureStatusPending) {
+  }
+  ASSERT_TRUE(WaitOnLoadPersistence(auth_data()));
+
+  ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+  EXPECT_EQ("persist_uid", firebase_auth_->current_user().uid());
+  EXPECT_EQ("tenant-persisted", firebase_auth_->current_user().tenant_id());
+}
+
+TEST_F(AuthDesktopTest,
+       PersistenceLegacyBlobWithoutTenantIdLoadsAndSelfHealsFromJwt) {
+  const auto encode_legacy_blob = [](const std::string& uid,
+                                     const std::string& id_token) {
+    flatbuffers::FlatBufferBuilder builder;
+    auto fb_uid = builder.CreateString(uid);
+    auto fb_email = builder.CreateString("legacy@example.com");
+    auto fb_display = builder.CreateString("");
+    auto fb_photo = builder.CreateString("");
+    auto fb_provider = builder.CreateString("Firebase");
+    auto fb_phone = builder.CreateString("");
+    auto fb_id_token = builder.CreateString(id_token);
+    auto fb_refresh = builder.CreateString("legacy_refresh");
+    auto fb_access = builder.CreateString(id_token);
+    auto fb_providers =
+        builder.CreateVector<flatbuffers::Offset<UserProviderData>>({});
+    // Omit trailing tenant_id (0) to simulate a legacy FlatBuffer vtable.
+    auto desktop = CreateUserDataDesktop(
+        builder, fb_uid, fb_email, fb_display, fb_photo, fb_provider, fb_phone,
+        /*is_anonymous=*/false, /*is_email_verified=*/true, fb_id_token,
+        fb_refresh, fb_access, std::time(nullptr) + 3600,
+        /*has_email_password_credential=*/true, /*last_sign_in_timestamp=*/100,
+        /*creation_timestamp=*/50, fb_providers);
+    builder.Finish(desktop);
+
+    std::string raw(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                    builder.GetSize());
+    std::string encoded;
+    firebase::app::secure::UserSecureManager::BinaryToAscii(raw, &encoded);
+    return encoded;
+  };
+
+  // Case 1: Legacy blob with non-JWT token loads cleanly with empty tenant_id.
+  {
+    auto fake_internal = std::make_unique<FakeUserSecureInternal>();
+    fake_internal->SaveUserData(
+        firebase_app_->name(),
+        encode_legacy_blob("legacy_single_uid", "non-jwt-token"));
+    UserDataPersist persist(
+        std::make_unique<firebase::app::secure::UserSecureManager>(
+            std::move(fake_internal)));
+
+    {
+      MutexLock lock(auth_data()->listeners_mutex);
+      auth_data()->persistent_cache_load_pending.store(
+          true, std::memory_order_release);
+    }
+    Future<std::string> load_future = persist.LoadUserData(auth_data());
+    while (load_future.status() == kFutureStatusPending) {
+    }
+    ASSERT_TRUE(WaitOnLoadPersistence(auth_data()));
+
+    ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+    EXPECT_EQ("legacy_single_uid", firebase_auth_->current_user().uid());
+    EXPECT_EQ("", firebase_auth_->current_user().tenant_id());
+  }
+
+  // Case 2: Legacy blob with multi-tenant JWT self-heals tenant_id.
+  firebase_auth_->SignOut();
+  {
+    auto fake_internal = std::make_unique<FakeUserSecureInternal>();
+    fake_internal->SaveUserData(
+        firebase_app_->name(),
+        encode_legacy_blob("legacy_mt_uid",
+                           MakeTenantJwt("legacy_mt_uid", "tenant-legacy")));
+    UserDataPersist persist(
+        std::make_unique<firebase::app::secure::UserSecureManager>(
+            std::move(fake_internal)));
+
+    {
+      MutexLock lock(auth_data()->listeners_mutex);
+      auth_data()->persistent_cache_load_pending.store(
+          true, std::memory_order_release);
+    }
+    Future<std::string> load_future = persist.LoadUserData(auth_data());
+    while (load_future.status() == kFutureStatusPending) {
+    }
+    ASSERT_TRUE(WaitOnLoadPersistence(auth_data()));
+
+    ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+    EXPECT_EQ("legacy_mt_uid", firebase_auth_->current_user().uid());
+    EXPECT_EQ("tenant-legacy", firebase_auth_->current_user().tenant_id());
+  }
 }
 
 }  // namespace auth

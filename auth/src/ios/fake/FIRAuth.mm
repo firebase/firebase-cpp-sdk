@@ -68,9 +68,31 @@ static int AuthErrorFromConfig(const char *config_key) {
       if (error_code == "ERROR_EMAIL_ALREADY_IN_USE") return FIRAuthErrorCodeEmailAlreadyInUse;
       if (error_code == "ERROR_INVALID_MESSAGE_PAYLOAD")
         return FIRAuthErrorCodeInvalidMessagePayload;
+      if (error_code == "ERROR_TENANT_ID_MISMATCH") return FIRAuthErrorCodeTenantIDMismatch;
+      if (error_code == "ERROR_UNSUPPORTED_TENANT_OPERATION")
+        return FIRAuthErrorCodeUnsupportedTenantOperation;
     }
   }
   return -1;
+}
+
+- (void)addSignInCallbackWithKey:(NSString *)configKey
+                      completion:(nullable FIRAuthDataResultCallback)completion {
+  FIRAuthDataResult *authResult = [[FIRAuthDataResult alloc] initWithTenantID:self.tenantID];
+  __weak FIRAuth *weakSelf = self;
+  _callbackManager.Add(
+      configKey,
+      ^(id param, NSError *_Nullable error) {
+        FIRAuthDataResult *result = (FIRAuthDataResult *)param;
+        FIRAuth *strongSelf = weakSelf;
+        if (error == nil && result != nil && strongSelf != nil) {
+          strongSelf->_currentUser = result.user;
+        }
+        if (completion != nil) {
+          completion(result, error);
+        }
+      },
+      authResult, AuthErrorFromConfig([configKey UTF8String]));
 }
 
 - (void)updateCurrentUser:(FIRUser *)user completion:(nullable FIRUserUpdateCallback)completion {}
@@ -86,37 +108,31 @@ static int AuthErrorFromConfig(const char *config_key) {
 - (void)signInWithEmail:(NSString *)email
                password:(NSString *)password
              completion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(@"FIRAuth.signInWithEmail:password:completion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.signInWithEmail:password:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInWithEmail:password:completion:"
+                      completion:completion];
 }
 
 - (void)signInWithCredential:(FIRAuthCredential *)credential
                   completion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(@"FIRAuth.signInWithCredential:completion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.signInWithCredential:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInWithCredential:completion:"
+                      completion:completion];
 }
 
 - (void)signInAndRetrieveDataWithCredential:(FIRAuthCredential *)credential
                                  completion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(
-      @"FIRAuth.signInAndRetrieveDataWithCredential:completion:", completion,
-      [[FIRAuthDataResult alloc] init],
-      AuthErrorFromConfig("FIRAuth.signInAndRetrieveDataWithCredential:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInAndRetrieveDataWithCredential:completion:"
+                      completion:completion];
 }
 
 - (void)signInAnonymouslyWithCompletion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(@"FIRAuth.signInAnonymouslyWithCompletion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.signInAnonymouslyWithCompletion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInAnonymouslyWithCompletion:"
+                      completion:completion];
 }
 
 - (void)signInWithCustomToken:(NSString *)token
                    completion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(@"FIRAuth.signInWithCustomToken:completion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.signInWithCustomToken:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInWithCustomToken:completion:"
+                      completion:completion];
 }
 
 - (void)signInWithEmail:(NSString *)email
@@ -126,18 +142,14 @@ static int AuthErrorFromConfig(const char *config_key) {
 - (void)signInWithProvider:(id<FIRFederatedAuthProvider>)provider
                 UIDelegate:(nullable id<FIRAuthUIDelegate>)UIDelegate
                 completion:(nullable FIRAuthDataResultCallback)completion {
-
-  _callbackManager.Add(@"FIRAuth.signInWithProvider:completion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.signInWithProvider:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.signInWithProvider:completion:" completion:completion];
 }
 
 - (void)createUserWithEmail:(NSString *)email
                    password:(NSString *)password
                  completion:(nullable FIRAuthDataResultCallback)completion {
-  _callbackManager.Add(@"FIRAuth.createUserWithEmail:password:completion:", completion,
-                       [[FIRAuthDataResult alloc] init],
-                       AuthErrorFromConfig("FIRAuth.createUserWithEmail:password:completion:"));
+  [self addSignInCallbackWithKey:@"FIRAuth.createUserWithEmail:password:completion:"
+                      completion:completion];
 }
 
 - (void)confirmPasswordResetWithCode:(NSString *)code
@@ -167,6 +179,7 @@ static int AuthErrorFromConfig(const char *config_key) {
                    completion:(nullable FIRSendSignInLinkToEmailCallback)completion {}
 
 - (BOOL)signOut:(NSError *_Nullable *_Nullable)error {
+  _currentUser = nil;
   return YES;
 }
 

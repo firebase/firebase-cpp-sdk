@@ -59,6 +59,8 @@ table Request {
   nonce:string;
 
   newEmail:string;
+
+  tenantId:string;
 }
 
 root_type Request;

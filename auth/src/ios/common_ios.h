@@ -26,6 +26,7 @@
 // This needs to be after the FIRAuthInterop import
 #import "FirebaseAuth-Swift.h"
 
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
 #include "app/src/util_ios.h"
 #include "auth/src/common.h"
@@ -46,6 +47,9 @@ OBJ_C_PTR_WRAPPER(FIRCPPAuthListenerHandle);
 struct AuthDataIos {
   FIRAuthPointer fir_auth;
   FIRCPPAuthListenerHandlePointer listener_handle;
+  // Serializes C++ Auth::tenant_id() / Auth::set_tenant_id() calls.
+  // Strictly a leaf lock.
+  mutable Mutex tenant_id_mutex;
 };
 
 // Invokes a private Credential constructor only accessible by friends of the

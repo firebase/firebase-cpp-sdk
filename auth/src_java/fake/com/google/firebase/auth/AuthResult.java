@@ -18,8 +18,18 @@ package com.google.firebase.auth;
 
 /** Fake AuthResult */
 public final class AuthResult {
+  private final FirebaseUser user;
+
+  AuthResult() {
+    this(null);
+  }
+
+  AuthResult(String tenantId) {
+    this.user = new FirebaseUser(tenantId);
+  }
+
   FirebaseUser getUser() {
-    return new FirebaseUser();
+    return user;
   }
 
   AdditionalUserInfo getAdditionalUserInfo() {

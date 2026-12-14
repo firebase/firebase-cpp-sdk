@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <string>
 
 #include "app_framework.h"  // NOLINT
@@ -322,6 +323,75 @@ TEST_F(FirebaseAuthTest, TestAnonymousSignin) {
   EXPECT_TRUE(auth_->current_user().is_valid());
   EXPECT_TRUE(auth_->current_user().is_anonymous());
   DeleteUser();
+}
+
+TEST_F(FirebaseAuthTest, TestTenantId) {
+  // Default Auth instance starts without a tenant ID, and an invalid User
+  // reports an empty tenant ID.
+  EXPECT_EQ(auth_->tenant_id(), "");
+  firebase::auth::User invalid_user;
+  EXPECT_EQ(invalid_user.tenant_id(), "");
+
+  // Single-tenant sign-in reports an empty tenant ID on the signed-in user.
+  SignInAnonymously();
+  ASSERT_TRUE(auth_->current_user().is_valid());
+  EXPECT_EQ(auth_->current_user().tenant_id(), "");
+  DeleteUser();
+  SignOut();
+
+  // Exercise set_tenant_id() / tenant_id() on an isolated named App/Auth
+  // instance so Android's non-clearable FirebaseAuth.setTenantId() cannot
+  // affect the default Auth instance used by subsequent tests.
+  firebase::AppOptions options = app_->options();
+#if defined(__ANDROID__)
+  std::unique_ptr<firebase::App> tenant_app(firebase::App::Create(
+      options, "tenant_id_test_app", app_framework::GetJniEnv(),
+      app_framework::GetActivity()));
+#else
+  std::unique_ptr<firebase::App> tenant_app(
+      firebase::App::Create(options, "tenant_id_test_app"));
+#endif  // defined(__ANDROID__)
+  ASSERT_NE(tenant_app.get(), nullptr);
+
+  firebase::InitResult init_result =
+      firebase::kInitResultFailedMissingDependency;
+  std::unique_ptr<firebase::auth::Auth> tenant_auth(
+      firebase::auth::Auth::GetAuth(tenant_app.get(), &init_result));
+  ASSERT_EQ(init_result, firebase::kInitResultSuccess);
+  ASSERT_NE(tenant_auth.get(), nullptr);
+
+  EXPECT_EQ(tenant_auth->tenant_id(), "");
+  tenant_auth->set_tenant_id(nullptr);
+  EXPECT_EQ(tenant_auth->tenant_id(), "");
+  tenant_auth->set_tenant_id("");
+  EXPECT_EQ(tenant_auth->tenant_id(), "");
+
+  tenant_auth->set_tenant_id("test-tenant-a");
+  EXPECT_EQ(tenant_auth->tenant_id(), "test-tenant-a");
+  EXPECT_EQ(auth_->tenant_id(), "");
+
+  tenant_auth->set_tenant_id("test-tenant-b");
+  EXPECT_EQ(tenant_auth->tenant_id(), "test-tenant-b");
+
+#if defined(__ANDROID__)
+  // Android FirebaseAuth rejects empty/null tenant IDs; clearing logs a
+  // warning and preserves the active tenant ID without throwing.
+  tenant_auth->set_tenant_id("");
+  EXPECT_EQ(tenant_auth->tenant_id(), "test-tenant-b");
+  tenant_auth->set_tenant_id(nullptr);
+  EXPECT_EQ(tenant_auth->tenant_id(), "test-tenant-b");
+#else
+  tenant_auth->set_tenant_id("");
+  EXPECT_EQ(tenant_auth->tenant_id(), "");
+  tenant_auth->set_tenant_id("test-tenant-c");
+  EXPECT_EQ(tenant_auth->tenant_id(), "test-tenant-c");
+  tenant_auth->set_tenant_id(nullptr);
+  EXPECT_EQ(tenant_auth->tenant_id(), "");
+#endif  // defined(__ANDROID__)
+
+  tenant_auth.reset();
+  tenant_app.reset();
+  ProcessEvents(100);
 }
 
 // TODO(jonsimantov): Add TestDeleteUser.

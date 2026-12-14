@@ -29,6 +29,15 @@ const char* GetApiKey(const AuthData& auth_data) {
   return static_cast<const AuthImpl*>(auth_data.auth_impl)->api_key.c_str();
 }
 
+std::string GetTenantId(const AuthData& auth_data) {
+  if (!auth_data.auth_impl) {
+    return std::string();
+  }
+  const auto* auth_impl = static_cast<const AuthImpl*>(auth_data.auth_impl);
+  MutexLock lock(auth_impl->tenant_id_mutex);
+  return auth_impl->tenant_id;
+}
+
 void CompletePromise(Promise<AuthResult>* const promise,
                      const AuthResult& auth_result) {
   FIREBASE_ASSERT_RETURN_VOID(promise);

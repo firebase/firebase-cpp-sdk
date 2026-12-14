@@ -43,6 +43,29 @@ TEST(VerifyPasswordTest, TestVerifyPasswordRequest) {
       request.options().post_fields);
 }
 
+TEST(VerifyPasswordTest, TestVerifyPasswordRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  VerifyPasswordRequest with_tenant(*app, "APIKEY", "abc@email", "pwd",
+                                    "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"abc@email\",\n"
+      "  \"password\": \"pwd\",\n"
+      "  \"returnSecureToken\": true,\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant.options().post_fields);
+
+  VerifyPasswordRequest with_null(*app, "APIKEY", "abc@email", "pwd", nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null.options().post_fields.find("tenantId"));
+
+  VerifyPasswordRequest with_empty(*app, "APIKEY", "abc@email", "pwd", "");
+  EXPECT_EQ(std::string::npos,
+            with_empty.options().post_fields.find("tenantId"));
+}
+
 TEST(VerifyPasswordTest, TestVerifyPasswordRequestWithEmulator) {
   std::unique_ptr<App> app(testing::CreateApp());
   Auth::GetAuth(app.get())->UseEmulator("localhost", 9099);

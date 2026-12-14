@@ -53,6 +53,16 @@ TEST(DeleteAccountTest, TestDeleteAccountRequestWithEmulator) {
       request.options().url);
 }
 
+TEST(DeleteAccountTest, TestDeleteAccountRequestOmitsTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+
+  DeleteAccountRequest request(*app, "APIKEY");
+  request.SetIdToken("token");
+  EXPECT_EQ(std::string::npos, request.options().post_fields.find("tenantId"));
+}
+
 // Test DeleteAccountResponse
 TEST(DeleteAccountTest, TestDeleteAccountResponse) {
   std::unique_ptr<App> app(testing::CreateApp());

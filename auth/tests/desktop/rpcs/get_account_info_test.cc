@@ -52,6 +52,15 @@ TEST(GetAccountInfoTest, TestGetAccountInfoRequestWithEmulator) {
       request.options().url);
 }
 
+TEST(GetAccountInfoTest, TestGetAccountInfoRequestOmitsTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+
+  GetAccountInfoRequest request(*app, "APIKEY", "token");
+  EXPECT_EQ(std::string::npos, request.options().post_fields.find("tenantId"));
+}
+
 // Test GetAccountInfoResponse
 TEST(GetAccountInfoTest, TestGetAccountInfoResponse) {
   std::unique_ptr<App> app(App::Create(AppOptions()));
@@ -86,6 +95,32 @@ TEST(GetAccountInfoTest, TestGetAccountInfoResponse) {
   EXPECT_FALSE(response.email_verified());
   EXPECT_EQ("abcdefg", response.password_hash());
   EXPECT_EQ("519", response.phone_number());
+  EXPECT_EQ("", response.tenant_id());
+}
+
+TEST(GetAccountInfoTest, TestGetAccountInfoResponseWithTenantId) {
+  GetAccountInfoResponse response;
+  const char body[] =
+      "{\n"
+      " \"kind\": \"identitytoolkit#GetAccountInfoResponse\",\n"
+      " \"users\": [\n"
+      "  {\n"
+      "   \"localId\": \"localid123\",\n"
+      "   \"tenantId\": \"tenant-123\"\n"
+      "  }\n"
+      " ]\n"
+      "}";
+  response.ProcessBody(body, sizeof(body));
+  response.MarkCompleted();
+  EXPECT_EQ("localid123", response.local_id());
+  EXPECT_EQ("tenant-123", response.tenant_id());
+
+  GetAccountInfoResponse empty_response;
+  const char empty_body[] =
+      "{\"kind\": \"identitytoolkit#GetAccountInfoResponse\", \"users\": []}";
+  empty_response.ProcessBody(empty_body, sizeof(empty_body));
+  empty_response.MarkCompleted();
+  EXPECT_EQ("", empty_response.tenant_id());
 }
 
 }  // namespace auth

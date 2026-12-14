@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "app/rest/request.h"
@@ -44,6 +45,8 @@ namespace auth {
 using firebase::callback::NewCallback;
 
 const char* GetApiKey(const AuthData& auth_data);
+
+std::string GetTenantId(const AuthData& auth_data);
 
 // Same as the version for Promise<User*>, but additionally extracts
 // AdditionalUserInfo from AuthenticationResult if it was successful.

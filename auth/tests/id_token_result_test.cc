@@ -226,6 +226,64 @@ TEST(IdTokenResultTest, EqualityOperators) {
   EXPECT_NE(r1, r2);
 }
 
+TEST(IdTokenResultTest, ExtractTenantIdFromValidToken) {
+  const std::string token =
+      MakeJwt("{\"alg\":\"RS256\"}",
+              "{\"sub\":\"user_123\",\"firebase\":{\"tenant\":\"tenant-abc\","
+              "\"sign_in_provider\":\"password\"}}");
+  EXPECT_EQ("tenant-abc", ExtractTenantIdFromIdToken(token));
+}
+
+TEST(IdTokenResultTest, ExtractTenantIdMissingOrInvalidClaims) {
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(""));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken("not-a-jwt"));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken("header.payload"));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken("header.payload.sig.extra"));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken("header..sig"));
+
+  // Missing "firebase" claim.
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(
+                    MakeJwt("{\"alg\":\"none\"}", "{\"sub\":\"u1\"}")));
+
+  // Non-map "firebase" claim.
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(MakeJwt(
+                    "{\"alg\":\"none\"}", "{\"firebase\":\"not-a-map\"}")));
+
+  // Missing "tenant" inside "firebase".
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(MakeJwt(
+                    "{\"alg\":\"none\"}",
+                    "{\"firebase\":{\"sign_in_provider\":\"password\"}}")));
+
+  // Non-string "tenant" inside "firebase".
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(MakeJwt(
+                    "{\"alg\":\"none\"}", "{\"firebase\":{\"tenant\":42}}")));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(MakeJwt(
+                    "{\"alg\":\"none\"}", "{\"firebase\":{\"tenant\":true}}")));
+}
+
+TEST(IdTokenResultTest, MalformedTokenHighBitBytesDoNotReadOutOfBounds) {
+  // Exercise every high-bit byte (0x80..0xFF) across all four positions of
+  // Base64Decode's 4-byte input quantum.
+  std::string all_high_bytes;
+  all_high_bytes.reserve(128);
+  for (int b = 0x80; b <= 0xFF; ++b) {
+    all_high_bytes.push_back(static_cast<char>(b));
+  }
+  const std::string bulk_token = "eyJhbGciOiJub25lIn0." + all_high_bytes + ".s";
+  IdTokenResult result;
+  EXPECT_FALSE(ParseIdToken(bulk_token, &result));
+  EXPECT_EQ("", ExtractTenantIdFromIdToken(bulk_token));
+
+  for (int pos = 0; pos < 4; ++pos) {
+    std::string quad = "AAAA";
+    quad[pos] = static_cast<char>(0x80 + pos * 0x20);
+    const std::string token = "eyJhbGciOiJub25lIn0." + quad + ".sig";
+    IdTokenResult pos_result;
+    EXPECT_FALSE(ParseIdToken(token, &pos_result));
+    EXPECT_EQ("", ExtractTenantIdFromIdToken(token));
+  }
+}
+
 }  // namespace
 }  // namespace auth
 }  // namespace firebase

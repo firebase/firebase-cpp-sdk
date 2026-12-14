@@ -399,15 +399,19 @@ void PerformReauthFlow(AuthDataHandle<FutureResultT, RequestT>* const handle) {
   }
 
   std::string current_uid;
-  const bool is_user_logged_in = UserView::TryRead(
-      handle->auth_data,
-      [&](const UserView::Reader& user) { current_uid = user->uid; });
+  std::string current_tenant_id;
+  const bool is_user_logged_in =
+      UserView::TryRead(handle->auth_data, [&](const UserView::Reader& user) {
+        current_uid = user->uid;
+        current_tenant_id = user->tenant_id;
+      });
   if (!is_user_logged_in) {
     FailPromise(&handle->promise, kAuthErrorNoSignedInUser);
     return;
   }
 
-  if (authentication_result.uid() == current_uid) {
+  if (authentication_result.uid() == current_uid &&
+      authentication_result.tenant_id() == current_tenant_id) {
     const AuthResult auth_result =
         authentication_result.SetAsCurrentUser(handle->auth_data);
 
@@ -432,8 +436,16 @@ Future<ResultT> DoReauthenticate(Promise<ResultT> promise,
     return promise.LastResult();
   }
 
-  auto request =
-      CreateRequestFromCredential(auth_data, provider, raw_credential);
+  std::string user_tenant_id;
+  const bool is_user_logged_in = UserView::TryRead(
+      auth_data,
+      [&](const UserView::Reader& user) { user_tenant_id = user->tenant_id; });
+  if (!is_user_logged_in) {
+    return promise.InvalidateLastResult();
+  }
+
+  auto request = CreateRequestFromCredential(
+      auth_data, provider, raw_credential, user_tenant_id.c_str());
 
   // Note: no need to get fresh tokens for reauthentication
   if (provider == kEmailPasswordAuthProviderId) {
@@ -471,6 +483,12 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
   // to protect it.
   if (future.error() == firebase::app::secure::kNoEntry) {
     LogDebug(future.error_message());
+    return;
+  }
+  if (future.error() != 0 || future.result() == nullptr) {
+    LogWarning("Auth: Error loading persistent user data (%d): %s",
+               future.error(),
+               future.error_message() ? future.error_message() : "");
     return;
   }
 
@@ -518,6 +536,12 @@ void AssignLoadedData(const Future<std::string>& future, AuthData* auth_data) {
       userData->has_email_password_credential();
   loaded_user.last_sign_in_timestamp = userData->last_sign_in_timestamp();
   loaded_user.creation_timestamp = userData->creation_timestamp();
+  if (userData->tenant_id() != nullptr) {
+    loaded_user.tenant_id = userData->tenant_id()->c_str();
+  }
+  if (loaded_user.tenant_id.empty() && !loaded_user.id_token.empty()) {
+    loaded_user.tenant_id = ExtractTenantIdFromIdToken(loaded_user.id_token);
+  }
 
   std::vector<UserInfoImpl> loaded_provider_data;
   const auto& provider_data = userData->provider_data();
@@ -618,13 +642,14 @@ Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
   auto id_token = builder.CreateString(user->id_token);
   auto refresh_token = builder.CreateString(user->refresh_token);
   auto access_token = builder.CreateString(user->access_token);
+  auto tenant_id = builder.CreateString(user->tenant_id);
 
   auto desktop = CreateUserDataDesktop(
       builder, uid, email, display_name, photo_url, provider_id, phone_number,
       user->is_anonymous, user->is_email_verified, id_token, refresh_token,
       access_token, user->access_token_expiration_date,
       user->has_email_password_credential, user->last_sign_in_timestamp,
-      user->creation_timestamp, provider_data_list);
+      user->creation_timestamp, provider_data_list, tenant_id);
   builder.Finish(desktop);
 
   std::string save_string;
@@ -1095,6 +1120,14 @@ bool User::is_anonymous() const {
   }
   const auto user_view = UserView::GetReader(auth_data_);
   return user_view.IsValid() ? user_view->is_anonymous : true;
+}
+
+std::string User::tenant_id() const {
+  if (auth_data_ == nullptr) {
+    return "";
+  }
+  const auto user_view = UserView::GetReader(auth_data_);
+  return user_view.IsValid() ? user_view->tenant_id : std::string();
 }
 
 std::string User::uid() const {

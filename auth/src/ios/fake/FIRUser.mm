@@ -39,6 +39,10 @@ NS_ASSUME_NONNULL_BEGIN
 @synthesize phoneNumber = _phoneNumber;
 
 - (instancetype)init {
+  return [self initWithTenantID:nil];
+}
+
+- (instancetype)initWithTenantID:(nullable NSString *)tenantID {
   self = [super init];
   if (self) {
     _anonymous = YES;
@@ -48,6 +52,7 @@ NS_ASSUME_NONNULL_BEGIN
     _email = @"fake email";
     _phoneNumber = @"fake phone number";
     _metadata = [[FIRUserMetadata alloc] init];
+    _tenantID = [tenantID copy];
   }
   return self;
 }
@@ -82,14 +87,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reauthenticateWithCredential:(FIRAuthCredential *)credential
                           completion:(nullable FIRAuthDataResultCallback)completion {
   _callbackManager.Add(@"FIRUser.reauthenticateWithCredential:completion:", completion,
-                       [[FIRAuthDataResult alloc] init]);
+                       [[FIRAuthDataResult alloc] initWithTenantID:_tenantID]);
 }
 
 - (void)
       reauthenticateAndRetrieveDataWithCredential:(FIRAuthCredential *) credential
                                        completion:(nullable FIRAuthDataResultCallback) completion {
   _callbackManager.Add(@"FIRUser.reauthenticateAndRetrieveDataWithCredential:completion:",
-                       completion, [[FIRAuthDataResult alloc] init]);
+                       completion, [[FIRAuthDataResult alloc] initWithTenantID:_tenantID]);
 }
 
 - (void)getIDTokenResultWithCompletion:(nullable FIRAuthTokenResultCallback)completion {}
@@ -111,7 +116,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)linkWithCredential:(FIRAuthCredential *)credential
                 completion:(nullable FIRAuthDataResultCallback)completion {
   _callbackManager.Add(@"FIRUser.linkWithCredential:completion:", completion,
-                       [[FIRAuthDataResult alloc] init]);
+                       [[FIRAuthDataResult alloc] initWithTenantID:_tenantID]);
 }
 
 - (void)sendEmailVerificationWithCompletion:
@@ -122,13 +127,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)linkAndRetrieveDataWithCredential:(FIRAuthCredential *) credential
                                completion:(nullable FIRAuthDataResultCallback) completion {
   _callbackManager.Add(@"FIRUser.linkAndRetrieveDataWithCredential:completion:", completion,
-                       [[FIRAuthDataResult alloc] init]);
+                       [[FIRAuthDataResult alloc] initWithTenantID:_tenantID]);
 }
 
 - (void)unlinkFromProvider:(NSString *)provider
                 completion:(nullable FIRAuthResultCallback)completion {
   _callbackManager.Add(@"FIRUser.unlinkFromProvider:completion:", completion,
-                       [[FIRUser alloc] init]);
+                       [[FIRUser alloc] initWithTenantID:_tenantID]);
 }
 
 - (void)sendEmailVerificationWithActionCodeSettings:(FIRActionCodeSettings *)actionCodeSettings

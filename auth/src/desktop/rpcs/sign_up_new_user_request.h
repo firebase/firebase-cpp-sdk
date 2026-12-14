@@ -31,12 +31,14 @@ namespace auth {
 class SignUpNewUserRequest : public AuthRequest {
  public:
   // Initializer for anonymous sign-in.
-  explicit SignUpNewUserRequest(::firebase::App& app, const char* api_key);
+  explicit SignUpNewUserRequest(::firebase::App& app, const char* api_key,
+                                const char* tenant_id = nullptr);
 
   // initializer for sign-in with email and password.
   SignUpNewUserRequest(::firebase::App& app, const char* api_key,
                        const char* email, const char* password,
-                       const char* display_name);
+                       const char* display_name,
+                       const char* tenant_id = nullptr);
 
  private:
   void SetUrl(const char* api_key);

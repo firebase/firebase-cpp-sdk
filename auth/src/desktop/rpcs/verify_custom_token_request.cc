@@ -26,7 +26,8 @@ namespace auth {
 
 VerifyCustomTokenRequest::VerifyCustomTokenRequest(::firebase::App& app,
                                                    const char* api_key,
-                                                   const char* token)
+                                                   const char* token,
+                                                   const char* tenant_id)
     : AuthRequest(app, request_resource_data, true) {
   FIREBASE_ASSERT_RETURN_VOID(api_key);
 
@@ -42,6 +43,7 @@ VerifyCustomTokenRequest::VerifyCustomTokenRequest(::firebase::App& app,
     LogError("No token given.");
   }
   application_data_->returnSecureToken = true;
+  SetTenantIdInternal(tenant_id);
   UpdatePostFields();
 }
 

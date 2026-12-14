@@ -26,8 +26,22 @@ import java.util.List;
 
 /** Fake FirebaseUser (not completed yet). */
 public final class FirebaseUser extends UserInfo {
+  private final String tenantId;
+
+  FirebaseUser() {
+    this(null);
+  }
+
+  FirebaseUser(String tenantId) {
+    this.tenantId = tenantId;
+  }
+
   public boolean isAnonymous() {
     return true;
+  }
+
+  public String getTenantId() {
+    return tenantId;
   }
 
   public Task<GetTokenResult> getIdToken(boolean forceRefresh) {
@@ -71,7 +85,8 @@ public final class FirebaseUser extends UserInfo {
   }
 
   public Task<AuthResult> linkWithCredential(AuthCredential credential) {
-    Task<AuthResult> result = Task.forResult("FirebaseUser.linkWithCredential", new AuthResult());
+    Task<AuthResult> result =
+        Task.forResult("FirebaseUser.linkWithCredential", new AuthResult(this.tenantId));
     TickerAndroid.register(result);
     return result;
   }
@@ -107,14 +122,14 @@ public final class FirebaseUser extends UserInfo {
    */
   public Task<AuthResult> startActivityForLinkWithProvider(
       Activity activity, FederatedAuthProvider federatedAuthProvider) {
-    Task<AuthResult> result =
-        Task.forResult("FirebaseUser.startActivityForLinkWithProvider", new AuthResult());
+    Task<AuthResult> result = Task.forResult(
+        "FirebaseUser.startActivityForLinkWithProvider", new AuthResult(this.tenantId));
     TickerAndroid.register(result);
     return result;
   }
 
   public Task<AuthResult> unlink(String provider) {
-    Task<AuthResult> result = Task.forResult("FirebaseUser.unlink", new AuthResult());
+    Task<AuthResult> result = Task.forResult("FirebaseUser.unlink", new AuthResult(this.tenantId));
     TickerAndroid.register(result);
     return result;
   }
@@ -137,7 +152,7 @@ public final class FirebaseUser extends UserInfo {
 
   public Task<AuthResult> reauthenticateAndRetrieveData(AuthCredential credential) {
     Task<AuthResult> result =
-        Task.forResult("FirebaseUser.reauthenticateAndRetrieveData", new AuthResult());
+        Task.forResult("FirebaseUser.reauthenticateAndRetrieveData", new AuthResult(this.tenantId));
     TickerAndroid.register(result);
     return result;
   }
@@ -174,8 +189,8 @@ public final class FirebaseUser extends UserInfo {
    */
   public Task<AuthResult> startActivityForReauthenticateWithProvider(
       Activity activity, FederatedAuthProvider federatedAuthProvider) {
-    Task<AuthResult> result =
-        Task.forResult("FirebaseUser.startActivityForReauthenticateWithProvider", new AuthResult());
+    Task<AuthResult> result = Task.forResult(
+        "FirebaseUser.startActivityForReauthenticateWithProvider", new AuthResult(this.tenantId));
     TickerAndroid.register(result);
     return result;
   }

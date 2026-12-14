@@ -27,7 +27,8 @@ namespace auth {
 VerifyPasswordRequest::VerifyPasswordRequest(::firebase::App& app,
                                              const char* api_key,
                                              const char* email,
-                                             const char* password)
+                                             const char* password,
+                                             const char* tenant_id)
     : AuthRequest(app, request_resource_data, true) {
   FIREBASE_ASSERT_RETURN_VOID(api_key);
 
@@ -48,6 +49,7 @@ VerifyPasswordRequest::VerifyPasswordRequest(::firebase::App& app,
     LogError("No password given");
   }
   application_data_->returnSecureToken = true;
+  SetTenantIdInternal(tenant_id);
   UpdatePostFields();
 }
 

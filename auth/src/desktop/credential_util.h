@@ -38,14 +38,15 @@ namespace auth {
 // correct object. The assumption is that it points to CredentialImpl which
 // contains a pointer to a IdentityProviderCredential.
 std::unique_ptr<VerifyAssertionRequest> CreateVerifyAssertionRequest(
-    const AuthData& auth_data, const void* raw_credential_impl);
+    const AuthData& auth_data, const void* raw_credential_impl,
+    const char* tenant_id = nullptr);
 
 // Creates either a VerifyPasswordRequest (if it's email credential) or
 // a VerifyAssertionRequest (if it's one of OAuth providers), assuming that the
 // given void pointer refers to a CredentialImpl*.
 std::unique_ptr<rest::Request> CreateRequestFromCredential(
     AuthData* const auth_data, const std::string& provider,
-    const void* raw_credential);
+    const void* raw_credential, const char* tenant_id = nullptr);
 
 // Extracts a pointer to EmailAuthCredential* from the given void pointer (which
 // must actually be CredentialImpl*).

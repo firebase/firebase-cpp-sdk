@@ -174,6 +174,41 @@ class Auth {
   /// set_language_code().
   void UseAppLanguage();
 
+#if !defined(SWIG)
+  /// The tenant ID for this Auth instance, or an empty string if unset
+  /// (single-tenant mode).
+  ///
+  /// When set, subsequent sign-in, sign-up, password reset, and provider
+  /// lookup operations target the specified Identity Platform tenant.
+  ///
+  /// On iOS, `FIRAuth` asynchronously hydrates persisted user state and its
+  /// tenant ID from the keychain on startup, so `tenant_id()` may briefly
+  /// return an empty string until hydration completes.
+  std::string tenant_id() const;
+
+  /// Sets the tenant ID for subsequent auth operations on this Auth instance.
+  ///
+  /// Changing the tenant ID does not sign out the currently signed-in user.
+  /// Call `SignOut()` before switching tenants for consistent behavior across
+  /// platforms:
+  /// - On iOS, mutating a signed-in `User` after changing `set_tenant_id()`
+  ///   without signing out fails with `kAuthErrorTenantIdMismatch`.
+  /// - On iOS and Android, `SignInAnonymously()` returns the existing anonymous
+  ///   user even if `set_tenant_id()` changed; Desktop creates a new anonymous
+  ///   user when the active tenant differs from the signed-in user's tenant.
+  /// - On iOS, avoid calling `set_tenant_id()` concurrently with in-flight
+  ///   asynchronous auth operations because `FIRAuth.tenantID` is not
+  ///   synchronized internally against background SDK requests.
+  ///
+  /// Passing `nullptr` or an empty string (`""`) resets the instance to
+  /// single-tenant mode on iOS and Desktop. On Android, the Firebase Android
+  /// SDK rejects empty tenant IDs and provides no clear API; passing `nullptr`
+  /// or `""` when a tenant is already set logs a warning and leaves the active
+  /// tenant ID unchanged. Create a separate named `App` and `Auth` instance on
+  /// Android if your app needs both single-tenant and tenant-scoped auth.
+  void set_tenant_id(const char* tenant_id);
+#endif  // !defined(SWIG)
+
   // ----- Providers -------------------------------------------------------
   /// Asynchronously requests the IDPs (identity providers) that can be used
   /// for the given email address.

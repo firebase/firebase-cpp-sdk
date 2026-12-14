@@ -92,6 +92,9 @@ struct UserData : public UserInfoImpl {
 
   /// The Firebase user creation UTC timestamp in milliseconds.
   uint64_t creation_timestamp;
+
+  // The tenant ID associated with the user, if any.
+  std::string tenant_id;
 };
 
 // LINT.ThenChange(//depot_firebase_cpp/auth/client/cpp/src/desktop/user_data.fbs)

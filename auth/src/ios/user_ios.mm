@@ -385,6 +385,18 @@ bool User::is_anonymous() const {
   return ValidUser(auth_data_) ? UserImpl(auth_data_).anonymous : false;
 }
 
+std::string User::tenant_id() const {
+  if (!auth_data_) return "";
+  FIRUser *fir_user = nil;
+  {
+    MutexLock lock(auth_data_->future_impl.mutex());
+    if (auth_data_->user_impl != nullptr) {
+      fir_user = UserImpl(auth_data_);
+    }
+  }
+  return fir_user ? StringFromNSString(fir_user.tenantID) : "";
+}
+
 std::string User::uid() const {
   return ValidUser(auth_data_) ? StringFromNSString(UserImpl(auth_data_).uid) : "";
 }

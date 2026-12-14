@@ -31,6 +31,7 @@ NS_SWIFT_NAME(AuthDataResult)
 
 #if defined(FIREBASE_AUTH_TESTING)
 - (instancetype)init;
+- (instancetype)initWithTenantID:(nullable NSString *)tenantID;
 #else
 /** @fn init
     @brief This class should not be initialized manually. `FIRAuthDataResult` instance is

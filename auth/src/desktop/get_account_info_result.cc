@@ -41,6 +41,7 @@ GetAccountInfoResult GetAccountInfoResult::FromResponse(
       response.password_hash().length() > 0;
   result.user_impl_.creation_timestamp = response.created_at();
   result.user_impl_.last_sign_in_timestamp = response.last_login_at();
+  result.user_impl_.tenant_id = response.tenant_id();
 
   result.provider_data_ = ParseProviderUserInfo(response);
 
@@ -61,6 +62,9 @@ void GetAccountInfoResult::MergeToUser(UserView::Writer& user) const {
       user_impl_.has_email_password_credential;
   user->creation_timestamp = user_impl_.creation_timestamp;
   user->last_sign_in_timestamp = user_impl_.last_sign_in_timestamp;
+  if (!user_impl_.tenant_id.empty()) {
+    user->tenant_id = user_impl_.tenant_id;
+  }
   // If the account info has an email, make sure is_anonymous is false
   if (!user_impl_.email.empty() && user_impl_.has_email_password_credential) {
     user->is_anonymous = false;

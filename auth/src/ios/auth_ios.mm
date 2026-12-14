@@ -107,6 +107,8 @@ static const struct {
     {FIRAuthErrorCodeWebContextCancelled, kAuthErrorWebContextCancelled},
     {FIRAuthErrorCodeWrongPassword, kAuthErrorWrongPassword},
     {FIRAuthErrorCodeInvalidProviderID, kAuthErrorInvalidProviderId},
+    {FIRAuthErrorCodeTenantIDMismatch, kAuthErrorTenantIdMismatch},
+    {FIRAuthErrorCodeUnsupportedTenantOperation, kAuthErrorUnsupportedTenantOperation},
     {FIRAuthErrorCodeWebSignInUserInteractionFailure,
      kAuthErrorFederatedSignInUserInteractionFailure},
     // TODO(b/137141080): Handle New Thick Client Error
@@ -334,6 +336,28 @@ void Auth::set_language_code(const char *language_code) {
 void Auth::UseAppLanguage() {
   if (!auth_data_) return;
   [AuthImpl(auth_data_) useAppLanguage];
+}
+
+std::string Auth::tenant_id() const {
+  if (!auth_data_ || !auth_data_->auth_impl) return "";
+  const auto *auth_data_ios = static_cast<const AuthDataIos *>(auth_data_->auth_impl);
+  MutexLock lock(auth_data_ios->tenant_id_mutex);
+  return util::StringFromNSString(auth_data_ios->fir_auth.get().tenantID);
+}
+
+void Auth::set_tenant_id(const char *tenant_id) {
+  if (!auth_data_ || !auth_data_->auth_impl) return;
+  NSString *ns_tenant_id = nil;
+  if (tenant_id != nullptr && tenant_id[0] != '\0') {
+    ns_tenant_id = [NSString stringWithUTF8String:tenant_id];
+    if (ns_tenant_id == nil) {
+      LogError("Auth::set_tenant_id: Invalid UTF-8 tenant ID.");
+      return;
+    }
+  }
+  auto *auth_data_ios = static_cast<AuthDataIos *>(auth_data_->auth_impl);
+  MutexLock lock(auth_data_ios->tenant_id_mutex);
+  auth_data_ios->fir_auth.get().tenantID = ns_tenant_id;
 }
 
 AuthError AuthErrorFromNSError(NSError *_Nullable error) {

@@ -77,6 +77,9 @@ static const BackendErrorToCode kBackendErrorsToErrorCodeMap[] = {
      kAuthErrorMaximumSecondFactorCountExceeded},
     {"UNSUPPORTED_FIRST_FACTOR", kAuthErrorUnsupportedFirstFactor},
     {"EMAIL_CHANGE_NEEDS_VERIFICATION", kAuthErrorEmailChangeNeedsVerification},
+    {"INVALID_TENANT_ID", kAuthErrorInvalidTenantId},
+    {"TENANT_ID_MISMATCH", kAuthErrorTenantIdMismatch},
+    {"UNSUPPORTED_TENANT_OPERATION", kAuthErrorUnsupportedTenantOperation},
 };
 
 static const struct ErrorCodeToDescription {
@@ -207,7 +210,13 @@ static const struct ErrorCodeToDescription {
      "Enrolling a second factor or signing in with a multi-factor account "
      "requires sign-in with a supported first factor."},
     {kAuthErrorEmailChangeNeedsVerification,
-     "Multi-factor users must always have a verified email."}};
+     "Multi-factor users must always have a verified email."},
+    {kAuthErrorInvalidTenantId, "The Auth instance's tenant ID is invalid."},
+    {kAuthErrorTenantIdMismatch,
+     "The provided tenant ID does not match the Auth instance's tenant ID."},
+    {kAuthErrorUnsupportedTenantOperation,
+     "This operation is not supported in a multi-tenant context."},
+};
 
 }  // namespace
 

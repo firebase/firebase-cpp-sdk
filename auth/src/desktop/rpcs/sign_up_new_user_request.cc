@@ -24,18 +24,18 @@ namespace firebase {
 namespace auth {
 
 SignUpNewUserRequest::SignUpNewUserRequest(::firebase::App& app,
-                                           const char* api_key)
+                                           const char* api_key,
+                                           const char* tenant_id)
     : AuthRequest(app, request_resource_data, true) {
   SetUrl(api_key);
   application_data_->returnSecureToken = true;
+  SetTenantIdInternal(tenant_id);
   UpdatePostFields();
 }
 
-SignUpNewUserRequest::SignUpNewUserRequest(::firebase::App& app,
-                                           const char* api_key,
-                                           const char* email,
-                                           const char* password,
-                                           const char* display_name)
+SignUpNewUserRequest::SignUpNewUserRequest(
+    ::firebase::App& app, const char* api_key, const char* email,
+    const char* password, const char* display_name, const char* tenant_id)
     : AuthRequest(app, request_resource_data, true) {
   SetUrl(api_key);
   // It's fine for any of the additional parameters to be null, in case it's an
@@ -50,6 +50,7 @@ SignUpNewUserRequest::SignUpNewUserRequest(::firebase::App& app,
     application_data_->displayName = display_name;
   }
   application_data_->returnSecureToken = true;
+  SetTenantIdInternal(tenant_id);
   UpdatePostFields();
 }
 

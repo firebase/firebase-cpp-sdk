@@ -18,6 +18,7 @@
 
 #include <cstring>
 
+#include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/time.h"
 #include "auth/src/android/common_android.h"
 
@@ -47,6 +48,7 @@ METHOD_LOOKUP_DEFINITION(tokenresult,
 // clang-format off
 #define USER_METHODS(X)                                                        \
     X(IsAnonymous, "isAnonymous", "()Z"),                                      \
+    X(GetTenantId, "getTenantId", "()Ljava/lang/String;"),                     \
     X(Token, "getIdToken", "(Z)Lcom/google/android/gms/tasks/Task;"),          \
     X(ProviderData, "getProviderData", "()Ljava/util/List;"),                  \
     X(VerifyBeforeUpdateEmail, "verifyBeforeUpdateEmail",                      \
@@ -778,6 +780,29 @@ bool User::is_anonymous() const {
                                        user::GetMethodId(user::kIsAnonymous));
   util::CheckAndClearJniExceptions(env);
   return result;
+}
+
+std::string User::tenant_id() const {
+  if (!auth_data_) return std::string();
+  JNIEnv* env = Env(auth_data_);
+  jobject j_user_local = nullptr;
+  {
+    MutexLock lock(auth_data_->future_impl.mutex());
+    if (auth_data_->user_impl != nullptr) {
+      j_user_local = env->NewLocalRef(UserImpl(auth_data_));
+    }
+  }
+  if (j_user_local == nullptr) {
+    return std::string();
+  }
+  jobject j_tenant_id = env->CallObjectMethod(
+      j_user_local, user::GetMethodId(user::kGetTenantId));
+  env->DeleteLocalRef(j_user_local);
+  if (firebase::util::CheckAndClearJniExceptions(env) ||
+      j_tenant_id == nullptr) {
+    return std::string();
+  }
+  return util::JniStringToString(env, j_tenant_id);
 }
 
 }  // namespace auth

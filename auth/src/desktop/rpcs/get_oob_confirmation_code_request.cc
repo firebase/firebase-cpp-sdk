@@ -70,7 +70,7 @@ std::unique_ptr<GetOobConfirmationCodeRequest> GetOobConfirmationCodeRequest::
 std::unique_ptr<GetOobConfirmationCodeRequest>
 GetOobConfirmationCodeRequest::CreateSendPasswordResetEmailRequest(
     ::firebase::App& app, const char* api_key, const char* email,
-    const char* language_code) {
+    const char* language_code, const char* tenant_id) {
   auto request = std::unique_ptr<GetOobConfirmationCodeRequest>(  // NOLINT
       new GetOobConfirmationCodeRequest(app, api_key));
   request->application_data_->requestType = "PASSWORD_RESET";
@@ -82,6 +82,7 @@ GetOobConfirmationCodeRequest::CreateSendPasswordResetEmailRequest(
   } else {
     LogError("No email token given.");
   }
+  request->SetTenantIdInternal(tenant_id);
   request->UpdatePostFields();
   return request;
 }

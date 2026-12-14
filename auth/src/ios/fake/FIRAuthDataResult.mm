@@ -24,9 +24,13 @@ NS_ASSUME_NONNULL_BEGIN
 @implementation FIRAuthDataResult
 
 - (instancetype)init {
+  return [self initWithTenantID:nil];
+}
+
+- (instancetype)initWithTenantID:(nullable NSString *)tenantID {
   self = [super init];
   if (self) {
-    _user = [[FIRUser alloc] init];
+    _user = [[FIRUser alloc] initWithTenantID:tenantID];
     _additionalUserInfo = [[FIRAdditionalUserInfo alloc] init];
   }
   return self;

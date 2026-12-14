@@ -34,8 +34,9 @@ import java.util.regex.Pattern;
 
 /** Fake FirebaseAuth */
 public final class FirebaseAuth {
-  // This makes the signed-in status consistent and thus makes setting up test data config easier.
-  private boolean signedIn = false;
+  // Stores the signed-in user captured at sign-in time (preserving the tenant ID active at
+  // sign-in across subsequent setTenantId calls).
+  private volatile FirebaseUser currentUser;
 
   // Random number generator for listener callback delays.
   private final Random randomDelay = new Random();
@@ -44,17 +45,14 @@ public final class FirebaseAuth {
   private final ArrayList<IdTokenListener> idTokenListeners = new ArrayList<>();
 
   private String languageCode;
+  private String tenantId;
 
   public static FirebaseAuth getInstance(FirebaseApp firebaseApp) {
     return new FirebaseAuth();
   }
 
   public FirebaseUser getCurrentUser() {
-    if (signedIn) {
-      return new FirebaseUser();
-    } else {
-      return null;
-    }
+    return currentUser;
   }
 
   public static <T> Task<T> applyAuthExceptionFromConfig(Task<T> task, String exceptionMsg) {
@@ -135,7 +133,7 @@ public final class FirebaseAuth {
   }
 
   public void signOut() {
-    signedIn = false;
+    currentUser = null;
   }
 
   public void setLanguageCode(String languageCode) {
@@ -151,20 +149,32 @@ public final class FirebaseAuth {
     languageCode = "en-US";
   }
 
+  public String getTenantId() {
+    return tenantId;
+  }
+
+  public void setTenantId(String tenantId) {
+    if (tenantId == null || tenantId.isEmpty()) {
+      throw new IllegalArgumentException("Given String is empty or null");
+    }
+    this.tenantId = tenantId;
+  }
+
   public Task<SignInMethodQueryResult> fetchSignInMethodsForEmail(String email) {
     return null;
   }
 
   /** A generic helper function to mimic all types of sign-in actions. */
   private Task<AuthResult> signInHelper(String configKey) {
-    Task<AuthResult> result = Task.forResult(configKey, new AuthResult());
+    final String signInTenantId = this.tenantId;
+    Task<AuthResult> result = Task.forResult(configKey, new AuthResult(signInTenantId));
 
     ConfigRow row = ConfigAndroid.get(configKey);
     if (!row.futuregeneric().throwexception()) {
       result.addListener(new FakeListener<AuthResult>() {
         @Override
         public void onSuccess(AuthResult res) {
-          signedIn = true;
+          currentUser = res.getUser();
           for (AuthStateListener listener : authStateListeners) {
             listener.onAuthStateChanged(FirebaseAuth.this);
           }

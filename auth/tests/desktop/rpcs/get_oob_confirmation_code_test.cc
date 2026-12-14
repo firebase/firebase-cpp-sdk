@@ -73,6 +73,50 @@ TEST(GetOobConfirmationCodeTest, SendPasswordResetEmailRequest) {
       request->options().post_fields);
 }
 
+TEST(GetOobConfirmationCodeTest, SendPasswordResetEmailRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auto with_tenant = RequestT::CreateSendPasswordResetEmailRequest(
+      *app, "APIKEY", "email", nullptr, "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"email\",\n"
+      "  \"requestType\": \"PASSWORD_RESET\",\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant->options().post_fields);
+
+  auto with_null = RequestT::CreateSendPasswordResetEmailRequest(
+      *app, "APIKEY", "email", nullptr, nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null->options().post_fields.find("tenantId"));
+
+  auto with_empty = RequestT::CreateSendPasswordResetEmailRequest(
+      *app, "APIKEY", "email", nullptr, "");
+  EXPECT_EQ(std::string::npos,
+            with_empty->options().post_fields.find("tenantId"));
+}
+
+TEST(GetOobConfirmationCodeTest,
+     AuthenticatedOobRequestsOmitTenantIdWhenAuthHasTenant) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+
+  auto verify_email =
+      RequestT::CreateSendEmailVerificationRequest(*app, "APIKEY");
+  verify_email->SetIdToken("token");
+  EXPECT_EQ(std::string::npos,
+            verify_email->options().post_fields.find("tenantId"));
+
+  auto verify_and_change =
+      RequestT::CreateSendEmailVerificationBeforeUpdatingEmailRequest(
+          *app, "APIKEY", "new@email");
+  verify_and_change->SetIdToken("token");
+  EXPECT_EQ(std::string::npos,
+            verify_and_change->options().post_fields.find("tenantId"));
+}
+
 // Test GetOobConfirmationCodeResponse
 TEST(GetOobConfirmationCodeTest, TestGetOobConfirmationCodeResponse) {
   std::unique_ptr<App> app(testing::CreateApp());

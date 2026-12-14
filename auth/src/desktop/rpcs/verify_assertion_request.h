@@ -59,6 +59,11 @@ class VerifyAssertionRequest : public AuthRequest {
     }
   }
 
+  void SetTenantId(const char* const tenant_id) {
+    SetTenantIdInternal(tenant_id);
+    UpdatePostFields();
+  }
+
  private:
   VerifyAssertionRequest(::firebase::App& app, const char* api_key,
                          const char* provider_id);

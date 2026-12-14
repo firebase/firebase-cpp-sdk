@@ -68,6 +68,27 @@ TEST(VerifyAssertionTest, TestVerifyAssertionRequest_FromAccessTokenAndSecret) {
   CheckUrl(*request);
 }
 
+TEST(VerifyAssertionTest, TestVerifyAssertionRequest_TenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auto request = VerifyAssertionRequest::FromIdToken(*app, "APIKEY", "provider",
+                                                     "id_token");
+  EXPECT_EQ(std::string::npos, request->options().post_fields.find("tenantId"));
+
+  request->SetTenantId("tenant-123");
+  EXPECT_NE(std::string::npos, request->options().post_fields.find(
+                                   "\"tenantId\": \"tenant-123\""));
+
+  request->SetTenantId("");
+  EXPECT_EQ(std::string::npos, request->options().post_fields.find("tenantId"));
+
+  request->SetTenantId("tenant-456");
+  EXPECT_NE(std::string::npos, request->options().post_fields.find(
+                                   "\"tenantId\": \"tenant-456\""));
+  request->SetTenantId(nullptr);
+  EXPECT_EQ(std::string::npos, request->options().post_fields.find("tenantId"));
+}
+
 TEST(VerifyAssertionTest, TestErrorResponse) {
   std::unique_ptr<App> app(testing::CreateApp());
   VerifyAssertionResponse response;

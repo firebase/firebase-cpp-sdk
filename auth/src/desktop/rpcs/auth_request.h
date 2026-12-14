@@ -54,6 +54,15 @@ class AuthRequest
 
   std::string GetUrl(const char* server_url = kServerURL);
 
+ protected:
+  void SetTenantIdInternal(const char* tenant_id) {
+    if (tenant_id != nullptr && tenant_id[0] != '\0') {
+      application_data_->tenantId = tenant_id;
+    } else {
+      application_data_->tenantId.clear();
+    }
+  }
+
  private:
   ::firebase::App& app;
 };

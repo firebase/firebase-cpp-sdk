@@ -158,6 +158,19 @@ TEST(Base64Test, FailToDecode) {
   // Too short.
   EXPECT_FALSE(Base64Decode("a", &unused));
 
+  // High-bit bytes (0x80..0xFF) must be rejected cleanly without signed-char
+  // negative indexing across all 4 quantum positions.
+  for (int byte_val = 0x80; byte_val <= 0xFF; ++byte_val) {
+    const char c = static_cast<char>(byte_val);
+    EXPECT_FALSE(Base64Decode(std::string{c, 'A', 'A', 'A'}, &unused));
+    EXPECT_FALSE(Base64Decode(std::string{'A', c, 'A', 'A'}, &unused));
+    EXPECT_FALSE(Base64Decode(std::string{'A', 'A', c, 'A'}, &unused));
+    EXPECT_FALSE(Base64Decode(std::string{'A', 'A', 'A', c}, &unused));
+  }
+  EXPECT_FALSE(Base64Decode("\x80\x81", &unused));
+  EXPECT_FALSE(Base64Decode("A\xFF=", &unused));
+  EXPECT_FALSE(Base64Decode("\xFE\xFF==", &unused));
+
   // Test passing in nullptr as output.
   EXPECT_FALSE(Base64Decode("abcd", nullptr));
 }

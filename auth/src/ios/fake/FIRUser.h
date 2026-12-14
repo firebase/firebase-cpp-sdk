@@ -117,8 +117,14 @@ NS_SWIFT_NAME(User)
  */
 @property(nonatomic, readonly, nonnull) FIRUserMetadata *metadata;
 
+/** @property tenantID
+    @brief The tenant ID associated with the Firebase user, or nil if unset.
+ */
+@property(nonatomic, readonly, nullable) NSString *tenantID;
+
 #if defined(FIREBASE_AUTH_TESTING)
 - (instancetype)init;
+- (instancetype)initWithTenantID:(nullable NSString *)tenantID;
 #else
 /** @fn init
     @brief This class should not be instantiated.

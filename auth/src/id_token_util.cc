@@ -18,7 +18,10 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "app/src/base64.h"
 #include "app/src/variant_util.h"
@@ -41,6 +44,45 @@ uint64_t ExtractTimestamp(const std::map<Variant, Variant>& claims,
   return 0;
 }
 
+std::optional<std::map<Variant, Variant>> DecodeJwtPayloadMap(
+    std::string_view token) {
+  if (token.empty()) {
+    return std::nullopt;
+  }
+
+  // A JWT is composed of three dot-separated Base64URL parts:
+  // header.payload.signature
+  const size_t first_dot = token.find('.');
+  if (first_dot == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const size_t second_dot = token.find('.', first_dot + 1);
+  if (second_dot == std::string_view::npos) {
+    return std::nullopt;
+  }
+  if (token.find('.', second_dot + 1) != std::string_view::npos) {
+    return std::nullopt;
+  }
+
+  const std::string payload_b64(
+      token.substr(first_dot + 1, second_dot - (first_dot + 1)));
+  if (payload_b64.empty()) {
+    return std::nullopt;
+  }
+
+  std::string payload_json;
+  if (!internal::Base64Decode(payload_b64, &payload_json)) {
+    return std::nullopt;
+  }
+
+  const Variant payload_variant = util::JsonToVariant(payload_json.c_str());
+  if (!payload_variant.is_map()) {
+    return std::nullopt;
+  }
+
+  return payload_variant.map();
+}
+
 }  // namespace
 
 bool ParseIdToken(const std::string& token, IdTokenResult* out_result) {
@@ -56,41 +98,12 @@ bool ParseIdToken(const std::string& token, IdTokenResult* out_result) {
   out_result->sign_in_provider.clear();
   out_result->sign_in_second_factor.clear();
 
-  if (token.empty()) {
+  std::optional<std::map<Variant, Variant>> claims = DecodeJwtPayloadMap(token);
+  if (!claims.has_value()) {
     return false;
   }
 
-  // A JWT is composed of three dot-separated Base64URL parts:
-  // header.payload.signature
-  const size_t first_dot = token.find('.');
-  if (first_dot == std::string::npos) {
-    return false;
-  }
-  const size_t second_dot = token.find('.', first_dot + 1);
-  if (second_dot == std::string::npos) {
-    return false;
-  }
-  if (token.find('.', second_dot + 1) != std::string::npos) {
-    return false;
-  }
-
-  const std::string payload_b64 =
-      token.substr(first_dot + 1, second_dot - (first_dot + 1));
-  if (payload_b64.empty()) {
-    return false;
-  }
-
-  std::string payload_json;
-  if (!internal::Base64Decode(payload_b64, &payload_json)) {
-    return false;
-  }
-
-  const Variant payload_variant = util::JsonToVariant(payload_json.c_str());
-  if (!payload_variant.is_map()) {
-    return false;
-  }
-
-  out_result->claims = payload_variant.map();
+  out_result->claims = std::move(*claims);
 
   out_result->auth_timestamp =
       ExtractTimestamp(out_result->claims, "auth_time");
@@ -115,6 +128,24 @@ bool ParseIdToken(const std::string& token, IdTokenResult* out_result) {
   }
 
   return true;
+}
+
+std::string ExtractTenantIdFromIdToken(const std::string& token) {
+  const std::optional<std::map<Variant, Variant>> claims =
+      DecodeJwtPayloadMap(token);
+  if (!claims.has_value()) {
+    return "";
+  }
+  const auto firebase_it = claims->find(Variant("firebase"));
+  if (firebase_it == claims->end() || !firebase_it->second.is_map()) {
+    return "";
+  }
+  const auto& firebase_map = firebase_it->second.map();
+  const auto tenant_it = firebase_map.find(Variant("tenant"));
+  if (tenant_it == firebase_map.end() || !tenant_it->second.is_string()) {
+    return "";
+  }
+  return tenant_it->second.string_value();
 }
 
 }  // namespace auth

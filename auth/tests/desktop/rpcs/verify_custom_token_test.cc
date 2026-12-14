@@ -43,6 +43,28 @@ TEST(VerifyCustomTokenTest, TestVerifyCustomTokenRequest) {
       request.options().post_fields);
 }
 
+TEST(VerifyCustomTokenTest, TestVerifyCustomTokenRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  VerifyCustomTokenRequest with_tenant(*app, "APIKEY", "token123",
+                                       "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"returnSecureToken\": true,\n"
+      "  \"token\": \"token123\",\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant.options().post_fields);
+
+  VerifyCustomTokenRequest with_null(*app, "APIKEY", "token123", nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null.options().post_fields.find("tenantId"));
+
+  VerifyCustomTokenRequest with_empty(*app, "APIKEY", "token123", "");
+  EXPECT_EQ(std::string::npos,
+            with_empty.options().post_fields.find("tenantId"));
+}
+
 TEST(VerifyCustomTokenTest, TestVerifyCustomTokenRequestWithEmulator) {
   std::unique_ptr<App> app(testing::CreateApp());
   Auth::GetAuth(app.get())->UseEmulator("localhost", 9099);

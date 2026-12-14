@@ -43,6 +43,7 @@ table User {
   lastLoginAt:long;
   createdAt:long;
   providerUserInfo:[ProviderUserInfo];
+  tenantId:string;
 }
 
 table ErrorDetails {

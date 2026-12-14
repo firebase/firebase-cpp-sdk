@@ -43,6 +43,27 @@ TEST(CreateAuthUriTest, TestCreateAuthUriRequest) {
       request.options().post_fields);
 }
 
+TEST(CreateAuthUriTest, TestCreateAuthUriRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  CreateAuthUriRequest with_tenant(*app, "APIKEY", "email", "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"identifier\": \"email\",\n"
+      "  \"continueUri\": \"http://localhost\",\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant.options().post_fields);
+
+  CreateAuthUriRequest with_null(*app, "APIKEY", "email", nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null.options().post_fields.find("tenantId"));
+
+  CreateAuthUriRequest with_empty(*app, "APIKEY", "email", "");
+  EXPECT_EQ(std::string::npos,
+            with_empty.options().post_fields.find("tenantId"));
+}
+
 TEST(CreateAuthUriTest, TestCreateAuthUriRequestWithEmulator) {
   std::unique_ptr<App> app(testing::CreateApp());
   Auth::GetAuth(app.get())->UseEmulator("localhost", 9099);

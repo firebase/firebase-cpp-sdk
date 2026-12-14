@@ -26,6 +26,7 @@
 #include "auth/src/desktop/get_additional_user_info.h"
 #include "auth/src/desktop/rpcs/sign_up_new_user_response.h"
 #include "auth/src/desktop/user_desktop.h"
+#include "auth/src/id_token_util.h"
 #include "auth/src/include/firebase/auth.h"
 
 namespace firebase {
@@ -67,6 +68,10 @@ class AuthenticationResult {
   // Returns uid of the user associated with this sign in operation; blank if
   // sign in failed.
   std::string uid() const;
+
+  // Returns tenant_id of the user associated with this sign in operation;
+  // blank if unset or sign in failed.
+  std::string tenant_id() const;
 
   // Returns access token of the user associated with this sign in operation;
   // blank if sign in failed.
@@ -139,6 +144,8 @@ inline AuthenticationResult AuthenticationResult::FromResponse(
   result.user_impl_.is_anonymous = detail::IsUserAnonymous(response);
   result.user_impl_.uid = response.local_id();
   result.user_impl_.id_token = response.id_token();
+  result.user_impl_.tenant_id =
+      ExtractTenantIdFromIdToken(result.user_impl_.id_token);
   result.user_impl_.refresh_token = response.refresh_token();
   result.user_impl_.provider_id = "Firebase";
   // Since we set returnSecureToken to true by default in the REST request
@@ -161,6 +168,8 @@ inline AuthenticationResult AuthenticationResult::FromAuthenticatedUserData(
   result.user_impl_.is_anonymous = false;
   result.user_impl_.uid = user_data.uid;
   result.user_impl_.id_token = user_data.access_token;
+  result.user_impl_.tenant_id =
+      ExtractTenantIdFromIdToken(result.user_impl_.id_token);
   result.user_impl_.refresh_token = user_data.refresh_token;
   result.user_impl_.provider_id = user_data.provider_id;
   result.user_impl_.access_token = user_data.access_token;

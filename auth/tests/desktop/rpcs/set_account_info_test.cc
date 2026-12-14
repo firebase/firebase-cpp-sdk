@@ -183,5 +183,29 @@ TEST(SetAccountInfoTest, TestSetAccountInfoRequest_Unlink) {
       request->options().post_fields);
 }
 
+TEST(SetAccountInfoTest, TestSetAccountInfoRequestsOmitTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+
+  auto pwd_request =
+      RequestT::CreateUpdatePasswordRequest(*app, "APIKEY", "newpwd");
+  pwd_request->SetIdToken("token");
+  EXPECT_EQ(std::string::npos,
+            pwd_request->options().post_fields.find("tenantId"));
+
+  auto profile_request =
+      RequestT::CreateUpdateProfileRequest(*app, "APIKEY", "Name", "url");
+  profile_request->SetIdToken("token");
+  EXPECT_EQ(std::string::npos,
+            profile_request->options().post_fields.find("tenantId"));
+
+  auto unlink_request =
+      RequestT::CreateUnlinkProviderRequest(*app, "APIKEY", "google.com");
+  unlink_request->SetIdToken("token");
+  EXPECT_EQ(std::string::npos,
+            unlink_request->options().post_fields.find("tenantId"));
+}
+
 }  // namespace auth
 }  // namespace firebase

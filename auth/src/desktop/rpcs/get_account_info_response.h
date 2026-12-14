@@ -88,6 +88,12 @@ class GetAccountInfoResponse : public AuthResponse {
                : 0;
   }
 
+  std::string tenant_id() const {
+    return !application_data_->users.empty()
+               ? application_data_->users[0]->tenantId
+               : std::string();
+  }
+
   const std::vector<flatbuffers::unique_ptr<fbs::ProviderUserInfoT>>&
   providerUserInfos() const {
     if (!application_data_->users.empty()) {

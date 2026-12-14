@@ -48,6 +48,8 @@ using util::JniStringToString;
   X(SetLanguageCode, "setLanguageCode",                                        \
     "(Ljava/lang/String;)V"),                                                  \
   X(UseAppLanguage, "useAppLanguage", "()V"),                                  \
+  X(GetTenantId, "getTenantId", "()Ljava/lang/String;"),                       \
+  X(SetTenantId, "setTenantId", "(Ljava/lang/String;)V"),                      \
   X(AddAuthStateListener, "addAuthStateListener",                              \
     "(Lcom/google/firebase/auth/FirebaseAuth$AuthStateListener;)V"),           \
   X(RemoveAuthStateListener, "removeAuthStateListener",                        \
@@ -634,6 +636,41 @@ void Auth::UseAppLanguage() {
   env->CallVoidMethod(AuthImpl(auth_data_),
                       auth::GetMethodId(auth::kUseAppLanguage));
   firebase::util::CheckAndClearJniExceptions(env);
+}
+
+std::string Auth::tenant_id() const {
+  if (!auth_data_ || !auth_data_->auth_impl) return std::string();
+  JNIEnv* env = Env(auth_data_);
+  jobject j_tenant_id = env->CallObjectMethod(
+      AuthImpl(auth_data_), auth::GetMethodId(auth::kGetTenantId));
+  if (firebase::util::CheckAndClearJniExceptions(env) ||
+      j_tenant_id == nullptr) {
+    return std::string();
+  }
+  return util::JniStringToString(env, j_tenant_id);
+}
+
+void Auth::set_tenant_id(const char* tenant_id) {
+  if (!auth_data_ || !auth_data_->auth_impl) return;
+  if (tenant_id == nullptr || tenant_id[0] == '\0') {
+    if (!this->tenant_id().empty()) {
+      LogWarning(
+          "Auth::set_tenant_id: Clearing a previously set tenant ID is not "
+          "supported by the Firebase Android SDK. Create a separate App "
+          "instance to authenticate without a tenant ID.");
+    }
+    return;
+  }
+  JNIEnv* env = Env(auth_data_);
+  jstring j_tenant_id = env->NewStringUTF(tenant_id);
+  if (j_tenant_id == nullptr) {
+    firebase::util::CheckAndClearJniExceptions(env);
+    return;
+  }
+  env->CallVoidMethod(AuthImpl(auth_data_),
+                      auth::GetMethodId(auth::kSetTenantId), j_tenant_id);
+  firebase::util::CheckAndClearJniExceptions(env);
+  env->DeleteLocalRef(j_tenant_id);
 }
 
 void Auth::SignOut() {

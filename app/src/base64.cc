@@ -153,11 +153,15 @@ bool Base64Decode(const std::string& input, std::string* output) {
   output_ptr->resize(GetBase64DecodedSize(input));
 
   for (int i = 0, o = 0; i < input.size(); i += 4, o += 3) {
-    char input0 = input[i + 0];
-    char input1 = input[i + 1];
+    unsigned char input0 = static_cast<unsigned char>(input[i + 0]);
+    unsigned char input1 = static_cast<unsigned char>(input[i + 1]);
     // At the end of the string, missing bytes 2 and 3 are considered '='.
-    char input2 = i + 2 < input.size() ? input[i + 2] : kBase64NullEnding;
-    char input3 = i + 3 < input.size() ? input[i + 3] : kBase64NullEnding;
+    unsigned char input2 = i + 2 < input.size()
+                               ? static_cast<unsigned char>(input[i + 2])
+                               : static_cast<unsigned char>(kBase64NullEnding);
+    unsigned char input3 = i + 3 < input.size()
+                               ? static_cast<unsigned char>(input[i + 3])
+                               : static_cast<unsigned char>(kBase64NullEnding);
     // If any unknown characters appear, it's an error.
     if (kBase64TableReverse[input0] < 0 || kBase64TableReverse[input1] < 0 ||
         kBase64TableReverse[input2] < 0 || kBase64TableReverse[input3] < 0) {

@@ -70,6 +70,52 @@ TEST(SignUpNewUserTest, TestEmailPasswordSignInRequest) {
       request.options().post_fields);
 }
 
+TEST(SignUpNewUserTest, TestAnonymousSignInRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  SignUpNewUserRequest with_tenant(*app, "APIKEY", "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"returnSecureToken\": true,\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant.options().post_fields);
+
+  SignUpNewUserRequest with_null(*app, "APIKEY", nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null.options().post_fields.find("tenantId"));
+
+  SignUpNewUserRequest with_empty(*app, "APIKEY", "");
+  EXPECT_EQ(std::string::npos,
+            with_empty.options().post_fields.find("tenantId"));
+}
+
+TEST(SignUpNewUserTest, TestEmailPasswordSignInRequestWithTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  SignUpNewUserRequest with_tenant(*app, "APIKEY", "e@mail", "pwd", "rabbit",
+                                   "tenant-123");
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"e@mail\",\n"
+      "  \"password\": \"pwd\",\n"
+      "  \"displayName\": \"rabbit\",\n"
+      "  \"returnSecureToken\": true,\n"
+      "  \"tenantId\": \"tenant-123\"\n"
+      "}\n",
+      with_tenant.options().post_fields);
+
+  SignUpNewUserRequest with_null(*app, "APIKEY", "e@mail", "pwd", "rabbit",
+                                 nullptr);
+  EXPECT_EQ(std::string::npos,
+            with_null.options().post_fields.find("tenantId"));
+
+  SignUpNewUserRequest with_empty(*app, "APIKEY", "e@mail", "pwd", "rabbit",
+                                  "");
+  EXPECT_EQ(std::string::npos,
+            with_empty.options().post_fields.find("tenantId"));
+}
+
 TEST(SignUpNewUserTest, TestSignUpRequestLinkWithEmailAndPassword) {
   std::unique_ptr<App> app(testing::CreateApp());
   auto request = SignUpRequest::CreateLinkWithEmailAndPasswordRequest(
@@ -84,6 +130,15 @@ TEST(SignUpNewUserTest, TestSignUpRequestLinkWithEmailAndPassword) {
       "  \"returnSecureToken\": true\n"
       "}\n",
       request->options().post_fields);
+}
+
+TEST(SignUpNewUserTest, TestSignUpRequestOmitsTenantIdWhenAuthHasTenant) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+  auto request = SignUpRequest::CreateLinkWithEmailAndPasswordRequest(
+      *app, "APIKEY", "e@mail", "pwd");
+  EXPECT_EQ(std::string::npos, request->options().post_fields.find("tenantId"));
 }
 
 TEST(SignUpNewUserTest, TestSignUpRequestLinkWithEmailAndPasswordWithEmulator) {

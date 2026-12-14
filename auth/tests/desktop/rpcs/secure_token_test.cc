@@ -51,6 +51,15 @@ TEST(SecureTokenTest, TestSetRefreshRequestWithEmulator) {
       request.options().url);
 }
 
+TEST(SecureTokenTest, TestRefreshRequestOmitsTenantId) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->set_tenant_id("tenant-123");
+
+  SecureTokenRequest request(*app, "APIKEY", "token123");
+  EXPECT_EQ(std::string::npos, request.options().post_fields.find("tenantId"));
+}
+
 // Test SecureTokenResponse
 TEST(SecureTokenTest, TestSecureTokenResponse) {
   std::unique_ptr<App> app(testing::CreateApp());

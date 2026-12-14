@@ -486,6 +486,10 @@ class User : public UserInfoInterface {
   /// </SWIG>
   bool is_anonymous() const;
 
+  /// Returns the tenant ID associated with this user, or an empty string if
+  /// the user does not belong to a tenant or this user handle is invalid.
+  std::string tenant_id() const;
+
   /// Gets the unique Firebase user ID for the user.
   ///
   /// @note The user's ID, unique to the Firebase project.

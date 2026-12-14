@@ -72,8 +72,9 @@ Future<ResultT> DoSignInWithCredential(Promise<ResultT> promise,
     return promise.LastResult();
   }
 
-  auto request =
-      CreateRequestFromCredential(auth_data, provider, raw_credential);
+  const std::string tenant_id = GetTenantId(*auth_data);
+  auto request = CreateRequestFromCredential(auth_data, provider,
+                                             raw_credential, tenant_id.c_str());
 
   if (provider == kEmailPasswordAuthProviderId) {
     CallAsync(auth_data, promise, std::move(request),
@@ -347,11 +348,13 @@ Future<AuthResult> Auth::SignInWithCustomToken(const char* custom_token) {
     return promise.LastResult();
   }
 
+  const std::string tenant_id = GetTenantId(*auth_data_);
   typedef VerifyCustomTokenRequest RequestT;
   // Note: std::make_unique is not supported by Visual Studio 2012, which is
   // among our target compilers.
   auto request = std::unique_ptr<RequestT>(  // NOLINT
-      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), custom_token));
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), custom_token,
+                   tenant_id.c_str()));
 
   return CallAsync(auth_data_, promise, std::move(request),
                    PerformSignInFlow<VerifyCustomTokenResponse>);
@@ -383,15 +386,20 @@ Future<AuthResult> Auth::SignInAnonymously() {
   Promise<AuthResult> promise(&auth_data_->future_impl,
                               kAuthFn_SignInAnonymously);
 
-  // If user is already signed in anonymously, return immediately.
-  bool is_anonymous = false;
+  const std::string active_tenant_id = GetTenantId(*auth_data_);
+
+  // If user is already signed in anonymously in the active tenant, return
+  // immediately.
+  bool reuse_anonymous_user = false;
   User* api_user_to_return = nullptr;
   UserView::TryRead(auth_data_, [&](const UserView::Reader& reader) {
-    is_anonymous = reader->is_anonymous;
-    api_user_to_return = &auth_data_->current_user;
+    if (reader->is_anonymous && reader->tenant_id == active_tenant_id) {
+      reuse_anonymous_user = true;
+      api_user_to_return = &auth_data_->current_user;
+    }
   });
 
-  if (is_anonymous) {
+  if (reuse_anonymous_user) {
     AuthResult auth_result;
     auth_result.user = *api_user_to_return;
     promise.CompleteWithResult(auth_result);
@@ -400,7 +408,8 @@ Future<AuthResult> Auth::SignInAnonymously() {
 
   typedef SignUpNewUserRequest RequestT;
   auto request = std::unique_ptr<RequestT>(  // NOLINT
-      new RequestT(*auth_data_->app, GetApiKey(*auth_data_)));
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_),
+                   active_tenant_id.c_str()));
 
   return CallAsync(auth_data_, promise, std::move(request),
                    PerformSignInFlow<SignUpNewUserResponse>);
@@ -414,9 +423,11 @@ Future<AuthResult> Auth::SignInWithEmailAndPassword(
     return promise.LastResult();
   }
 
+  const std::string tenant_id = GetTenantId(*auth_data_);
   typedef VerifyPasswordRequest RequestT;
   auto request = std::unique_ptr<RequestT>(  // NOLINT
-      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email, password));
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email, password,
+                   tenant_id.c_str()));
 
   return CallAsync(auth_data_, promise, std::move(request),
                    PerformSignInFlow<VerifyPasswordResponse>);
@@ -430,10 +441,11 @@ Future<AuthResult> Auth::CreateUserWithEmailAndPassword(
     return promise.LastResult();
   }
 
+  const std::string tenant_id = GetTenantId(*auth_data_);
   typedef SignUpNewUserRequest RequestT;
   auto request = std::unique_ptr<RequestT>(  // NOLINT
       new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email, password,
-                   ""));
+                   "", tenant_id.c_str()));
 
   return CallAsync(auth_data_, promise, std::move(request),
                    PerformSignInFlow<SignUpNewUserResponse>);
@@ -455,9 +467,11 @@ Future<Auth::FetchProvidersResult> Auth::FetchProvidersForEmail(
     return promise.LastResult();
   }
 
+  const std::string tenant_id = GetTenantId(*auth_data_);
   typedef CreateAuthUriRequest RequestT;
   auto request = std::unique_ptr<RequestT>(  // NOLINT
-      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email));
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email,
+                   tenant_id.c_str()));
 
   const auto callback =
       [](AuthDataHandle<FetchProvidersResult, RequestT>* handle) {
@@ -488,9 +502,11 @@ Future<void> Auth::SendPasswordResetEmail(const char* email) {
     language_code = auth_impl->language_code.c_str();
   }
 
+  const std::string tenant_id = GetTenantId(*auth_data_);
   typedef GetOobConfirmationCodeRequest RequestT;
   auto request = RequestT::CreateSendPasswordResetEmailRequest(
-      *auth_data_->app, GetApiKey(*auth_data_), email, language_code);
+      *auth_data_->app, GetApiKey(*auth_data_), email, language_code,
+      tenant_id.c_str());
 
   const auto callback = [](AuthDataHandle<void, RequestT>* handle) {
     const auto response =
@@ -572,6 +588,28 @@ void Auth::UseAppLanguage() {
   auto auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
   std::string empty_string;
   auth_impl->language_code.assign(empty_string);
+}
+
+std::string Auth::tenant_id() const {
+  if (!auth_data_ || !auth_data_->auth_impl) {
+    return "";
+  }
+  const auto* auth_impl = static_cast<const AuthImpl*>(auth_data_->auth_impl);
+  MutexLock lock(auth_impl->tenant_id_mutex);
+  return auth_impl->tenant_id;
+}
+
+void Auth::set_tenant_id(const char* tenant_id) {
+  if (!auth_data_ || !auth_data_->auth_impl) {
+    return;
+  }
+  auto* auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+  MutexLock lock(auth_impl->tenant_id_mutex);
+  if (tenant_id != nullptr && tenant_id[0] != '\0') {
+    auth_impl->tenant_id.assign(tenant_id);
+  } else {
+    auth_impl->tenant_id.clear();
+  }
 }
 
 void Auth::UseEmulator(std::string host, uint32_t port) {

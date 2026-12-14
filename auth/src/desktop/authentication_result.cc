@@ -35,6 +35,13 @@ std::string AuthenticationResult::uid() const {
                                       : user_impl_.uid;
 }
 
+std::string AuthenticationResult::tenant_id() const {
+  return user_account_info_.IsValid() &&
+                 !user_account_info_.user_impl_.tenant_id.empty()
+             ? user_account_info_.user_impl_.tenant_id
+             : user_impl_.tenant_id;
+}
+
 AuthResult AuthenticationResult::SetAsCurrentUser(
     AuthData* const auth_data) const {
   FIREBASE_ASSERT_RETURN(AuthResult(), auth_data);
@@ -55,7 +62,7 @@ AuthResult AuthenticationResult::SetAsCurrentUser(
     api_user_to_return = &auth_data->current_user;
   }
 
-  if (previous_user.uid != uid()) {
+  if (previous_user.uid != uid() || previous_user.tenant_id != tenant_id()) {
     NotifyAuthStateListeners(auth_data);
   }
   if (previous_user.id_token != id_token()) {

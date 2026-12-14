@@ -294,6 +294,11 @@ NS_SWIFT_NAME(Auth)
  */
 @property(nonatomic, copy, nullable) NSString *languageCode;
 
+/** @property tenantID
+    @brief The tenant ID associated with this Auth instance, or nil if unset.
+ */
+@property(nonatomic, copy, nullable) NSString *tenantID;
+
 /** @property settings
     @brief Contains settings related to the auth object.
  */

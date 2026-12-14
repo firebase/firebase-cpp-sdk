@@ -17,6 +17,7 @@
 #include "app/rest/util.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/provider_user_info.h"
+#include "auth/src/id_token_util.h"
 
 namespace firebase {
 namespace auth {
@@ -30,6 +31,9 @@ bool UpdateUserTokensIfChanged(UserView::Writer& user,
       token_update.id_token != user->id_token) {
     user->id_token = user->access_token = token_update.id_token;
     user->access_token_expiration_date = token_update.expiration_date;
+    if (user->tenant_id.empty()) {
+      user->tenant_id = ExtractTenantIdFromIdToken(token_update.id_token);
+    }
     has_token_changed = true;
   }
   // Update refresh token.

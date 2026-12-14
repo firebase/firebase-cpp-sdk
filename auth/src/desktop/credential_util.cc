@@ -27,18 +27,23 @@ namespace firebase {
 namespace auth {
 
 std::unique_ptr<VerifyAssertionRequest> CreateVerifyAssertionRequest(
-    const AuthData& auth_data, const void* const raw_credential_impl) {
+    const AuthData& auth_data, const void* const raw_credential_impl,
+    const char* const tenant_id) {
   const auto* credential_impl =
       static_cast<const CredentialImpl*>(raw_credential_impl);
   const auto* idp_credential = static_cast<const IdentityProviderCredential*>(
       credential_impl->auth_credential.get());
-  return idp_credential->CreateVerifyAssertionRequest(*auth_data.app,
-                                                      GetApiKey(auth_data));
+  auto request = idp_credential->CreateVerifyAssertionRequest(
+      *auth_data.app, GetApiKey(auth_data));
+  if (request && tenant_id != nullptr && tenant_id[0] != '\0') {
+    request->SetTenantId(tenant_id);
+  }
+  return request;
 }
 
 std::unique_ptr<rest::Request> CreateRequestFromCredential(
     AuthData* const auth_data, const std::string& provider,
-    const void* const raw_credential) {
+    const void* const raw_credential, const char* const tenant_id) {
   FIREBASE_ASSERT_RETURN(nullptr, provider != kPhoneAuthProdiverId);
 
   if (provider == kEmailPasswordAuthProviderId) {
@@ -50,10 +55,11 @@ std::unique_ptr<rest::Request> CreateRequestFromCredential(
     return std::unique_ptr<rest::Request>(  // NOLINT
         new VerifyPasswordRequest(*auth_data->app, GetApiKey(*auth_data),
                                   email_credential->GetEmail().c_str(),
-                                  email_credential->GetPassword().c_str()));
+                                  email_credential->GetPassword().c_str(),
+                                  tenant_id));
   }
 
-  return CreateVerifyAssertionRequest(*auth_data, raw_credential);
+  return CreateVerifyAssertionRequest(*auth_data, raw_credential, tenant_id);
 }
 
 const EmailAuthCredential* GetEmailCredential(

@@ -30,6 +30,11 @@ namespace auth {
 // Returns true if parsing was successful, false if the token was malformed.
 bool ParseIdToken(const std::string& token, IdTokenResult* out_result);
 
+// Extracts the multi-tenancy tenant ID from the `firebase.tenant` claim of an
+// encoded JWT ID token, or returns an empty string if the claim is absent or
+// the token cannot be decoded.
+std::string ExtractTenantIdFromIdToken(const std::string& token);
+
 }  // namespace auth
 }  // namespace firebase
 

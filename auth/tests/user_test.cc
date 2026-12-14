@@ -701,6 +701,73 @@ TEST_F(UserTest, TestGetter) {
   EXPECT_TRUE(firebase_user_.photo_url().empty());
 }
 
+TEST_F(UserTest, TestTenantId) {
+  User invalid_user;
+  EXPECT_EQ("", invalid_user.tenant_id());
+  EXPECT_EQ("", firebase_user_.tenant_id());
+
+  // Sign in under a non-empty tenant and verify User::tenant_id() returns it
+  // across Android, iOS, and Desktop.
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInAnonymously',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'FIRAuth.signInAnonymouslyWithCompletion:',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "signupNewUser?key=not_a_real_api_key',"
+      "     httpresponse: {"
+      "       header: ['HTTP/1.1 200 Ok','Server:mock server 101'],"
+      "       body: ['{"
+      " \"kind\": \"identitytoolkit#SignupNewUserResponse\","
+      " \"idToken\": \"idtoken_tenant\","
+      " \"refreshToken\": \"refreshtoken_tenant\","
+      " \"expiresIn\": \"3600\","
+      " \"localId\": \"tenant_uid\""
+      "}',]"
+      "     }"
+      "    },"
+      "    {fake:'https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "getAccountInfo?key=not_a_real_api_key',"
+      "     httpresponse: {"
+      "       header: ['HTTP/1.1 200 Ok','Server:mock server 101'],"
+      "       body: ['{"
+      "         \"users\": [{"
+      "           \"localId\": \"tenant_uid\","
+      "           \"tenantId\": \"tenant-a\""
+      "         }]}',"
+      "       ]"
+      "     }"
+      "    }"
+      "  ]"
+      "}");
+
+  firebase_auth_->SignOut();
+  firebase_auth_->set_tenant_id("tenant-a");
+  EXPECT_EQ("tenant-a", firebase_auth_->tenant_id());
+
+  Future<AuthResult> result = firebase_auth_->SignInAnonymously();
+  Verify(result);
+  ASSERT_NE(nullptr, result.result());
+  EXPECT_TRUE(result.result()->user.is_valid());
+  EXPECT_EQ("tenant-a", result.result()->user.tenant_id());
+  EXPECT_EQ("tenant-a", firebase_auth_->current_user().tenant_id());
+
+  // Mutating Auth::tenant_id() after sign-in must not alter the signed-in
+  // user's tenant ID.
+  firebase_auth_->set_tenant_id("tenant-b");
+  EXPECT_EQ("tenant-b", firebase_auth_->tenant_id());
+  EXPECT_EQ("tenant-a", result.result()->user.tenant_id());
+  EXPECT_EQ("tenant-a", firebase_auth_->current_user().tenant_id());
+
+  // Signing out clears current_user() while preserving Auth::tenant_id().
+  firebase_auth_->SignOut();
+  EXPECT_FALSE(firebase_auth_->current_user().is_valid());
+  EXPECT_EQ("", firebase_auth_->current_user().tenant_id());
+  EXPECT_EQ("tenant-b", firebase_auth_->tenant_id());
+}
+
 TEST_F(UserTest, TestComparisonOperator) {
   {
     // Two invalid users

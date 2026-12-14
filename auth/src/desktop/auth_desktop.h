@@ -169,6 +169,12 @@ struct AuthImpl {
   std::string language_code;
 
   std::string assigned_emulator_url;
+
+  // Protects tenant_id against concurrent access between caller threads and
+  // scheduler worker callbacks. Strictly a leaf lock: never acquire any other
+  // mutex while holding tenant_id_mutex.
+  mutable Mutex tenant_id_mutex;
+  std::string tenant_id;
 };
 
 // Constant, describing how often we automatically fetch a new auth token.

@@ -326,6 +326,15 @@ typedef NS_ENUM(NSInteger, FIRAuthErrorCode) {
      */
     FIRAuthErrorCodeInvalidProviderID = 17071,
 
+    /** Indicates that the provided tenant ID does not match the Auth instance's tenant ID.
+     */
+    FIRAuthErrorCodeTenantIDMismatch = 17072,
+
+    /** Indicates that a request was made to the backend with an associated tenant ID for an
+        operation that does not support multi-tenancy.
+     */
+    FIRAuthErrorCodeUnsupportedTenantOperation = 17073,
+
     /** Indicates that the Firebase Dynamic Link domain used is either not configured or is
         unauthorized for the current project.
      */
