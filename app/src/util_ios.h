@@ -27,7 +27,18 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+#include "app/src/include/firebase/internal/platform.h"
 #include "app/src/include/firebase/variant.h"
+
+#if ((FIREBASE_PLATFORM_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && \
+      defined(__IPHONE_13_0) &&                                            \
+      __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_13_0) ||                 \
+     (FIREBASE_PLATFORM_TVOS && defined(__TV_OS_VERSION_MAX_ALLOWED) &&    \
+      defined(__TVOS_13_0) && __TV_OS_VERSION_MAX_ALLOWED >= __TVOS_13_0))
+#define FIREBASE_IOS_UISCENE_SUPPORTED 1
+#else
+#define FIREBASE_IOS_UISCENE_SUPPORTED 0
+#endif
 
 namespace firebase {
 namespace util {
@@ -73,7 +84,7 @@ class ObjCPointer {
   ObjCPointer() : objc_object_(nil) {}
 
   // Construct with a reference to an Obj-C object.
-  explicit ObjCPointer(T *_Nullable objc_object) : objc_object_(objc_object) {}
+  explicit ObjCPointer(T* _Nullable objc_object) : objc_object_(objc_object) {}
 
   // Release the reference to the Obj-C object.
   ~ObjCPointer() { release(); }
@@ -82,36 +93,36 @@ class ObjCPointer {
   explicit operator bool() const { return get() != nil; }
 
   // Get the Obj-C object.
-  T *_Nullable operator*() const { return get(); }
+  T* _Nullable operator*() const { return get(); }
 
   // Get the Obj-C object.
-  T *_Nullable get() const { return objc_object_; }
+  T* _Nullable get() const { return objc_object_; }
 
   // Release the reference to the Obj-C object.
-  T *_Nullable release() {
-    T *released = objc_object_;
+  T* _Nullable release() {
+    T* released = objc_object_;
     objc_object_ = nil;
     return released;
   }
 
   // Assign a new Obj-C object.
-  void reset(T *_Nullable objc_object) { objc_object_ = objc_object; }
+  void reset(T* _Nullable objc_object) { objc_object_ = objc_object; }
 
   // Assign a new Obj-C object.
-  ObjCPointer &operator=(T *_Nullable objc_object) {
+  ObjCPointer& operator=(T* _Nullable objc_object) {
     reset(objc_object);
     return *this;
   }
 
   // Get the Obj-C object from an ObjCPointer if the specified object is
   // non-null.
-  static T *_Nullable SafeGet(const ObjCPointer *_Nullable reference) {
+  static T* _Nullable SafeGet(const ObjCPointer* _Nullable reference) {
     return reference ? reference->get() : nil;
   }
 
  private:
   /* This should be private */
-  T *_Nullable objc_object_;
+  T* _Nullable objc_object_;
 };
 
 // Generate the class named class_name as an alias of ObjCPointer to contain
@@ -121,11 +132,11 @@ class ObjCPointer {
    public:                                                                \
     class_name() {}                                                       \
     explicit class_name(                                                  \
-        const firebase::util::ObjCPointer<objc_type_name> &obj)           \
+        const firebase::util::ObjCPointer<objc_type_name>& obj)           \
         : firebase::util::ObjCPointer<objc_type_name>(obj) {}             \
-    explicit class_name(objc_type_name *_Nullable objc_object)            \
+    explicit class_name(objc_type_name* _Nullable objc_object)            \
         : firebase::util::ObjCPointer<objc_type_name>(objc_object) {}     \
-    class_name &operator=(objc_type_name *_Nullable objc_object) {        \
+    class_name& operator=(objc_type_name* _Nullable objc_object) {        \
       ObjCPointer<objc_type_name>::operator=(objc_object);                \
       return *this;                                                       \
     }                                                                     \
@@ -133,13 +144,13 @@ class ObjCPointer {
 
 /// Return an std::string created from an NSString pointer.
 /// If the NSString pointer is nil, returns a string of length zero.
-static inline std::string StringFromNSString(NSString *_Nullable ns_string) {
+static inline std::string StringFromNSString(NSString* _Nullable ns_string) {
   return std::string(ns_string ? [ns_string UTF8String] : "");
 }
 
 /// Return an std::string created from an NSURL pointer.
 /// If the NSURL pointer is nil, returns a string of length zero.
-static inline std::string StringFromNSUrl(NSURL *_Nullable url) {
+static inline std::string StringFromNSUrl(NSURL* _Nullable url) {
   return url ? StringFromNSString(url.absoluteString) : "";
 }
 
@@ -148,42 +159,42 @@ NS_ASSUME_NONNULL_BEGIN
 // C function typedef's of methods in AppDelegate which can be replaced by
 // your library.
 typedef BOOL (*AppDelegateApplicationDidFinishLaunchingWithOptionsFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSDictionary *launch_options);
+    id self, SEL selector_value, UIApplication* application,
+    NSDictionary* launch_options);
 typedef BOOL (*AppDelegateApplicationDidFinishLaunchingWithOptionsFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSDictionary *launch_options);
+    id self, SEL selector_value, UIApplication* application,
+    NSDictionary* launch_options);
 typedef void (*AppDelegateApplicationDidBecomeActiveFunc)(
-    id self, SEL selector_value, UIApplication *application);
+    id self, SEL selector_value, UIApplication* application);
 typedef void (*AppDelegateApplicationDidEnterBackgroundFunc)(
-    id self, SEL selector_value, UIApplication *application);
+    id self, SEL selector_value, UIApplication* application);
 typedef void (
     *AppDelegateApplicationDidRegisterForRemoteNotificationsWithDeviceTokenFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSData *deviceToken);
+    id self, SEL selector_value, UIApplication* application,
+    NSData* deviceToken);
 typedef void (
     *AppDelegateApplicationDidFailToRegisterForRemoteNotificationsWithErrorFunc)(
-    id self, SEL selector_value, UIApplication *application, NSError *error);
+    id self, SEL selector_value, UIApplication* application, NSError* error);
 typedef void (*AppDelegateApplicationDidReceiveRemoteNotificationFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSDictionary *user_info);
+    id self, SEL selector_value, UIApplication* application,
+    NSDictionary* user_info);
 typedef void (^UIBackgroundFetchResultFunction)(UIBackgroundFetchResult result);
 typedef void (
     *AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHandlerFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSDictionary *user_info, UIBackgroundFetchResultFunction handler);
+    id self, SEL selector_value, UIApplication* application,
+    NSDictionary* user_info, UIBackgroundFetchResultFunction handler);
 typedef BOOL (*AppDelegateApplicationOpenUrlSourceApplicationAnnotationFunc)(
-    id self, SEL selector_value, UIApplication *application, NSURL *url,
-    NSString *sourceApplication, id annotation);
+    id self, SEL selector_value, UIApplication* application, NSURL* url,
+    NSString* sourceApplication, id annotation);
 
 typedef BOOL (*AppDelegateApplicationOpenUrlOptionsFunc)(
-    id self, SEL selector_value, UIApplication *application, NSURL *url,
-    NSDictionary *options);
+    id self, SEL selector_value, UIApplication* application, NSURL* url,
+    NSDictionary* options);
 
 typedef BOOL (
     *AppDelegateApplicationContinueUserActivityRestorationHandlerFunc)(
-    id self, SEL selector_value, UIApplication *application,
-    NSUserActivity *user_activity, void (^restoration_handler)(NSArray *));
+    id self, SEL selector_value, UIApplication* application,
+    NSUserActivity* user_activity, void (^restoration_handler)(NSArray*));
 
 // Calls the given block for each unique Objective-C class that has been
 // previously passed to [UIApplication setDelegate:]. The block is executed
@@ -192,69 +203,125 @@ typedef BOOL (
 // Objective-C class is passed to [UIApplication setDelegate:] in the future.
 void RunOnAppDelegateClasses(void (^block)(Class));
 
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+typedef void (*SceneDelegateWillConnectToSessionOptionsFunc)(
+    id self, SEL selector_value, UIScene* scene, UISceneSession* session,
+    UISceneConnectionOptions* connection_options);
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+typedef void (*SceneDelegateOpenUrlContextsFunc)(
+    id self, SEL selector_value, UIScene* scene,
+    NSSet<UIOpenURLContext*>* url_contexts);
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+typedef void (*SceneDelegateContinueUserActivityFunc)(
+    id self, SEL selector_value, UIScene* scene, NSUserActivity* user_activity);
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+typedef UISceneConfiguration* _Nonnull (
+    *AppDelegateConfigurationForConnectingSceneSessionOptionsFunc)(
+    id self, SEL selector_value, UIApplication* application,
+    UISceneSession* connecting_scene_session,
+    UISceneConnectionOptions* options);
+
+bool IsSceneDelegateProxyEnabled();
+void RunOnSceneDelegateClasses(void (^block)(Class));
+
+// Product event callback hooks registered during +load.
+// on_open_url / on_continue_user_activity return true when the product consumed
+// or evaluated the event, or false when uninitialized and buffering is needed.
+struct SceneEventHandler {
+  const char* _Nullable name = nullptr;
+  bool (^_Nullable on_open_url)(NSURL* url, bool is_cold_launch,
+                                bool gul_scene_proxy_active) = nil;
+  bool (^_Nullable on_continue_user_activity)(NSUserActivity* activity,
+                                              bool is_cold_launch) = nil;
+  void (^_Nullable on_notification_response)(
+      NSDictionary* user_info, NSString* _Nullable action_identifier) = nil;
+};
+
+void RegisterSceneEventHandler(const SceneEventHandler& handler);
+void FlushPendingColdLaunchSceneEventsForHandler(const char* handler_name);
+bool IsPlatformAppConfigured();
+void NotifyPlatformAppConfigured();
+
+namespace internal {
+// Test-only hooks for unit test isolation in app/tests/swizzle_test.mm.
+void ResetSceneDelegateStateForTesting();
+bool IsSceneDelegateProxyEnabledForInfoDictionary(
+    NSDictionary* _Nullable info_dict);
+void ProcessSceneDelegateClassForTesting(Class delegate_class);
+void HookAppDelegateObserversForTesting(Class app_delegate_class);
+Class _Nullable UnwrapBaseDelegateClassForTesting(Class _Nullable raw_class);
+}  // namespace internal
+
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
+
 // Convert a string array into an NSMutableArray.
-NSMutableArray *StringVectorToNSMutableArray(
-    const std::vector<std::string> &vector);
+NSMutableArray* StringVectorToNSMutableArray(
+    const std::vector<std::string>& vector);
 
 // Convert a unordered_set of strings into an NSMutableArray.
-NSMutableArray *StringUnorderedSetToNSMutableArray(
-    const std::unordered_set<std::string> &set);
+NSMutableArray* StringUnorderedSetToNSMutableArray(
+    const std::unordered_set<std::string>& set);
 
 // Convert a NSArray into a vector of strings.  Asserts if a non NSString
 // object is found in the array.
-void NSArrayOfNSStringToVectorOfString(NSArray *array,
-                                       std::vector<std::string> *string_vector);
+void NSArrayOfNSStringToVectorOfString(NSArray* array,
+                                       std::vector<std::string>* string_vector);
 
 // Convert a string map to NSDictionary.
-NSDictionary *StringMapToNSDictionary(
-    const std::map<std::string, std::string> &string_map);
+NSDictionary* StringMapToNSDictionary(
+    const std::map<std::string, std::string>& string_map);
 
 // Convert a const char * map to NSDictionary.
-NSDictionary *CharArrayMapToNSDictionary(
-    const std::map<const char *, const char *> &string_map);
+NSDictionary* CharArrayMapToNSDictionary(
+    const std::map<const char*, const char*>& string_map);
 
 // Convert a std::string to NSData.
-NSData *StringToNSData(const std::string &str);
+NSData* StringToNSData(const std::string& str);
 
 // Convert bytes to NSData.
-NSData *BytesToNSData(const char *bytes, const int len);
+NSData* BytesToNSData(const char* bytes, const int len);
 
 // Convert bytes to NSData.
-NSData *BytesToNSData(const unsigned char *bytes, const int len);
+NSData* BytesToNSData(const unsigned char* bytes, const int len);
 
 // Convert an NSData to std::string.
-std::string NSDataToString(NSData *data);
+std::string NSDataToString(NSData* data);
 
 // Convert a std::string to NSString.
-NSString *StringToNSString(const std::string &str);
+NSString* StringToNSString(const std::string& str);
 
 // Convert a C-string to NSString.
-NSString *CStringToNSString(const char *c_str);
+NSString* CStringToNSString(const char* c_str);
 
 // Convert an NSString to std::string.
-std::string NSStringToString(NSString *string);
+std::string NSStringToString(NSString* string);
 
 // Convert a Variant to an NSObject.
-id VariantToId(const Variant &variant);
+id VariantToId(const Variant& variant);
 
 // Convert an NSObject to a Variant.
 Variant IdToVariant(id value);
 
 // Converts an NSMutableDictionary mapping id-to-id to a map<Variant, Variant>.
-void NSDictionaryToStdMap(NSDictionary *dictionary,  // NOLINT
-                          std::map<Variant, Variant> *map);
+void NSDictionaryToStdMap(NSDictionary* dictionary,  // NOLINT
+                          std::map<Variant, Variant>* map);
 
 // Runs a block on the main/UI thread immediately if the current thread is the
 // main thread; otherwise, dispatches asynchronously to the main thread.
 void DispatchAsyncSafeMainQueue(void (^block)(void));
 
 // Runs a C++ function on the main/UI thread.
-void RunOnMainThread(void (*function_ptr)(void *function_data),
-                     void *function_data);
+void RunOnMainThread(void (*function_ptr)(void* function_data),
+                     void* function_data);
 
 // Runs a C++ function on a background thread.
-void RunOnBackgroundThread(void (*function_ptr)(void *function_data),
-                           void *function_data);
+void RunOnBackgroundThread(void (*function_ptr)(void* function_data),
+                           void* function_data);
 
 // Class which caches function implementations for a class.
 //
@@ -297,8 +364,8 @@ class ClassMethodImplementationCache {
   // Get or create a cache object.
   // This simplifies the creation of a new cache object before C++ static
   // constructors are executed.
-  static ClassMethodImplementationCache *_Nullable GetCreateCache(
-      ClassMethodImplementationCache *_Nullable *_Nullable cache);
+  static ClassMethodImplementationCache* _Nullable GetCreateCache(
+      ClassMethodImplementationCache* _Nullable* _Nullable cache);
 
  private:
   // Replace or add a method (if add_method is true) to a class.
@@ -306,11 +373,11 @@ class ClassMethodImplementationCache {
   void ReplaceOrAddMethod(Class clazz, SEL name, IMP imp,
                           Class type_encoding_class, bool add_method);
 
-  void SetMethod(SEL name, NSString *implementation_selector_name);
+  void SetMethod(SEL name, NSString* implementation_selector_name);
 
   // Generate a random method name from the specified selector name.  This is
   // used to store the implementation of an overridden method.
-  NSString *GenerateRandomSelectorName(SEL name);
+  NSString* GenerateRandomSelectorName(SEL name);
 
  private:
   // Dictionary which contains the implementation (IMP) of swizzled methods
@@ -320,7 +387,7 @@ class ClassMethodImplementationCache {
   // implementation on the class.
   // i.e.
   // selector_implementation_names_dict = dict[original_selector_name];
-  NSMutableDictionary *selector_implementation_names_per_selector_;
+  NSMutableDictionary* selector_implementation_names_per_selector_;
 
   // Number of times to attempt to generate a random selector name.
   static const int kRandomNameGenerationRetries;
@@ -338,6 +405,15 @@ NS_ASSUME_NONNULL_END
 // modifying methods on an app delegate class.
 @interface FIRSAMAppDelegate : UIResponder <UIApplicationDelegate>
 @end
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+// Sample UIWindowSceneDelegate used to retrieve Objective-C method type
+// encodings when adding optional UISceneDelegate methods to a scene delegate
+// class. Inherits from UIResponder (not UIScene) to avoid hard-linking UIScene.
+API_AVAILABLE(ios(13.0), tvos(13.0))
+@interface FIRSAMSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
 
 #else
 

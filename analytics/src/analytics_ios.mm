@@ -19,6 +19,9 @@
 #import "FIRAnalytics+Consent.h"
 #import "FIRAnalytics+OnDevice.h"
 #import "FIRAnalytics.h"
+#if __has_include("FIRAnalytics+AppDelegate.h")
+#import "FIRAnalytics+AppDelegate.h"
+#endif
 
 #include <cassert>
 #include <cstdint>
@@ -130,11 +133,16 @@ static AnalyticsDataResetter* g_resetter = nullptr;
 
 // Initialize the API.
 void Initialize(const ::firebase::App& app) {
-  MutexLock lock(AnalyticsMutex());
-  g_initialized = true;
-  g_resetter = new AnalyticsDataResetter();
-  internal::RegisterTerminateOnDefaultAppDestroy();
-  internal::FutureData::Create();
+  {
+    MutexLock lock(AnalyticsMutex());
+    g_initialized = true;
+    g_resetter = new AnalyticsDataResetter();
+    internal::RegisterTerminateOnDefaultAppDestroy();
+    internal::FutureData::Create();
+  }
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+  util::FlushPendingColdLaunchSceneEventsForHandler("analytics");
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
 }
 
 namespace internal {
@@ -531,3 +539,46 @@ Future<int64_t> GetSessionIdLastResult() {
 
 }  // namespace analytics
 }  // namespace firebase
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+@interface FIRCPPAnalyticsSceneLoader : NSObject
+@end
+
+@implementation FIRCPPAnalyticsSceneLoader
+
++ (void)load {
+  static dispatch_once_t once_token;
+  dispatch_once(&once_token, ^{
+    firebase::util::SceneEventHandler handler;
+    handler.name = "analytics";
+    handler.on_open_url = ^bool(NSURL* url, bool is_cold_launch, bool gul_scene_proxy_active) {
+      (void)is_cold_launch;
+      (void)gul_scene_proxy_active;
+      if (!firebase::util::IsPlatformAppConfigured()) {
+        return false;
+      }
+      firebase::util::DispatchAsyncSafeMainQueue(^{
+        if ([FIRAnalytics respondsToSelector:@selector(handleOpenURL:)]) {
+          [FIRAnalytics handleOpenURL:url];
+        }
+      });
+      return true;
+    };
+    handler.on_continue_user_activity = ^bool(NSUserActivity* activity, bool is_cold_launch) {
+      (void)is_cold_launch;
+      if (!firebase::util::IsPlatformAppConfigured()) {
+        return false;
+      }
+      firebase::util::DispatchAsyncSafeMainQueue(^{
+        if ([FIRAnalytics respondsToSelector:@selector(handleUserActivity:)]) {
+          [FIRAnalytics handleUserActivity:activity];
+        }
+      });
+      return true;
+    };
+    firebase::util::RegisterSceneEventHandler(handler);
+  });
+}
+
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED

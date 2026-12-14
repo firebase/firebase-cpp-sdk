@@ -15,11 +15,90 @@
 #include "messaging/tests/messaging_test_util.h"
 
 #import <UIKit/UIKit.h>
+#import <UserNotifications/UserNotifications.h>
 
 #include "app/src/log.h"
+#include "app/src/util_ios.h"
 #include "messaging/src/include/firebase/messaging.h"
 
 #import "messaging/src/ios/fake/FIRMessaging.h"
+
+#if TARGET_OS_IOS
+@interface FIRMessagingTestFakeNotificationContent : NSObject
+@property(copy, nonatomic) NSDictionary *userInfo;
+@end
+@implementation FIRMessagingTestFakeNotificationContent
+@end
+
+@interface FIRMessagingTestFakeNotificationRequest : NSObject
+@property(strong, nonatomic) FIRMessagingTestFakeNotificationContent *content;
+@end
+@implementation FIRMessagingTestFakeNotificationRequest
+@end
+
+@interface FIRMessagingTestFakeNotification : NSObject
+@property(strong, nonatomic) FIRMessagingTestFakeNotificationRequest *request;
+@end
+@implementation FIRMessagingTestFakeNotification
+@end
+
+@interface FIRMessagingTestFakeNotificationResponse : NSObject
+@property(strong, nonatomic) FIRMessagingTestFakeNotification *notification;
+@property(copy, nonatomic) NSString *actionIdentifier;
+@end
+@implementation FIRMessagingTestFakeNotificationResponse
+@end
+
+@interface FIRMessagingTestFakeUserNotificationDelegate
+    : NSObject <UNUserNotificationCenterDelegate>
+@property(assign, nonatomic) int responseCount;
+@end
+@implementation FIRMessagingTestFakeUserNotificationDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+  (void)center;
+  (void)response;
+  _responseCount++;
+  if (completionHandler != nil) {
+    completionHandler();
+  }
+}
+@end
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+@interface FIRMessagingTestFakeScene : NSObject
+@end
+@implementation FIRMessagingTestFakeScene
+@end
+
+@interface FIRMessagingTestFakeSceneSession : NSObject
+@end
+@implementation FIRMessagingTestFakeSceneSession
+@end
+
+@interface FIRMessagingTestFakeSceneConnectionOptions : NSObject
+@property(copy, nonatomic) NSSet *URLContexts;
+@property(copy, nonatomic) NSSet<NSUserActivity *> *userActivities;
+@property(strong, nonatomic) id notificationResponse;
+@end
+@implementation FIRMessagingTestFakeSceneConnectionOptions
+@end
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+@interface FIRMessagingTestSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@end
+@implementation FIRMessagingTestSceneDelegate
+- (void)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(UISceneConnectionOptions *)connectionOptions {
+  (void)scene;
+  (void)session;
+  (void)connectionOptions;
+}
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
+#endif  // TARGET_OS_IOS
 
 namespace firebase {
 namespace messaging {
@@ -44,9 +123,19 @@ static NSString *const kBadge = @"badge";
 // Dual purpose body text or data dictionary.
 static NSString *const kAlert = @"alert";
 
+#if TARGET_OS_IOS
+static FIRMessagingTestFakeUserNotificationDelegate *g_test_user_notification_delegate = nil;
+#endif  // TARGET_OS_IOS
+
 void InitializeMessagingTest() {}
 
-void TerminateMessagingTest() { [FIRMessaging messaging].FCMToken = nil; }
+void TerminateMessagingTest() {
+  [FIRMessaging messaging].FCMToken = nil;
+#if TARGET_OS_IOS
+  g_test_user_notification_delegate = nil;
+  [UNUserNotificationCenter currentNotificationCenter].delegate = nil;
+#endif  // TARGET_OS_IOS
+}
 
 void OnTokenReceived(const char *tokenstr) {
   [FIRMessaging messaging].FCMToken = @(tokenstr);
@@ -69,9 +158,11 @@ void SleepMessagingTest(double seconds) {
   [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
 
-void OnMessageReceived(const Message &message) {
+static NSMutableDictionary<NSString *, id> *BuildUserInfoFromMessage(const Message &message) {
   NSMutableDictionary<NSString *, id> *userData = [NSMutableDictionary dictionary];
-  userData[kMessageID] = @(message.message_id.c_str());
+  if (!message.message_id.empty()) {
+    userData[kMessageID] = @(message.message_id.c_str());
+  }
   userData[kTo] = @(message.to.c_str());
   userData[kFrom] = @(message.from.c_str());
   userData[kCollapseKey] = @(message.collapse_key.c_str());
@@ -94,6 +185,11 @@ void OnMessageReceived(const Message &message) {
     aps[kAlert] = alert;
     userData[@"aps"] = aps;
   }
+  return userData;
+}
+
+void OnMessageReceived(const Message &message) {
+  NSMutableDictionary<NSString *, id> *userData = BuildUserInfoFromMessage(message);
   [[[UIApplication sharedApplication] delegate] application:[UIApplication sharedApplication]
                                didReceiveRemoteNotification:userData];
 }
@@ -101,6 +197,78 @@ void OnMessageReceived(const Message &message) {
 void OnMessageSent(const char *message_id) {}
 
 void OnMessageSentError(const char *message_id, const char *error) {}
+
+#if TARGET_OS_IOS
+static FIRMessagingTestFakeNotificationResponse *BuildFakeNotificationResponse(
+    const Message &message, bool is_dismiss_action) {
+  FIRMessagingTestFakeNotificationContent *content =
+      [[FIRMessagingTestFakeNotificationContent alloc] init];
+  content.userInfo = BuildUserInfoFromMessage(message);
+  FIRMessagingTestFakeNotificationRequest *request =
+      [[FIRMessagingTestFakeNotificationRequest alloc] init];
+  request.content = content;
+  FIRMessagingTestFakeNotification *notification = [[FIRMessagingTestFakeNotification alloc] init];
+  notification.request = request;
+  FIRMessagingTestFakeNotificationResponse *response =
+      [[FIRMessagingTestFakeNotificationResponse alloc] init];
+  response.notification = notification;
+  response.actionIdentifier = is_dismiss_action ? UNNotificationDismissActionIdentifier
+                                                : UNNotificationDefaultActionIdentifier;
+  return response;
+}
+
+void OnLaunchNotificationViaDidFinishLaunching(const Message &message) {
+  [UNUserNotificationCenter currentNotificationCenter].delegate = nil;
+  NSMutableDictionary<NSString *, id> *userData = BuildUserInfoFromMessage(message);
+  NSDictionary *launchOptions = @{UIApplicationLaunchOptionsRemoteNotificationKey : userData};
+  [[[UIApplication sharedApplication] delegate] application:[UIApplication sharedApplication]
+                              didFinishLaunchingWithOptions:launchOptions];
+}
+
+void OnLaunchNotificationViaSceneConnectionOptions(const Message &message, bool is_dismiss_action) {
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+  if (@available(iOS 13.0, *)) {
+    firebase::util::internal::ProcessSceneDelegateClassForTesting(
+        [FIRMessagingTestSceneDelegate class]);
+    FIRMessagingTestSceneDelegate *sceneDelegate = [[FIRMessagingTestSceneDelegate alloc] init];
+    FIRMessagingTestFakeScene *scene = [[FIRMessagingTestFakeScene alloc] init];
+    FIRMessagingTestFakeSceneSession *session = [[FIRMessagingTestFakeSceneSession alloc] init];
+    FIRMessagingTestFakeSceneConnectionOptions *options =
+        [[FIRMessagingTestFakeSceneConnectionOptions alloc] init];
+    options.notificationResponse = BuildFakeNotificationResponse(message, is_dismiss_action);
+    [sceneDelegate scene:(UIScene *)scene
+        willConnectToSession:(UISceneSession *)session
+                     options:(UISceneConnectionOptions *)options];
+  }
+#else
+  (void)message;
+  (void)is_dismiss_action;
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
+}
+
+void OnNotificationResponseReceived(const Message &message, bool is_dismiss_action) {
+  FIRMessagingTestFakeNotificationResponse *response =
+      BuildFakeNotificationResponse(message, is_dismiss_action);
+  id<UNUserNotificationCenterDelegate> delegate =
+      (id<UNUserNotificationCenterDelegate>)[UIApplication sharedApplication];
+  [delegate userNotificationCenter:[UNUserNotificationCenter currentNotificationCenter]
+      didReceiveNotificationResponse:(UNNotificationResponse *)response
+               withCompletionHandler:^{
+               }];
+}
+
+void ResetUserNotificationDelegateCaptureForTest() {
+  g_test_user_notification_delegate = [[FIRMessagingTestFakeUserNotificationDelegate alloc] init];
+  [UNUserNotificationCenter currentNotificationCenter].delegate = g_test_user_notification_delegate;
+  [[[UIApplication sharedApplication] delegate] application:[UIApplication sharedApplication]
+                              didFinishLaunchingWithOptions:@{}];
+}
+
+int GetUserNotificationDelegateResponseCountForTest() {
+  return g_test_user_notification_delegate != nil ? g_test_user_notification_delegate.responseCount
+                                                  : 0;
+}
+#endif  // TARGET_OS_IOS
 
 }  // namespace messaging
 }  // namespace firebase

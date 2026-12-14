@@ -15,19 +15,35 @@
  */
 
 #include "app/src/util_ios.h"
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "app/src/assert.h"
 #include "app/src/include/firebase/internal/common.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
+#include "app/src/scene_event_policy.h"
 
 #include <assert.h>
 #include <stdlib.h>
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+#include <os/lock.h>
+#if FIREBASE_PLATFORM_IOS
+#import <UserNotifications/UserNotifications.h>
+#endif  // FIREBASE_PLATFORM_IOS
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
 
 using firebase::GetLogLevel;
 using firebase::kLogLevelDebug;
@@ -173,7 +189,31 @@ static void Firebase_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
   return NO;
 }
 #endif  // defined(__IPHONE_12_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_12_0
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+- (UISceneConfiguration *)application:(UIApplication *)application
+    configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
+                                   options:(UISceneConnectionOptions *)options
+    API_AVAILABLE(ios(13.0), tvos(13.0)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
+  return nil;
+#pragma clang diagnostic pop
+}
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
 @end
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+@implementation FIRSAMSceneDelegate
+- (void)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(UISceneConnectionOptions *)connectionOptions {
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+}
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity {
+}
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
 
 @implementation UIApplication (FirebaseAppDelegateSwizzling)
 
@@ -715,5 +755,1367 @@ NSString *ClassMethodImplementationCache::GenerateRandomSelectorName(SEL name) {
   return nil;
 }
 
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+
+namespace {
+
+static NSString *const kFirebaseAppDelegateProxyEnabledKey = @"FirebaseAppDelegateProxyEnabled";
+static NSString *const kGoogleUtilitiesAppDelegateProxyEnabledKey =
+    @"GoogleUtilitiesAppDelegateProxyEnabled";
+static NSString *const kFirebaseSceneDelegateClassNameKey = @"FirebaseSceneDelegateClassName";
+static NSString *const kUIApplicationSceneManifestKey = @"UIApplicationSceneManifest";
+static NSString *const kUISceneConfigurationsKey = @"UISceneConfigurations";
+static NSString *const kUISceneDelegateClassNameKey = @"UISceneDelegateClassName";
+
+static std::atomic<IMP> g_original_scene_setDelegate_imp{nullptr};
+static std::atomic<bool> g_application_did_finish_launching{false};
+static std::atomic<bool> g_platform_app_configured{false};
+
+static os_unfair_lock g_scene_swizzle_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_scene_registry_lock = OS_UNFAIR_LOCK_INIT;
+
+struct ActiveSceneDispatchFrame {
+  __unsafe_unretained id scene = nil;
+  SEL selector = nullptr;
+  bool is_cold_launch = false;
+  NSMutableSet<NSString *> *handled_urls_by_app_delegate = nil;
+  NSMutableSet<NSString *> *handled_activities_by_app_delegate = nil;
+  ActiveSceneDispatchFrame *previous = nullptr;
+};
+
+// Trivially destructible pointer stack: emits zero __cxa_thread_atexit / _tlv_atexit symbols.
+static thread_local ActiveSceneDispatchFrame *g_active_scene_frame = nullptr;
+
+struct SwizzledMethodRecord {
+  Class cls = Nil;
+  SEL sel = nullptr;
+  bool wrapped_gul_app_delegate_donor = false;
+};
+
+struct SceneSwizzleState {
+  std::vector<SwizzledMethodRecord> swizzled_methods;
+};
+
+struct SceneEventHandlerEntry {
+  std::string name;
+  uint64_t bit = 0;
+  bool (^on_open_url)(NSURL *url, bool is_cold_launch, bool gul_scene_proxy_active) = nil;
+  bool (^on_continue_user_activity)(NSUserActivity *activity, bool is_cold_launch) = nil;
+  void (^on_notification_response)(NSDictionary *user_info,
+                                   NSString *_Nullable action_identifier) = nil;
+};
+
+struct SceneRegistryState {
+  std::vector<Class> seen_scene_delegate_classes;
+  std::vector<void (^)(Class)> pending_scene_delegate_blocks;
+  std::vector<SceneEventHandlerEntry> handlers;
+  internal::SceneEventDedupCache dedup_cache;
+  internal::ColdLaunchEventBuffer<NSURL *> cold_launch_urls;
+  internal::ColdLaunchEventBuffer<NSUserActivity *> cold_launch_activities;
+};
+
+static SceneSwizzleState &GetSceneSwizzleState() {
+  static NoDestructor<SceneSwizzleState> state;
+  return *state;
+}
+
+static SceneRegistryState &GetSceneRegistryState() {
+  static NoDestructor<SceneRegistryState> state;
+  return *state;
+}
+
+static bool IsRunningInAppExtension() {
+  NSString *bundle_path = [[NSBundle mainBundle] bundlePath];
+  return bundle_path != nil && [bundle_path hasSuffix:@".appex"];
+}
+
+static bool IsProxyKeyDisabled(NSDictionary *_Nullable info_dict, NSString *key) {
+  if (info_dict == nil) return false;
+  id value = info_dict[key];
+  if (value != nil && [value isKindOfClass:[NSNumber class]]) {
+    return ![(NSNumber *)value boolValue];
+  }
+  return false;
+}
+
+static bool IsDynamicWrapperClass(Class cls) {
+  if (cls == Nil) return false;
+  const char *name = class_getName(cls);
+  if (name == nullptr) return false;
+  return std::strncmp(name, "NSKVONotifying_", 15) == 0 || std::strncmp(name, "GUL_", 4) == 0;
+}
+
+static bool IsDisallowedBaseDelegateClass(Class cls) {
+  if (cls == Nil) return true;
+  return cls == [NSObject class] || cls == [UIResponder class] || cls == [NSProxy class];
+}
+
+static Class _Nullable UnwrapBaseDelegateClass(Class _Nullable raw_class) {
+  Class cls = raw_class;
+  while (cls != Nil && IsDynamicWrapperClass(cls)) {
+    cls = class_getSuperclass(cls);
+  }
+  if (IsDisallowedBaseDelegateClass(cls)) {
+    return Nil;
+  }
+  return cls;
+}
+
+static Class _Nullable ResolveClassByName(NSString *_Nullable raw_name) {
+  if (raw_name == nil || ![raw_name isKindOfClass:[NSString class]] || raw_name.length == 0) {
+    return Nil;
+  }
+  id executable_obj = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleExecutable"];
+  std::string executable_name = [executable_obj isKindOfClass:[NSString class]]
+                                    ? StringFromNSString((NSString *)executable_obj)
+                                    : std::string();
+  std::vector<std::string> candidates =
+      internal::BuildSceneDelegateClassCandidates(StringFromNSString(raw_name), executable_name);
+  for (const std::string &candidate : candidates) {
+    Class cls = NSClassFromString(StringToNSString(candidate));
+    if (cls != Nil) {
+      return cls;
+    }
+  }
+  return Nil;
+}
+
+static bool ClassDirectlyImplementsSelectorWithIMP(Class cls, SEL sel, IMP expected_imp) {
+  if (cls == Nil || sel == nullptr || expected_imp == nullptr) return false;
+  Method method = class_getInstanceMethod(cls, sel);
+  if (method == NULL) return false;
+  Class super_cls = class_getSuperclass(cls);
+  Method super_method = super_cls != Nil ? class_getInstanceMethod(super_cls, sel) : NULL;
+  if (method == super_method) {
+    return false;
+  }
+  return method_getImplementation(method) == expected_imp;
+}
+
+static bool IsMethodSwizzled(Class cls, SEL sel) {
+  if (cls == Nil || sel == nullptr) return false;
+  bool found = false;
+  os_unfair_lock_lock(&g_scene_swizzle_lock);
+  for (const auto &record : GetSceneSwizzleState().swizzled_methods) {
+    if (record.cls == cls && record.sel == sel) {
+      found = true;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&g_scene_swizzle_lock);
+  return found;
+}
+
+static bool WasGULAppDelegateDonorWrapped(Class cls, SEL sel) {
+  if (cls == Nil || sel == nullptr) return false;
+  bool found = false;
+  os_unfair_lock_lock(&g_scene_swizzle_lock);
+  for (const auto &record : GetSceneSwizzleState().swizzled_methods) {
+    if (record.cls == cls && record.sel == sel && record.wrapped_gul_app_delegate_donor) {
+      found = true;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&g_scene_swizzle_lock);
+  return found;
+}
+
+static bool IsGULSceneProxyActiveForOpenURL(id delegate) {
+  if (delegate == nil) return false;
+  Class gul_swizzler = NSClassFromString(@"GULSceneDelegateSwizzler");
+  if (gul_swizzler == Nil) return false;
+  SEL sel = @selector(scene:openURLContexts:);
+  Method donor_method = class_getInstanceMethod(gul_swizzler, sel);
+  if (donor_method == NULL) return false;
+  IMP donor_imp = method_getImplementation(donor_method);
+  if (donor_imp == NULL) return false;
+
+  Class cls = object_getClass(delegate);
+  while (cls != Nil && !IsDisallowedBaseDelegateClass(cls)) {
+    const char *name = class_getName(cls);
+    if (name != nullptr && std::strncmp(name, "GUL_", 4) == 0 &&
+        ClassDirectlyImplementsSelectorWithIMP(cls, sel, donor_imp)) {
+      return true;
+    }
+    cls = class_getSuperclass(cls);
+  }
+  return false;
+}
+
+static bool IsGULAppDelegateProxyActiveForSelector(id delegate, SEL sel) {
+  if (delegate == nil || sel == nullptr) return false;
+  Class gul_swizzler = NSClassFromString(@"GULAppDelegateSwizzler");
+  IMP donor_imp = NULL;
+  if (gul_swizzler != Nil) {
+    Method donor_method = class_getInstanceMethod(gul_swizzler, sel);
+    if (donor_method != NULL) {
+      donor_imp = method_getImplementation(donor_method);
+    }
+  }
+
+  Class cls = object_getClass(delegate);
+  while (cls != Nil && !IsDisallowedBaseDelegateClass(cls)) {
+    const char *name = class_getName(cls);
+    if (name != nullptr && std::strncmp(name, "GUL_", 4) == 0) {
+      if ((donor_imp != NULL && ClassDirectlyImplementsSelectorWithIMP(cls, sel, donor_imp)) ||
+          WasGULAppDelegateDonorWrapped(cls, sel)) {
+        return true;
+      }
+    }
+    cls = class_getSuperclass(cls);
+  }
+  return false;
+}
+
+static bool HasActiveSceneFrame(id scene, SEL sel) {
+  for (ActiveSceneDispatchFrame *f = g_active_scene_frame; f != nullptr; f = f->previous) {
+    if (f->scene == scene && f->selector == sel) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool HasEnclosingWillConnectFrame(id scene) {
+  SEL will_connect_sel = @selector(scene:willConnectToSession:options:);
+  for (ActiveSceneDispatchFrame *f = g_active_scene_frame; f != nullptr; f = f->previous) {
+    if (f->scene == scene && f->selector == will_connect_sel) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void RecordAppDelegateHandledURL(NSString *_Nullable canonical_url) {
+  if (canonical_url == nil || canonical_url.length == 0) return;
+  NSString *copied = [canonical_url copy];
+  for (ActiveSceneDispatchFrame *f = g_active_scene_frame; f != nullptr; f = f->previous) {
+    if (f->handled_urls_by_app_delegate == nil) {
+      f->handled_urls_by_app_delegate = [[NSMutableSet alloc] init];
+    }
+    [f->handled_urls_by_app_delegate addObject:copied];
+  }
+}
+
+static void RecordAppDelegateHandledActivityURL(NSString *_Nullable canonical_url) {
+  if (canonical_url == nil || canonical_url.length == 0) return;
+  NSString *copied = [canonical_url copy];
+  for (ActiveSceneDispatchFrame *f = g_active_scene_frame; f != nullptr; f = f->previous) {
+    if (f->handled_activities_by_app_delegate == nil) {
+      f->handled_activities_by_app_delegate = [[NSMutableSet alloc] init];
+    }
+    [f->handled_activities_by_app_delegate addObject:copied];
+  }
+}
+
+static bool HasCustomForwardInvocation(id target) {
+  Class live_class = object_getClass(target);
+  if (live_class == Nil) return false;
+  IMP fwd = class_getMethodImplementation(live_class, @selector(forwardInvocation:));
+  IMP nsobject_fwd = class_getMethodImplementation([NSObject class], @selector(forwardInvocation:));
+  IMP nsproxy_fwd = class_getMethodImplementation([NSProxy class], @selector(forwardInvocation:));
+  return fwd != NULL && fwd != nsobject_fwd && fwd != nsproxy_fwd;
+}
+
+static id _Nullable FastForwardingTarget(id target, SEL sel) {
+  Class live_class = object_getClass(target);
+  if (live_class == Nil ||
+      !class_respondsToSelector(live_class, @selector(forwardingTargetForSelector:))) {
+    return nil;
+  }
+  id forward_target = [target forwardingTargetForSelector:sel];
+  if (forward_target != nil && forward_target != target &&
+      [forward_target respondsToSelector:sel]) {
+    return forward_target;
+  }
+  return nil;
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void InvokeOriginalOrForwardWillConnect(id self, SEL sel, IMP original_imp, UIScene *scene,
+                                               UISceneSession *session,
+                                               UISceneConnectionOptions *connection_options) {
+  if (original_imp != NULL) {
+    ((SceneDelegateWillConnectToSessionOptionsFunc)original_imp)(self, sel, scene, session,
+                                                                 connection_options);
+    return;
+  }
+  id target = FastForwardingTarget(self, sel);
+  if (target != nil) {
+    [(id<UISceneDelegate>)target scene:scene
+                  willConnectToSession:session
+                               options:connection_options];
+    return;
+  }
+  if (HasCustomForwardInvocation(self)) {
+    NSMethodSignature *signature = [self methodSignatureForSelector:sel];
+    if (signature != nil && signature.numberOfArguments >= 5) {
+      NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+      [invocation setSelector:sel];
+      [invocation setTarget:self];
+      [invocation setArgument:&scene atIndex:2];
+      [invocation setArgument:&session atIndex:3];
+      [invocation setArgument:&connection_options atIndex:4];
+      [self forwardInvocation:invocation];
+    }
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void InvokeOriginalOrForwardOpenURLContexts(id self, SEL sel, IMP original_imp,
+                                                   UIScene *scene,
+                                                   NSSet<UIOpenURLContext *> *url_contexts) {
+  if (original_imp != NULL) {
+    ((SceneDelegateOpenUrlContextsFunc)original_imp)(self, sel, scene, url_contexts);
+    return;
+  }
+  id target = FastForwardingTarget(self, sel);
+  if (target != nil) {
+    [(id<UISceneDelegate>)target scene:scene openURLContexts:url_contexts];
+    return;
+  }
+  if (HasCustomForwardInvocation(self)) {
+    NSMethodSignature *signature = [self methodSignatureForSelector:sel];
+    if (signature != nil && signature.numberOfArguments >= 4) {
+      NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+      [invocation setSelector:sel];
+      [invocation setTarget:self];
+      [invocation setArgument:&scene atIndex:2];
+      [invocation setArgument:&url_contexts atIndex:3];
+      [self forwardInvocation:invocation];
+    }
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void InvokeOriginalOrForwardContinueUserActivity(id self, SEL sel, IMP original_imp,
+                                                        UIScene *scene,
+                                                        NSUserActivity *user_activity) {
+  if (original_imp != NULL) {
+    ((SceneDelegateContinueUserActivityFunc)original_imp)(self, sel, scene, user_activity);
+    return;
+  }
+  id target = FastForwardingTarget(self, sel);
+  if (target != nil) {
+    [(id<UISceneDelegate>)target scene:scene continueUserActivity:user_activity];
+    return;
+  }
+  if (HasCustomForwardInvocation(self)) {
+    NSMethodSignature *signature = [self methodSignatureForSelector:sel];
+    if (signature != nil && signature.numberOfArguments >= 4) {
+      NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+      [invocation setSelector:sel];
+      [invocation setTarget:self];
+      [invocation setArgument:&scene atIndex:2];
+      [invocation setArgument:&user_activity atIndex:3];
+      [self forwardInvocation:invocation];
+    }
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static NSArray<NSURL *> *SnapshotURLsFromContexts(NSSet<UIOpenURLContext *> *_Nullable contexts) {
+  if (contexts == nil || contexts.count == 0) {
+    return @[];
+  }
+  NSMutableArray<NSURL *> *urls = [[NSMutableArray alloc] initWithCapacity:contexts.count];
+  for (UIOpenURLContext *context in contexts) {
+    NSURL *url = context.URL;
+    if (url != nil && url.absoluteString.length > 0) {
+      [urls addObject:[url copy]];
+    }
+  }
+  return urls;
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static NSUserActivity *_Nullable SnapshotWebUserActivity(NSUserActivity *_Nullable activity) {
+  if (activity == nil || ![activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) {
+    return nil;
+  }
+  NSURL *webpage_url = activity.webpageURL;
+  if (webpage_url == nil || webpage_url.absoluteString.length == 0) {
+    return nil;
+  }
+  NSUserActivity *detached =
+      [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
+  detached.webpageURL = [webpage_url copy];
+  if (activity.referrerURL != nil) {
+    detached.referrerURL = [activity.referrerURL copy];
+  }
+  return detached;
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static NSArray<NSUserActivity *> *SnapshotWebUserActivitiesFromSet(
+    NSSet<NSUserActivity *> *_Nullable activities) {
+  if (activities == nil || activities.count == 0) {
+    return @[];
+  }
+  NSMutableArray<NSUserActivity *> *snapshots =
+      [[NSMutableArray alloc] initWithCapacity:activities.count];
+  for (NSUserActivity *activity in activities) {
+    NSUserActivity *detached = SnapshotWebUserActivity(activity);
+    if (detached != nil) {
+      [snapshots addObject:detached];
+    }
+  }
+  return snapshots;
+}
+
+static void DispatchUrlEvent(NSURL *url, bool is_cold_launch, bool gul_scene_proxy_active) {
+  std::string key = StringFromNSUrl(url);
+  if (key.empty()) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+
+  std::vector<SceneEventHandlerEntry> handlers_snapshot;
+  bool suppressed = false;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  if (!is_cold_launch &&
+      state.dedup_cache.IsSuppressed(internal::SceneEventKind::kOpenUrl, key, now)) {
+    suppressed = true;
+  } else {
+    handlers_snapshot = state.handlers;
+  }
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  if (suppressed) {
+    return;
+  }
+
+  uint64_t required_mask = 0;
+  uint64_t delivered_mask = 0;
+  for (const auto &handler : handlers_snapshot) {
+    if (handler.on_open_url == nil) continue;
+    required_mask |= handler.bit;
+    if (handler.on_open_url(url, is_cold_launch, gul_scene_proxy_active)) {
+      delivered_mask |= handler.bit;
+    }
+  }
+
+  if (is_cold_launch) {
+    NSURL *evicted = nil;
+    bool buffered = false;
+    os_unfair_lock_lock(&g_scene_registry_lock);
+    auto &state_after = GetSceneRegistryState();
+    if (required_mask != 0 && (delivered_mask & required_mask) != required_mask) {
+      buffered = state_after.cold_launch_urls.Push(url, delivered_mask, required_mask, &evicted);
+    }
+    if (delivered_mask != 0 || buffered) {
+      state_after.dedup_cache.Record(internal::SceneEventKind::kOpenUrl, key, now);
+    }
+    os_unfair_lock_unlock(&g_scene_registry_lock);
+    // evicted is released by ARC strictly after unlock.
+    (void)evicted;
+  }
+}
+
+static void DispatchUserActivityEvent(NSUserActivity *detached_activity, bool is_cold_launch) {
+  std::string key = StringFromNSUrl(detached_activity.webpageURL);
+  if (key.empty()) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+
+  std::vector<SceneEventHandlerEntry> handlers_snapshot;
+  bool suppressed = false;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  if (!is_cold_launch &&
+      state.dedup_cache.IsSuppressed(internal::SceneEventKind::kContinueUserActivity, key, now)) {
+    suppressed = true;
+  } else {
+    handlers_snapshot = state.handlers;
+  }
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  if (suppressed) {
+    return;
+  }
+
+  uint64_t required_mask = 0;
+  uint64_t delivered_mask = 0;
+  for (const auto &handler : handlers_snapshot) {
+    if (handler.on_continue_user_activity == nil) continue;
+    required_mask |= handler.bit;
+    if (handler.on_continue_user_activity(detached_activity, is_cold_launch)) {
+      delivered_mask |= handler.bit;
+    }
+  }
+
+  if (is_cold_launch) {
+    NSUserActivity *evicted = nil;
+    bool buffered = false;
+    os_unfair_lock_lock(&g_scene_registry_lock);
+    auto &state_after = GetSceneRegistryState();
+    if (required_mask != 0 && (delivered_mask & required_mask) != required_mask) {
+      buffered = state_after.cold_launch_activities.Push(detached_activity, delivered_mask,
+                                                         required_mask, &evicted);
+    }
+    if (delivered_mask != 0 || buffered) {
+      state_after.dedup_cache.Record(internal::SceneEventKind::kContinueUserActivity, key, now);
+    }
+    os_unfair_lock_unlock(&g_scene_registry_lock);
+    // evicted is released by ARC strictly after unlock.
+    (void)evicted;
+  }
+}
+
+#if FIREBASE_PLATFORM_IOS
+static void DispatchNotificationResponse(NSDictionary *user_info,
+                                         NSString *_Nullable action_identifier) {
+  if (user_info == nil) return;
+  std::vector<SceneEventHandlerEntry> handlers_snapshot;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  handlers_snapshot = GetSceneRegistryState().handlers;
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  for (const auto &handler : handlers_snapshot) {
+    if (handler.on_notification_response != nil) {
+      handler.on_notification_response(user_info, action_identifier);
+    }
+  }
+}
+#endif  // FIREBASE_PLATFORM_IOS
+
+static void ProcessSceneDelegateClass(Class _Nullable raw_class);
+static void MaybeAttachLazyGULAppDelegateObservers();
+
+using OriginalImpSlot = std::shared_ptr<std::atomic<IMP>>;
+
+static bool InstallTrampolineForSelector(Class raw_class, SEL sel, Class encoding_class,
+                                         bool add_if_missing, bool unwrap_dynamic_wrappers,
+                                         bool wrapped_gul_app_delegate_donor,
+                                         id (^block_factory)(OriginalImpSlot original_imp_slot)) {
+  Class cls = unwrap_dynamic_wrappers ? UnwrapBaseDelegateClass(raw_class) : raw_class;
+  if (cls == Nil || IsDisallowedBaseDelegateClass(cls) || sel == nullptr) {
+    return false;
+  }
+
+  OriginalImpSlot original_imp_slot;
+  id trampoline_block = nil;
+  IMP failed_trampoline_imp = NULL;
+  bool missing_encoding = false;
+  bool failed_add = false;
+
+  os_unfair_lock_lock(&g_scene_swizzle_lock);
+  auto &swizzle_state = GetSceneSwizzleState();
+  for (const auto &record : swizzle_state.swizzled_methods) {
+    if (record.cls == cls && record.sel == sel) {
+      os_unfair_lock_unlock(&g_scene_swizzle_lock);
+      return false;
+    }
+  }
+
+  Method method = class_getInstanceMethod(cls, sel);
+  Class super_cls = class_getSuperclass(cls);
+  Method super_method = super_cls != Nil ? class_getInstanceMethod(super_cls, sel) : NULL;
+  const bool is_inherited = (method != NULL && method == super_method);
+  IMP original_imp = method != NULL ? method_getImplementation(method) : NULL;
+
+  if (original_imp == NULL && !add_if_missing) {
+    os_unfair_lock_unlock(&g_scene_swizzle_lock);
+    return false;
+  }
+
+  const char *type_encoding = NULL;
+  if (method != NULL) {
+    type_encoding = method_getTypeEncoding(method);
+  } else if (encoding_class != Nil) {
+    Method encoding_method = class_getInstanceMethod(encoding_class, sel);
+    if (encoding_method != NULL) {
+      type_encoding = method_getTypeEncoding(encoding_method);
+    }
+  }
+
+  if (type_encoding == NULL) {
+    missing_encoding = true;
+  } else {
+    original_imp_slot = std::make_shared<std::atomic<IMP>>(original_imp);
+    trampoline_block = block_factory(original_imp_slot);
+    IMP trampoline_imp = imp_implementationWithBlock(trampoline_block);
+    if (original_imp == NULL || is_inherited) {
+      if (class_addMethod(cls, sel, trampoline_imp, type_encoding)) {
+        swizzle_state.swizzled_methods.push_back(
+            SwizzledMethodRecord{cls, sel, wrapped_gul_app_delegate_donor});
+      } else {
+        failed_add = true;
+        failed_trampoline_imp = trampoline_imp;
+      }
+    } else {
+      IMP previous_imp = method_setImplementation(method, trampoline_imp);
+      if (previous_imp != NULL && previous_imp != original_imp) {
+        original_imp_slot->store(previous_imp, std::memory_order_release);
+      }
+      swizzle_state.swizzled_methods.push_back(
+          SwizzledMethodRecord{cls, sel, wrapped_gul_app_delegate_donor});
+    }
+  }
+  os_unfair_lock_unlock(&g_scene_swizzle_lock);
+
+  // Release failed trampoline block and log strictly outside os_unfair_lock.
+  if (failed_trampoline_imp != NULL) {
+    imp_removeBlock(failed_trampoline_imp);
+  }
+  (void)trampoline_block;
+
+  if (missing_encoding) {
+    NSLog(@"Firebase Error: Missing Objective-C type encoding for selector %s on class %s.",
+          sel_getName(sel), class_getName(cls));
+    return false;
+  }
+  if (failed_add) {
+    NSLog(@"Firebase Error: Failed to add selector %s to class %s.", sel_getName(sel),
+          class_getName(cls));
+    return false;
+  }
+  return true;
+}
+
+static void InstallAppDelegateSyncObserver(Class target_class, SEL sel,
+                                           bool unwrap_dynamic_wrappers,
+                                           bool wrapped_gul_app_delegate_donor) {
+  if (sel == @selector(application:openURL:options:)) {
+    InstallTrampolineForSelector(
+        target_class, sel, [FIRSAMAppDelegate class], /*add_if_missing=*/false,
+        unwrap_dynamic_wrappers, wrapped_gul_app_delegate_donor,
+        ^id(OriginalImpSlot original_imp_slot) {
+          return ^BOOL(id self, UIApplication *application, NSURL *url, NSDictionary *options) {
+            BOOL result = NO;
+            IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+            if (original_imp != NULL) {
+              result = ((AppDelegateApplicationOpenUrlOptionsFunc)original_imp)(
+                  self, sel, application, url, options);
+            }
+            if (g_active_scene_frame != nullptr && url != nil &&
+                IsGULAppDelegateProxyActiveForSelector(self, sel)) {
+              RecordAppDelegateHandledURL(url.absoluteString);
+            }
+            return result;
+          };
+        });
+  } else if (sel == @selector(application:continueUserActivity:restorationHandler:)) {
+    InstallTrampolineForSelector(
+        target_class, sel, [FIRSAMAppDelegate class], /*add_if_missing=*/false,
+        unwrap_dynamic_wrappers, wrapped_gul_app_delegate_donor,
+        ^id(OriginalImpSlot original_imp_slot) {
+          return ^BOOL(id self, UIApplication *application, NSUserActivity *user_activity,
+                       void (^restoration_handler)(NSArray *)) {
+            BOOL result = NO;
+            IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+            if (original_imp != NULL) {
+              result =
+                  ((AppDelegateApplicationContinueUserActivityRestorationHandlerFunc)original_imp)(
+                      self, sel, application, user_activity, restoration_handler);
+            }
+            if (g_active_scene_frame != nullptr && user_activity != nil &&
+                [user_activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb] &&
+                user_activity.webpageURL.absoluteString.length > 0 &&
+                IsGULAppDelegateProxyActiveForSelector(self, sel)) {
+              RecordAppDelegateHandledActivityURL(user_activity.webpageURL.absoluteString);
+            }
+            return result;
+          };
+        });
+  }
+}
+
+static void MaybeAttachLazyGULAppDelegateObserversForClass(Class _Nullable raw_class) {
+  if (raw_class == Nil) return;
+  Class gul_app_swizzler = NSClassFromString(@"GULAppDelegateSwizzler");
+  if (gul_app_swizzler == Nil) return;
+
+  Class base_class = UnwrapBaseDelegateClass(raw_class);
+  const SEL selectors[2] = {
+      @selector(application:openURL:options:),
+      @selector(application:continueUserActivity:restorationHandler:),
+  };
+
+  for (SEL sel : selectors) {
+    Method donor_method = class_getInstanceMethod(gul_app_swizzler, sel);
+    if (donor_method == NULL) continue;
+    IMP donor_imp = method_getImplementation(donor_method);
+    if (donor_imp == NULL) continue;
+
+    if (base_class != Nil && IsMethodSwizzled(base_class, sel)) {
+      continue;
+    }
+
+    Class cls = raw_class;
+    while (cls != Nil && !IsDisallowedBaseDelegateClass(cls)) {
+      const char *name = class_getName(cls);
+      if (name != nullptr && std::strncmp(name, "GUL_", 4) == 0 &&
+          ClassDirectlyImplementsSelectorWithIMP(cls, sel, donor_imp)) {
+        InstallAppDelegateSyncObserver(cls, sel, /*unwrap_dynamic_wrappers=*/false,
+                                       /*wrapped_gul_app_delegate_donor=*/true);
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+  }
+}
+
+static void MaybeAttachLazyGULAppDelegateObservers() {
+  if (IsRunningInAppExtension() || ![NSThread isMainThread]) {
+    return;
+  }
+  id app_delegate = [[UIApplication sharedApplication] delegate];
+  if (app_delegate != nil) {
+    MaybeAttachLazyGULAppDelegateObserversForClass(object_getClass(app_delegate));
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void HookAppDelegateSceneAndSyncObservers(Class _Nullable raw_class) {
+  if (raw_class == Nil) return;
+  SEL config_sel = @selector(application:configurationForConnectingSceneSession:options:);
+  InstallTrampolineForSelector(
+      raw_class, config_sel, [FIRSAMAppDelegate class], /*add_if_missing=*/false,
+      /*unwrap_dynamic_wrappers=*/true, /*wrapped_gul_app_delegate_donor=*/false,
+      ^id(OriginalImpSlot original_imp_slot) {
+        return ^UISceneConfiguration *(id self, UIApplication *application,
+                                       UISceneSession *connecting_scene_session,
+                                       UISceneConnectionOptions *options) {
+          IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+          UISceneConfiguration *config =
+              original_imp != NULL
+                  ? ((AppDelegateConfigurationForConnectingSceneSessionOptionsFunc)original_imp)(
+                        self, config_sel, application, connecting_scene_session, options)
+                  : nil;
+          if (config != nil && config.delegateClass != Nil) {
+            ProcessSceneDelegateClass(config.delegateClass);
+          }
+          return config;
+        };
+      });
+
+  InstallAppDelegateSyncObserver(raw_class, @selector(application:openURL:options:),
+                                 /*unwrap_dynamic_wrappers=*/true,
+                                 /*wrapped_gul_app_delegate_donor=*/false);
+  InstallAppDelegateSyncObserver(
+      raw_class, @selector(application:continueUserActivity:restorationHandler:),
+      /*unwrap_dynamic_wrappers=*/true, /*wrapped_gul_app_delegate_donor=*/false);
+  MaybeAttachLazyGULAppDelegateObserversForClass(raw_class);
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void InstallSceneDelegateTrampolines(Class base_class) {
+  Class encoding_class = [FIRSAMSceneDelegate class];
+
+  SEL will_connect_sel = @selector(scene:willConnectToSession:options:);
+  InstallTrampolineForSelector(
+      base_class, will_connect_sel, encoding_class, /*add_if_missing=*/true,
+      /*unwrap_dynamic_wrappers=*/false, /*wrapped_gul_app_delegate_donor=*/false,
+      ^id(OriginalImpSlot original_imp_slot) {
+        return ^(id self, UIScene *scene, UISceneSession *session,
+                 UISceneConnectionOptions *connection_options) {
+          IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+          if (HasActiveSceneFrame(scene, will_connect_sel)) {
+            InvokeOriginalOrForwardWillConnect(self, will_connect_sel, original_imp, scene, session,
+                                               connection_options);
+            return;
+          }
+
+          NSArray<NSURL *> *url_snapshots =
+              SnapshotURLsFromContexts(connection_options.URLContexts);
+          NSArray<NSUserActivity *> *activity_snapshots =
+              SnapshotWebUserActivitiesFromSet(connection_options.userActivities);
+#if FIREBASE_PLATFORM_IOS
+          NSDictionary *notif_user_info = nil;
+          NSString *notif_action_identifier = nil;
+          UNNotificationResponse *notification_response = connection_options.notificationResponse;
+          if (notification_response != nil) {
+            NSDictionary *raw_user_info =
+                notification_response.notification.request.content.userInfo;
+            if ([raw_user_info isKindOfClass:[NSDictionary class]]) {
+              notif_user_info = [raw_user_info copy];
+            }
+            NSString *raw_action = notification_response.actionIdentifier;
+            if ([raw_action isKindOfClass:[NSString class]]) {
+              notif_action_identifier = [raw_action copy];
+            }
+          }
+#endif  // FIREBASE_PLATFORM_IOS
+          const bool gul_scene_proxy_active = IsGULSceneProxyActiveForOpenURL(self);
+          MaybeAttachLazyGULAppDelegateObservers();
+
+          ActiveSceneDispatchFrame frame;
+          frame.scene = scene;
+          frame.selector = will_connect_sel;
+          frame.is_cold_launch = true;
+          frame.previous = g_active_scene_frame;
+          g_active_scene_frame = &frame;
+          @try {
+            InvokeOriginalOrForwardWillConnect(self, will_connect_sel, original_imp, scene, session,
+                                               connection_options);
+          } @finally {
+            g_active_scene_frame = frame.previous;
+          }
+
+#if FIREBASE_PLATFORM_IOS
+          if (notif_user_info != nil) {
+            DispatchNotificationResponse(notif_user_info, notif_action_identifier);
+          }
+#endif  // FIREBASE_PLATFORM_IOS
+
+          for (NSURL *url in url_snapshots) {
+            NSString *canonical = url.absoluteString;
+            if (canonical.length == 0) continue;
+            if (frame.handled_urls_by_app_delegate != nil &&
+                [frame.handled_urls_by_app_delegate containsObject:canonical]) {
+              continue;
+            }
+            DispatchUrlEvent(url, /*is_cold_launch=*/true, gul_scene_proxy_active);
+          }
+
+          for (NSUserActivity *activity in activity_snapshots) {
+            NSString *canonical = activity.webpageURL.absoluteString;
+            if (canonical.length == 0) continue;
+            if (frame.handled_activities_by_app_delegate != nil &&
+                [frame.handled_activities_by_app_delegate containsObject:canonical]) {
+              continue;
+            }
+            DispatchUserActivityEvent(activity, /*is_cold_launch=*/true);
+          }
+        };
+      });
+
+  SEL open_urls_sel = @selector(scene:openURLContexts:);
+  InstallTrampolineForSelector(
+      base_class, open_urls_sel, encoding_class, /*add_if_missing=*/true,
+      /*unwrap_dynamic_wrappers=*/false, /*wrapped_gul_app_delegate_donor=*/false,
+      ^id(OriginalImpSlot original_imp_slot) {
+        return ^(id self, UIScene *scene, NSSet<UIOpenURLContext *> *url_contexts) {
+          IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+          if (HasActiveSceneFrame(scene, open_urls_sel) || HasEnclosingWillConnectFrame(scene)) {
+            InvokeOriginalOrForwardOpenURLContexts(self, open_urls_sel, original_imp, scene,
+                                                   url_contexts);
+            return;
+          }
+
+          NSArray<NSURL *> *url_snapshots = SnapshotURLsFromContexts(url_contexts);
+          const bool gul_scene_proxy_active = IsGULSceneProxyActiveForOpenURL(self);
+          MaybeAttachLazyGULAppDelegateObservers();
+
+          ActiveSceneDispatchFrame frame;
+          frame.scene = scene;
+          frame.selector = open_urls_sel;
+          frame.is_cold_launch = false;
+          frame.previous = g_active_scene_frame;
+          g_active_scene_frame = &frame;
+          @try {
+            InvokeOriginalOrForwardOpenURLContexts(self, open_urls_sel, original_imp, scene,
+                                                   url_contexts);
+          } @finally {
+            g_active_scene_frame = frame.previous;
+          }
+
+          for (NSURL *url in url_snapshots) {
+            NSString *canonical = url.absoluteString;
+            if (canonical.length == 0) continue;
+            if (frame.handled_urls_by_app_delegate != nil &&
+                [frame.handled_urls_by_app_delegate containsObject:canonical]) {
+              continue;
+            }
+            DispatchUrlEvent(url, /*is_cold_launch=*/false, gul_scene_proxy_active);
+          }
+        };
+      });
+
+  SEL continue_activity_sel = @selector(scene:continueUserActivity:);
+  InstallTrampolineForSelector(
+      base_class, continue_activity_sel, encoding_class, /*add_if_missing=*/true,
+      /*unwrap_dynamic_wrappers=*/false, /*wrapped_gul_app_delegate_donor=*/false,
+      ^id(OriginalImpSlot original_imp_slot) {
+        return ^(id self, UIScene *scene, NSUserActivity *user_activity) {
+          IMP original_imp = original_imp_slot->load(std::memory_order_acquire);
+          if (HasActiveSceneFrame(scene, continue_activity_sel) ||
+              HasEnclosingWillConnectFrame(scene)) {
+            InvokeOriginalOrForwardContinueUserActivity(self, continue_activity_sel, original_imp,
+                                                        scene, user_activity);
+            return;
+          }
+
+          NSUserActivity *activity_snapshot = SnapshotWebUserActivity(user_activity);
+          MaybeAttachLazyGULAppDelegateObservers();
+
+          ActiveSceneDispatchFrame frame;
+          frame.scene = scene;
+          frame.selector = continue_activity_sel;
+          frame.is_cold_launch = false;
+          frame.previous = g_active_scene_frame;
+          g_active_scene_frame = &frame;
+          @try {
+            InvokeOriginalOrForwardContinueUserActivity(self, continue_activity_sel, original_imp,
+                                                        scene, user_activity);
+          } @finally {
+            g_active_scene_frame = frame.previous;
+          }
+
+          if (activity_snapshot != nil) {
+            NSString *canonical = activity_snapshot.webpageURL.absoluteString;
+            if (canonical.length > 0 &&
+                (frame.handled_activities_by_app_delegate == nil ||
+                 ![frame.handled_activities_by_app_delegate containsObject:canonical])) {
+              DispatchUserActivityEvent(activity_snapshot, /*is_cold_launch=*/false);
+            }
+          }
+        };
+      });
+}
+
+static void ProcessSceneDelegateClass(Class _Nullable raw_class) {
+  Class base_class = UnwrapBaseDelegateClass(raw_class);
+  if (base_class == Nil) {
+    return;
+  }
+
+  if (@available(iOS 13.0, tvOS 13.0, *)) {
+    InstallSceneDelegateTrampolines(base_class);
+  } else {
+    return;
+  }
+
+  std::vector<void (^)(Class)> blocks_to_run;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  bool already_seen = false;
+  for (Class existing : state.seen_scene_delegate_classes) {
+    if (existing == base_class) {
+      already_seen = true;
+      break;
+    }
+  }
+  if (!already_seen) {
+    state.seen_scene_delegate_classes.push_back(base_class);
+    blocks_to_run = state.pending_scene_delegate_blocks;
+  }
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  for (void (^block)(Class) : blocks_to_run) {
+    if (block != nil) {
+      block(base_class);
+    }
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void ScanConnectedScenesOnMainThread() {
+  if (IsRunningInAppExtension()) return;
+  NSSet<UIScene *> *connected_scenes = [[UIApplication sharedApplication] connectedScenes];
+  for (UIScene *scene in connected_scenes) {
+    id delegate = scene.delegate;
+    if (delegate != nil) {
+      ProcessSceneDelegateClass(object_getClass(delegate));
+    }
+  }
+}
+
+API_AVAILABLE(ios(13.0), tvos(13.0))
+static void Firebase_UIScene_setDelegate(id self, SEL _cmd, id<UISceneDelegate> delegate) {
+  if (delegate != nil) {
+    ProcessSceneDelegateClass(object_getClass(delegate));
+  }
+  IMP original_imp = g_original_scene_setDelegate_imp.load(std::memory_order_acquire);
+  if (original_imp != NULL) {
+    ((void (*)(id, SEL, id<UISceneDelegate>))original_imp)(self, _cmd, delegate);
+  } else {
+    NSLog(@"Firebase Error: Original [UIScene setDelegate:] IMP not found.");
+  }
+}
+
+static void SetupSceneDelegateDiscovery() {
+  if (IsRunningInAppExtension()) {
+    return;
+  }
+  NSDictionary *info_dict = [[NSBundle mainBundle] infoDictionary];
+  if (!internal::IsSceneDelegateProxyEnabledForInfoDictionary(info_dict)) {
+    if (GetLogLevel() <= kLogLevelDebug) {
+      NSLog(@"Firebase: UISceneDelegate proxy disabled via Info.plist.");
+    }
+    return;
+  }
+
+  if (@available(iOS 13.0, tvOS 13.0, *)) {
+    // Path 1a: Pre-register explicit FirebaseSceneDelegateClassName if provided.
+    id explicit_class_name = info_dict[kFirebaseSceneDelegateClassNameKey];
+    if (explicit_class_name != nil) {
+      if ([explicit_class_name isKindOfClass:[NSString class]] &&
+          ((NSString *)explicit_class_name).length > 0) {
+        Class explicit_class = ResolveClassByName((NSString *)explicit_class_name);
+        if (explicit_class != Nil) {
+          if (GetLogLevel() <= kLogLevelDebug) {
+            NSLog(@"Firebase: Pre-registering UISceneDelegate class '%@' from '%@'.",
+                  explicit_class_name, kFirebaseSceneDelegateClassNameKey);
+          }
+          ProcessSceneDelegateClass(explicit_class);
+        } else {
+          NSLog(@"Firebase Error: Info.plist key '%@' specifies class '%@', which was not found. "
+                @"Continuing with automatic UISceneDelegate discovery.",
+                kFirebaseSceneDelegateClassNameKey, explicit_class_name);
+        }
+      } else {
+        NSLog(@"Firebase Error: Info.plist key '%@' has an invalid value ('%@'). "
+              @"Continuing with automatic UISceneDelegate discovery.",
+              kFirebaseSceneDelegateClassNameKey, explicit_class_name);
+      }
+    }
+
+    // Path 1b: Scan UIApplicationSceneManifest -> UISceneConfigurations.
+    id manifest = info_dict[kUIApplicationSceneManifestKey];
+    if ([manifest isKindOfClass:[NSDictionary class]]) {
+      id configurations = ((NSDictionary *)manifest)[kUISceneConfigurationsKey];
+      if ([configurations isKindOfClass:[NSDictionary class]]) {
+        for (id role_key in (NSDictionary *)configurations) {
+          id role_entries = ((NSDictionary *)configurations)[role_key];
+          if (![role_entries isKindOfClass:[NSArray class]]) {
+            continue;
+          }
+          for (id config_entry in (NSArray *)role_entries) {
+            if (![config_entry isKindOfClass:[NSDictionary class]]) {
+              continue;
+            }
+            id delegate_class_name = ((NSDictionary *)config_entry)[kUISceneDelegateClassNameKey];
+            if (![delegate_class_name isKindOfClass:[NSString class]] ||
+                ((NSString *)delegate_class_name).length == 0) {
+              continue;
+            }
+            Class delegate_class = ResolveClassByName((NSString *)delegate_class_name);
+            if (delegate_class != Nil) {
+              ProcessSceneDelegateClass(delegate_class);
+            } else if (GetLogLevel() <= kLogLevelDebug) {
+              NSLog(@"Firebase: UISceneDelegateClassName '%@' in UIApplicationSceneManifest could "
+                    @"not be resolved at +load.",
+                    delegate_class_name);
+            }
+          }
+        }
+      }
+    }
+
+    // Path 2: Swizzle -[UIScene setDelegate:] using dynamic class lookup (no hard-linked UIScene).
+    Class ui_scene_class = NSClassFromString(@"UIScene");
+    if (ui_scene_class != Nil) {
+      Method original_method = class_getInstanceMethod(ui_scene_class, @selector(setDelegate:));
+      if (original_method != NULL) {
+        IMP expected_imp = method_getImplementation(original_method);
+        g_original_scene_setDelegate_imp.store(expected_imp, std::memory_order_release);
+        IMP previous_imp =
+            method_setImplementation(original_method, (IMP)Firebase_UIScene_setDelegate);
+        if (previous_imp != NULL && previous_imp != expected_imp) {
+          g_original_scene_setDelegate_imp.store(previous_imp, std::memory_order_release);
+        }
+      } else {
+        NSLog(@"Firebase Error: Original [UIScene setDelegate:] method not found for swizzling.");
+      }
+    }
+
+    // Path 3: Observe AppDelegate scene configuration and synchronous bridge methods.
+    RunOnAppDelegateClasses(^(Class app_delegate_class) {
+      if (@available(iOS 13.0, tvOS 13.0, *)) {
+        HookAppDelegateSceneAndSyncObservers(app_delegate_class);
+      }
+    });
+
+    // Path 4: Track launch completion and UISceneWillConnectNotification fallback.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *_Nonnull notification) {
+                  (void)notification;
+                  g_application_did_finish_launching.store(true, std::memory_order_release);
+                }];
+
+    // If this framework is loaded dynamically after UIApplicationDidFinishLaunchingNotification
+    // has already fired, mark launch complete once the main queue runs so late-registered
+    // observers still trigger connected-scene scanning.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      g_application_did_finish_launching.store(true, std::memory_order_release);
+    });
+
+    if (ui_scene_class != Nil) {
+      [[NSNotificationCenter defaultCenter]
+          addObserverForName:UISceneWillConnectNotification
+                      object:nil
+                       queue:nil
+                  usingBlock:^(NSNotification *_Nonnull notification) {
+                    if (@available(iOS 13.0, tvOS 13.0, *)) {
+                      if (![notification.object isKindOfClass:ui_scene_class]) {
+                        return;
+                      }
+                      UIScene *scene = (UIScene *)notification.object;
+                      id delegate = scene.delegate;
+                      if (delegate != nil) {
+                        ProcessSceneDelegateClass(object_getClass(delegate));
+                      }
+                    }
+                  }];
+    }
+  }
+}
+
+}  // namespace
+
+bool IsSceneDelegateProxyEnabled() {
+  if (IsRunningInAppExtension()) {
+    return false;
+  }
+  return internal::IsSceneDelegateProxyEnabledForInfoDictionary(
+      [[NSBundle mainBundle] infoDictionary]);
+}
+
+void RunOnSceneDelegateClasses(void (^block)(Class)) {
+  if (block == nil || !IsSceneDelegateProxyEnabled() || IsRunningInAppExtension()) {
+    return;
+  }
+  void (^copied_block)(Class) = [block copy];
+
+  std::vector<Class> existing_classes;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  existing_classes = state.seen_scene_delegate_classes;
+  state.pending_scene_delegate_blocks.push_back(copied_block);
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  for (Class cls : existing_classes) {
+    if (cls != Nil) {
+      copied_block(cls);
+    }
+  }
+
+  if (g_application_did_finish_launching.load(std::memory_order_acquire)) {
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+      DispatchAsyncSafeMainQueue(^{
+        if (@available(iOS 13.0, tvOS 13.0, *)) {
+          ScanConnectedScenesOnMainThread();
+        }
+      });
+    }
+  }
+}
+
+void RegisterSceneEventHandler(const SceneEventHandler &handler) {
+  if (handler.name == nullptr || handler.name[0] == '\0') {
+    NSLog(@"Firebase Error: RegisterSceneEventHandler called with null or empty handler name.");
+    return;
+  }
+  std::string name(handler.name);
+  SceneEventHandlerEntry entry;
+  entry.name = name;
+  entry.on_open_url = handler.on_open_url ? [handler.on_open_url copy] : nil;
+  entry.on_continue_user_activity =
+      handler.on_continue_user_activity ? [handler.on_continue_user_activity copy] : nil;
+  entry.on_notification_response =
+      handler.on_notification_response ? [handler.on_notification_response copy] : nil;
+
+  bool duplicate = false;
+  bool full = false;
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  for (const auto &existing : state.handlers) {
+    if (existing.name == name) {
+      duplicate = true;
+      break;
+    }
+  }
+  if (!duplicate) {
+    if (state.handlers.size() >= internal::kMaxSceneEventHandlers) {
+      full = true;
+    } else {
+      entry.bit = uint64_t{1} << state.handlers.size();
+      state.handlers.push_back(std::move(entry));
+    }
+  }
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  if (duplicate) {
+    NSLog(@"Firebase Error: SceneEventHandler '%s' is already registered.", handler.name);
+  } else if (full) {
+    NSLog(@"Firebase Error: SceneEventHandler registry is full (max %zu); cannot register '%s'.",
+          internal::kMaxSceneEventHandlers, handler.name);
+  }
+}
+
+void FlushPendingColdLaunchSceneEventsForHandler(const char *handler_name) {
+  if (handler_name == nullptr || handler_name[0] == '\0') {
+    return;
+  }
+  std::string target_name(handler_name);
+  uint64_t handler_bit = 0;
+  bool (^on_open_url)(NSURL *, bool, bool) = nil;
+  bool (^on_continue_user_activity)(NSUserActivity *, bool) = nil;
+  std::vector<internal::ColdLaunchEventBuffer<NSURL *>::PendingEntry> pending_urls;
+  std::vector<internal::ColdLaunchEventBuffer<NSUserActivity *>::PendingEntry> pending_activities;
+
+  // Phase 1: Snapshot handler callbacks and atomically claim pending events under lock.
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  for (const auto &entry : state.handlers) {
+    if (entry.name == target_name) {
+      handler_bit = entry.bit;
+      on_open_url = entry.on_open_url;
+      on_continue_user_activity = entry.on_continue_user_activity;
+      break;
+    }
+  }
+  if (handler_bit != 0) {
+    if (on_open_url != nil) {
+      pending_urls = state.cold_launch_urls.ClaimPendingForHandler(handler_bit);
+    }
+    if (on_continue_user_activity != nil) {
+      pending_activities = state.cold_launch_activities.ClaimPendingForHandler(handler_bit);
+    }
+  }
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  if (handler_bit == 0 || (pending_urls.empty() && pending_activities.empty())) {
+    return;
+  }
+
+  // Invoke product handlers strictly outside os_unfair_lock, bypassing SceneEventDedupCache.
+  // Phase 2 runs in @finally so Objective-C exceptions never strand in_flight_mask bits, while
+  // retired ARC payloads stay alive until after os_unfair_lock_unlock.
+  std::vector<uint64_t> claimed_url_ids;
+  std::vector<uint64_t> claimed_activity_ids;
+  std::vector<uint64_t> delivered_url_ids;
+  std::vector<uint64_t> delivered_activity_ids;
+  std::vector<NSURL *> retired_urls;
+  std::vector<NSUserActivity *> retired_activities;
+  @try {
+    if (on_open_url != nil) {
+      delivered_url_ids.reserve(pending_urls.size());
+      for (const auto &item : pending_urls) {
+        if (on_open_url(item.payload, /*is_cold_launch=*/true, /*gul_scene_proxy_active=*/false)) {
+          delivered_url_ids.push_back(item.id);
+        }
+      }
+    }
+
+    if (on_continue_user_activity != nil) {
+      delivered_activity_ids.reserve(pending_activities.size());
+      for (const auto &item : pending_activities) {
+        if (on_continue_user_activity(item.payload, /*is_cold_launch=*/true)) {
+          delivered_activity_ids.push_back(item.id);
+        }
+      }
+    }
+  } @finally {
+    claimed_url_ids.reserve(pending_urls.size());
+    for (const auto &item : pending_urls) {
+      claimed_url_ids.push_back(item.id);
+    }
+    claimed_activity_ids.reserve(pending_activities.size());
+    for (const auto &item : pending_activities) {
+      claimed_activity_ids.push_back(item.id);
+    }
+
+    os_unfair_lock_lock(&g_scene_registry_lock);
+    auto &state_after = GetSceneRegistryState();
+    if (!claimed_url_ids.empty()) {
+      state_after.cold_launch_urls.CompleteDelivery(claimed_url_ids, delivered_url_ids, handler_bit,
+                                                    &retired_urls);
+    }
+    if (!claimed_activity_ids.empty()) {
+      state_after.cold_launch_activities.CompleteDelivery(
+          claimed_activity_ids, delivered_activity_ids, handler_bit, &retired_activities);
+    }
+    os_unfair_lock_unlock(&g_scene_registry_lock);
+  }
+}
+
+bool IsPlatformAppConfigured() {
+  if (g_platform_app_configured.load(std::memory_order_acquire)) {
+    return true;
+  }
+  Class fir_app_class = NSClassFromString(@"FIRApp");
+  SEL sel = NSSelectorFromString(@"isDefaultAppConfigured");
+  if (fir_app_class != Nil && [fir_app_class respondsToSelector:sel]) {
+    BOOL (*func)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+    if (func(fir_app_class, sel)) {
+      g_platform_app_configured.store(true, std::memory_order_release);
+      return true;
+    }
+  }
+  return false;
+}
+
+void NotifyPlatformAppConfigured() {
+  g_platform_app_configured.store(true, std::memory_order_release);
+  FlushPendingColdLaunchSceneEventsForHandler("analytics");
+}
+
+namespace internal {
+
+void ResetSceneDelegateStateForTesting() {
+  std::vector<void (^)(Class)> discarded_blocks;
+  std::vector<SceneEventHandlerEntry> discarded_handlers;
+  std::vector<NSURL *> discarded_urls;
+  std::vector<NSUserActivity *> discarded_activities;
+
+  os_unfair_lock_lock(&g_scene_registry_lock);
+  auto &state = GetSceneRegistryState();
+  state.seen_scene_delegate_classes.clear();
+  discarded_blocks.swap(state.pending_scene_delegate_blocks);
+  discarded_handlers.swap(state.handlers);
+  state.dedup_cache.Reset();
+  state.cold_launch_urls.Clear(&discarded_urls);
+  state.cold_launch_activities.Clear(&discarded_activities);
+  os_unfair_lock_unlock(&g_scene_registry_lock);
+
+  g_platform_app_configured.store(false, std::memory_order_release);
+  g_active_scene_frame = nullptr;
+}
+
+bool IsSceneDelegateProxyEnabledForInfoDictionary(NSDictionary *_Nullable info_dict) {
+  if (IsProxyKeyDisabled(info_dict, kFirebaseAppDelegateProxyEnabledKey)) {
+    return false;
+  }
+  if (IsProxyKeyDisabled(info_dict, kGoogleUtilitiesAppDelegateProxyEnabledKey)) {
+    return false;
+  }
+  return true;
+}
+
+void ProcessSceneDelegateClassForTesting(Class delegate_class) {
+  ProcessSceneDelegateClass(delegate_class);
+}
+
+void HookAppDelegateObserversForTesting(Class app_delegate_class) {
+  if (@available(iOS 13.0, tvOS 13.0, *)) {
+    HookAppDelegateSceneAndSyncObservers(app_delegate_class);
+  }
+}
+
+Class _Nullable UnwrapBaseDelegateClassForTesting(Class _Nullable raw_class) {
+  return UnwrapBaseDelegateClass(raw_class);
+}
+
+}  // namespace internal
+
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
+
 }  // namespace util
 }  // namespace firebase
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+// Private NSObject loader avoids defining a category on UIScene (which would
+// emit a hard-linked _OBJC_CLASS_$_UIScene symbol on OS versions earlier than
+// iOS 13). Linked whenever app_ios.mm references util_ios symbols.
+@interface FIRCPPSceneDelegateLoader : NSObject
+@end
+
+@implementation FIRCPPSceneDelegateLoader
+
++ (void)load {
+  static dispatch_once_t once_token;
+  dispatch_once(&once_token, ^{
+    firebase::util::SetupSceneDelegateDiscovery();
+  });
+}
+
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED

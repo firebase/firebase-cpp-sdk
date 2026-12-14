@@ -515,6 +515,70 @@ directly for its AppDelegate-related interactions. If the key is not present,
 is invalid, or the class is not found, Firebase will use its standard method
 swizzling approach.
 
+#### Scene-Based Apps (`UISceneDelegate` and `UIWindowSceneDelegate`)
+
+On iOS 13+ and tvOS 13+, scene-based apps (such as apps declaring
+`UIApplicationSceneManifest`, UIKit `SceneDelegate` apps, SwiftUI apps, and
+Unity 2022.3+ / Unity 6 `UnityScene` exports) deliver deep links, Universal
+Links, and cold-launch notification opens through `UISceneDelegate` and
+`UIWindowSceneDelegate` rather than `UIApplicationDelegate`.
+
+Firebase automatically discovers and swizzles `UISceneDelegate` classes (via
+`UIApplicationSceneManifest`, `-[UIScene setDelegate:]`, and
+`application:configurationForConnectingSceneSession:options:`) to forward
+cold-launch and warm URLs, web `NSUserActivity` Universal Links, and
+cold-launch notification opens to Analytics, Auth, and Messaging without
+requiring app-side forwarding code. Cold-launch events that arrive before
+`firebase::App::Create()` or product initialization are buffered and replayed
+once when each product initializes.
+
+#### Specifying a `UISceneDelegate` Class (`FirebaseSceneDelegateClassName`)
+
+You can optionally pre-register a `UISceneDelegate` class name in your app's
+`Info.plist` file using `FirebaseSceneDelegateClassName`:
+
+*   **Key:** `FirebaseSceneDelegateClassName`
+*   **Type:** `String`
+*   **Value:** Your `UISceneDelegate` class name (e.g., `MySceneDelegate`)
+
+**Example `Info.plist` entry:**
+```xml
+<key>FirebaseSceneDelegateClassName</key>
+<string>MySceneDelegate</string>
+```
+
+When configured with a valid class name, Firebase pre-registers and swizzles
+that class immediately at load time while keeping multi-scene discovery and
+`AppDelegate` bridge deduplication active.
+
+#### Disabling Method Swizzling and Upgrade Guidance
+
+To disable automatic delegate method swizzling, set
+`FirebaseAppDelegateProxyEnabled` to `NO` in your app's `Info.plist` (Firebase
+also honors `GoogleUtilitiesAppDelegateProxyEnabled` set to `NO`):
+
+```xml
+<key>FirebaseAppDelegateProxyEnabled</key>
+<false/>
+```
+
+**Warning:** Setting `FirebaseAppDelegateProxyEnabled` to `NO` disables
+automatic method swizzling across both `firebase-cpp-sdk` and the underlying
+Firebase Apple SDKs (`GULAppDelegateSwizzler`, `FIRAuth`, `FIRMessaging`, and
+`GoogleAppMeasurement`). Apps that disable swizzling must manually forward
+URLs, user activities, APNs tokens, and remote notifications to
+`[FIRAnalytics handleOpenURL:]`, `[FIRAnalytics handleUserActivity:]`,
+`[FIRAuth canHandleURL:]`, and `FIRMessaging`.
+
+**Warning:** Applications upgrading from earlier versions of `firebase-cpp-sdk`
+that added manual workarounds for
+[#1892](https://github.com/firebase/firebase-cpp-sdk/issues/1892) (such as
+calling `[FIRAnalytics handleOpenURL:]`, `[FIRAnalytics handleUserActivity:]`,
+or SwiftUI `.onOpenURL` forwarding while keeping swizzling enabled) must remove
+those manual forwarding calls upon upgrading, or set
+`FirebaseAppDelegateProxyEnabled` to `NO`, to prevent duplicate attribution
+events.
+
 ### Custom Android Build Systems
 
 We currently provide generate\_xml\_from\_google\_services\_json.py to convert
@@ -615,6 +679,14 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (iOS, tvOS): Added automatic `UISceneDelegate` and
+      `UIWindowSceneDelegate` discovery, swizzling, cold-launch buffering, and
+      URL, `NSUserActivity`, and cold-launch notification forwarding for
+      Analytics, Auth, and Messaging in scene-based apps, with support for
+      `FirebaseSceneDelegateClassName` and `FirebaseAppDelegateProxyEnabled`.
+      Also fixed Messaging cold-launch notification delivery when
+      `MessagingOptions.suppress_notification_permission_prompt` is enabled.
+      ([#1892](https://github.com/firebase/firebase-cpp-sdk/issues/1892))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

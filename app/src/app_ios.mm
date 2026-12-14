@@ -299,6 +299,11 @@ App* App::Create(const AppOptions& options, const char* name) {
   if (platform_app) {
     app->internal_ = new internal::AppInternal(platform_app);
     app_common::AddApp(app, &app->init_results_);
+#if FIREBASE_IOS_UISCENE_SUPPORTED
+    if (app_common::IsDefaultAppName(name)) {
+      util::NotifyPlatformAppConfigured();
+    }
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED
   } else {
     delete app;
     app = nullptr;

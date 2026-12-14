@@ -17,6 +17,10 @@
 #ifndef FIREBASE_MESSAGING_TESTS_MESSAGING_TEST_UTIL_H_
 #define FIREBASE_MESSAGING_TESTS_MESSAGING_TEST_UTIL_H_
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif  // defined(__APPLE__)
+
 namespace firebase {
 namespace messaging {
 
@@ -50,6 +54,29 @@ void OnMessageReceived(const Message& message);
 void OnMessageSent(const char* message_id);
 
 void OnMessageSentError(const char* message_id, const char* error);
+
+#if defined(__APPLE__) && TARGET_OS_IOS
+// Simulate cold-launch remote notification via
+// application:didFinishLaunchingWithOptions:.
+void OnLaunchNotificationViaDidFinishLaunching(const Message& message);
+
+// Simulate cold-launch notification response via
+// UISceneConnectionOptions.notificationResponse.
+void OnLaunchNotificationViaSceneConnectionOptions(const Message& message,
+                                                   bool is_dismiss_action);
+
+// Simulate UNUserNotificationCenterDelegate didReceiveNotificationResponse:.
+void OnNotificationResponseReceived(const Message& message,
+                                    bool is_dismiss_action);
+
+// Installs a fake UNUserNotificationCenterDelegate captured by g_user_delegate
+// and resets its invocation counter.
+void ResetUserNotificationDelegateCaptureForTest();
+
+// Returns how many didReceiveNotificationResponse: calls reached
+// g_user_delegate.
+int GetUserNotificationDelegateResponseCountForTest();
+#endif  // defined(__APPLE__) && TARGET_OS_IOS
 
 }  // namespace messaging
 }  // namespace firebase

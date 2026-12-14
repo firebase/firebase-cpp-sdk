@@ -255,6 +255,7 @@ set(utility_common_HDRS
     src/pthread_condvar.h
     src/reference_count.h
     src/reference_counted_future_impl.h
+    src/scene_event_policy.h
     src/scheduler.h
     src/semaphore.h
     src/thread.h

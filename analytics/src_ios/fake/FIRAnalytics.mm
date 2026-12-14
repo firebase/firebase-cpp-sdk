@@ -94,4 +94,18 @@
   FakeReporter->AddReport("+[FIRAnalytics resetAnalyticsData]", {});
 }
 
++ (void)handleOpenURL:(nonnull NSURL *)url {
+  FakeReporter->AddReport("+[FIRAnalytics handleOpenURL:]",
+                          {url.absoluteString ? [url.absoluteString UTF8String] : ""});
+}
+
++ (void)handleUserActivity:(nonnull id)userActivity {
+  NSString *urlString = nil;
+  if ([userActivity isKindOfClass:[NSUserActivity class]]) {
+    urlString = ((NSUserActivity *)userActivity).webpageURL.absoluteString;
+  }
+  FakeReporter->AddReport("+[FIRAnalytics handleUserActivity:]",
+                          {urlString ? [urlString UTF8String] : ""});
+}
+
 @end

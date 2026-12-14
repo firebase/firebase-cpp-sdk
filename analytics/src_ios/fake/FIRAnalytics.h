@@ -37,4 +37,8 @@
 
 + (void)resetAnalyticsData;
 
++ (void)handleOpenURL:(nonnull NSURL *)url;
+
++ (void)handleUserActivity:(nonnull id)userActivity;
+
 @end

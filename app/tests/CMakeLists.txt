@@ -168,6 +168,21 @@ firebase_cpp_cc_test(firebase_app_no_destructor_test
     firebase_app
 )
 
+firebase_cpp_cc_test(firebase_app_scene_event_policy_test
+  SOURCES
+    scene_event_policy_test.cc
+  DEPENDS
+    firebase_app
+)
+if(TARGET firebase_app_scene_event_policy_test)
+  if(MSVC)
+    target_compile_options(firebase_app_scene_event_policy_test PRIVATE /EHs-c-)
+  else()
+    target_compile_options(firebase_app_scene_event_policy_test PRIVATE -fno-exceptions)
+  endif()
+  firebase_cpp_reject_exit_time_destructors(firebase_app_scene_event_policy_test)
+endif()
+
 firebase_cpp_cc_test(firebase_app_static_destruction_test
   SOURCES
     static_destruction_test.cc

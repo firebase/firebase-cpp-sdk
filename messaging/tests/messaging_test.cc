@@ -478,5 +478,126 @@ TEST_F(MessagingTest, TestTwoRegistrationsReceivedAfterInitialize) {
 
 #endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP)
 
+#if defined(__APPLE__) && TARGET_OS_IOS
+
+TEST_F(MessagingTest, TestColdLaunchNotificationDeduplication) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  Message cold_message;
+  cold_message.message_id = "cold-launch-msg-1";
+  cold_message.data["campaign"] = "scene_cold_launch";
+
+  // Deliver identical message across all three cold-launch paths before init.
+  OnLaunchNotificationViaDidFinishLaunching(cold_message);
+  OnLaunchNotificationViaSceneConnectionOptions(cold_message,
+                                                /*is_dismiss_action=*/false);
+  OnNotificationResponseReceived(cold_message, /*is_dismiss_action=*/false);
+
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_), kInitResultSuccess);
+  SleepMessagingTest(0.2);
+
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().message_id, StrEq("cold-launch-msg-1"));
+  EXPECT_THAT(listener_.GetMessage().data.at("campaign"),
+              StrEq("scene_cold_launch"));
+
+  // Late post-init didReceiveNotificationResponse: for the same cold-launch
+  // notification must also be deduplicated.
+  OnNotificationResponseReceived(cold_message, /*is_dismiss_action=*/false);
+  SleepMessagingTest(0.1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+}
+
+TEST_F(MessagingTest,
+       TestColdLaunchNotificationFlushesWithPermissionPromptSuppressed) {
+  Terminate();
+  // Drain SetUp()'s queued RequestPermission() main-queue block before
+  // re-initializing with permission prompt suppression enabled.
+  SleepMessagingTest(0.1);
+  Message cold_message;
+  cold_message.message_id = "suppressed-prompt-msg-1";
+  cold_message.data["route"] = "promo";
+
+  OnLaunchNotificationViaSceneConnectionOptions(cold_message,
+                                                /*is_dismiss_action=*/false);
+
+  MessagingOptions options;
+  options.suppress_notification_permission_prompt = true;
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_, options),
+            kInitResultSuccess);
+  EXPECT_EQ(RequestPermissionLastResult().status(), kFutureStatusInvalid);
+  SleepMessagingTest(0.2);
+
+  EXPECT_EQ(RequestPermissionLastResult().status(), kFutureStatusInvalid);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().message_id,
+              StrEq("suppressed-prompt-msg-1"));
+  EXPECT_THAT(listener_.GetMessage().data.at("route"), StrEq("promo"));
+}
+
+TEST_F(MessagingTest, TestDismissActionFilteredAndUserDelegateForwarded) {
+  Terminate();
+  SleepMessagingTest(0.1);
+  ResetUserNotificationDelegateCaptureForTest();
+
+  Message dismissed_message;
+  dismissed_message.message_id = "dismissed-msg-1";
+  dismissed_message.data["action"] = "dismissed";
+
+  // Pre-init dismissed responses must not cache or deliver to OnMessage, while
+  // still forwarding didReceiveNotificationResponse: to g_user_delegate.
+  OnLaunchNotificationViaSceneConnectionOptions(dismissed_message,
+                                                /*is_dismiss_action=*/true);
+  OnNotificationResponseReceived(dismissed_message, /*is_dismiss_action=*/true);
+  EXPECT_EQ(GetUserNotificationDelegateResponseCountForTest(), 1);
+
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_), kInitResultSuccess);
+  SleepMessagingTest(0.2);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 0);
+
+  // Post-init dismissed response is also filtered while still reaching
+  // g_user_delegate.
+  OnNotificationResponseReceived(dismissed_message, /*is_dismiss_action=*/true);
+  SleepMessagingTest(0.1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 0);
+  EXPECT_EQ(GetUserNotificationDelegateResponseCountForTest(), 2);
+}
+
+TEST_F(MessagingTest,
+       TestWarmRepeatNotificationsWithoutMessageIdDeliveredTwice) {
+  Terminate();
+  SleepMessagingTest(0.1);
+
+  Message warm_message;
+  warm_message.data["alert_kind"] = "warm_ping";
+
+  // Deliver a cold-launch notification lacking gcm.message_id, flush it on
+  // init, and verify its matching cold-launch didReceiveNotificationResponse:
+  // handoff is deduplicated once and clears cold-launch dedup state.
+  OnLaunchNotificationViaSceneConnectionOptions(warm_message,
+                                                /*is_dismiss_action=*/false);
+  EXPECT_EQ(Initialize(*firebase_app_, &listener_), kInitResultSuccess);
+  SleepMessagingTest(0.2);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+
+  OnNotificationResponseReceived(warm_message, /*is_dismiss_action=*/false);
+  SleepMessagingTest(0.1);
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 1);
+
+  // Subsequent identical warm notifications without gcm.message_id must both be
+  // delivered instead of being suppressed by stale cold-launch dedup state.
+  OnNotificationResponseReceived(warm_message, /*is_dismiss_action=*/false);
+  OnNotificationResponseReceived(warm_message, /*is_dismiss_action=*/false);
+  SleepMessagingTest(0.1);
+
+  EXPECT_EQ(listener_.GetOnMessageReceivedCount(), 3);
+  EXPECT_TRUE(listener_.GetMessage().notification_opened);
+  EXPECT_THAT(listener_.GetMessage().data.at("alert_kind"), StrEq("warm_ping"));
+}
+
+#endif  // defined(__APPLE__) && TARGET_OS_IOS
+
 }  // namespace messaging
 }  // namespace firebase

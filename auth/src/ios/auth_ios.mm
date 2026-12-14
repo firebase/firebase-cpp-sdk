@@ -30,9 +30,14 @@
 #include "app/src/include/firebase/internal/common.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/util_ios.h"
 #include "auth/src/ios/common_ios.h"
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+#import <os/lock.h>
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
 
 // Wraps AuthData with an Obj-C object so that it's possible to remove
 // the authData from any blocks that reference this handle.
@@ -143,6 +148,41 @@ struct ListenerHandleHolder {
   T handle;
 };
 
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+struct ActiveAuthRegistryState {
+  NSHashTable<FIRAuth *> *live_instances = [NSHashTable weakObjectsHashTable];
+};
+
+static os_unfair_lock g_active_auth_lock = OS_UNFAIR_LOCK_INIT;
+
+static ActiveAuthRegistryState &GetActiveAuthRegistryState() {
+  static NoDestructor<ActiveAuthRegistryState> state;
+  return *state;
+}
+
+static void RegisterLiveFIRAuth(FIRAuth *auth) {
+  if (auth == nil) return;
+  os_unfair_lock_lock(&g_active_auth_lock);
+  [GetActiveAuthRegistryState().live_instances addObject:auth];
+  os_unfair_lock_unlock(&g_active_auth_lock);
+}
+
+static void UnregisterLiveFIRAuth(FIRAuth *auth) {
+  if (auth == nil) return;
+  os_unfair_lock_lock(&g_active_auth_lock);
+  [GetActiveAuthRegistryState().live_instances removeObject:auth];
+  os_unfair_lock_unlock(&g_active_auth_lock);
+}
+
+static NSArray<FIRAuth *> *SnapshotLiveFIRAuthInstances() {
+  NSArray<FIRAuth *> *snapshot = nil;
+  os_unfair_lock_lock(&g_active_auth_lock);
+  snapshot = [GetActiveAuthRegistryState().live_instances allObjects];
+  os_unfair_lock_unlock(&g_active_auth_lock);
+  return snapshot != nil ? snapshot : @[];
+}
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+
 // Platform-specific method to create the wrapped Auth class.
 void *CreatePlatformAuth(App *app) {
   // Grab the auth for our app.
@@ -152,6 +192,9 @@ void *CreatePlatformAuth(App *app) {
   // Create a FIRAuth* that uses Objective-C's automatic reference counting.
   AuthDataIos *auth_impl = new AuthDataIos();
   auth_impl->fir_auth = auth;
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+  RegisterLiveFIRAuth(auth);
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
   return auth_impl;
 }
 
@@ -223,6 +266,14 @@ void Auth::InitPlatformAuth(AuthData *auth_data) {
   UpdateCurrentUser(auth_data);
 
   CheckEmulator(auth_data);
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+  // Auth::GetAuth() holds *g_auths_mutex across CreatePlatformAuth and
+  // InitPlatformAuth; dispatch asynchronously so flush runs after unlock.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    firebase::util::FlushPendingColdLaunchSceneEventsForHandler("auth");
+  });
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
 }
 
 // Platform-specific method to destroy the wrapped Auth class.
@@ -249,6 +300,10 @@ void Auth::DestroyPlatformAuth(AuthData *auth_data) {
   auth_data->id_token_listener_impl = nullptr;
 
   SetUserImpl(auth_data, nullptr);
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+  UnregisterLiveFIRAuth(AuthImpl(auth_data));
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
 
   // Release the FIRAuth* that we allocated in CreatePlatformAuth().
   delete auth_data_ios;
@@ -613,3 +668,38 @@ void DestroyTokenRefresher(AuthData *auth_data) {}
 
 }  // namespace auth
 }  // namespace firebase
+
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+@interface FIRCPPAuthSceneLoader : NSObject
+@end
+
+@implementation FIRCPPAuthSceneLoader
+
++ (void)load {
+  static dispatch_once_t once_token;
+  dispatch_once(&once_token, ^{
+    firebase::util::SceneEventHandler handler;
+    handler.name = "auth";
+    handler.on_open_url = ^bool(NSURL *url, bool is_cold_launch, bool gul_scene_proxy_active) {
+      if (!is_cold_launch && gul_scene_proxy_active) {
+        return true;
+      }
+      NSArray<FIRAuth *> *live_auths = firebase::auth::SnapshotLiveFIRAuthInstances();
+      if (live_auths.count == 0) {
+        return !is_cold_launch;
+      }
+      firebase::util::DispatchAsyncSafeMainQueue(^{
+        for (FIRAuth *fir_auth in live_auths) {
+          if ([fir_auth canHandleURL:url]) {
+            break;
+          }
+        }
+      });
+      return true;
+    };
+    firebase::util::RegisterSceneEventHandler(handler);
+  });
+}
+
+@end
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS

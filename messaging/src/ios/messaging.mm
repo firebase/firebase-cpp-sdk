@@ -21,6 +21,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 
+#include <chrono>
 #include <map>
 #include <memory.h>
 #include <string>
@@ -35,6 +36,10 @@
 #include "app/src/no_destructor.h"
 #include "app/src/util_ios.h"
 #include "messaging/src/common.h"
+
+#if FIREBASE_PLATFORM_IOS
+#import <os/lock.h>
+#endif  // FIREBASE_PLATFORM_IOS
 
 #import "FIRMessaging.h"
 
@@ -117,18 +122,208 @@ static NSString *const kLink = @"gcm.n.link";
 static NSString *const kAlert = @"alert";
 
 static void HookAppDelegateMethods(Class clazz);
-static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info);
+static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info, bool notification_opened);
 
 // Global reference to the Firebase App.
 static const ::firebase::App *g_app = nullptr;
 
 static id<UNUserNotificationCenterDelegate> g_user_delegate = nil;
 
-// Caches the notification used to launch the application.  This is delivered when the API is
-// initialized.
-static NSDictionary *g_launch_notification;
+#if FIREBASE_PLATFORM_IOS
+struct LaunchNotificationState {
+  // Pending cold-launch notification cached until Messaging has a listener set.
+  NSDictionary *pending_notification = nil;
+  // Cold-launch notification snapshot used to deduplicate overlapping cold-launch
+  // delivery paths (didFinishLaunchingWithOptions:, connectionOptions.notificationResponse,
+  // and didReceiveNotificationResponse:).
+  NSDictionary *cold_launch_dedup_payload = nil;
+  NSString *cold_launch_dedup_message_id = nil;
+  bool cold_launch_dedup_active = false;
+  bool cold_launch_already_delivered = false;
+  std::chrono::steady_clock::time_point cold_launch_dedup_expiry{};
+};
 
-static bool g_message_notification_opened = false;
+static constexpr std::chrono::milliseconds kColdLaunchNotificationDedupWindow{2000};
+static os_unfair_lock g_launch_notification_lock = OS_UNFAIR_LOCK_INIT;
+
+static LaunchNotificationState &GetLaunchNotificationState() {
+  static NoDestructor<LaunchNotificationState> state;
+  return *state;
+}
+
+static NSString *_Nullable ExtractNotificationMessageId(NSDictionary *_Nullable user_info) {
+  if (user_info == nil) return nil;
+  id value = [user_info objectForKey:kMessageID];
+  if ([value isKindOfClass:[NSString class]] && ((NSString *)value).length > 0) {
+    return (NSString *)value;
+  }
+  return nil;
+}
+
+static bool IsSameNotificationPayload(NSDictionary *_Nullable existing_payload,
+                                      NSString *_Nullable existing_id,
+                                      NSDictionary *incoming_payload,
+                                      NSString *_Nullable incoming_id) {
+  if (existing_id != nil && incoming_id != nil) {
+    return [existing_id isEqualToString:incoming_id];
+  }
+  if (existing_payload != nil) {
+    return [existing_payload isEqualToDictionary:incoming_payload];
+  }
+  return false;
+}
+
+static void CacheOrDeliverLaunchNotification(NSDictionary *_Nullable user_info,
+                                             bool is_cold_launch_source) {
+  if (user_info == nil) return;
+
+  NSDictionary *copied_payload = [user_info copy];
+  NSString *incoming_id = [ExtractNotificationMessageId(copied_payload) copy];
+  const bool initialized = MessagingIsInitialized();
+  const auto now = std::chrono::steady_clock::now();
+
+  bool should_deliver = false;
+  NSDictionary *expired_dedup_payload = nil;
+  NSString *expired_dedup_id = nil;
+  NSDictionary *displaced_pending = nil;
+  NSDictionary *displaced_dedup_payload = nil;
+  NSString *displaced_dedup_id = nil;
+
+  os_unfair_lock_lock(&g_launch_notification_lock);
+  auto &state = GetLaunchNotificationState();
+
+  if (state.cold_launch_dedup_active && state.cold_launch_already_delivered &&
+      now >= state.cold_launch_dedup_expiry) {
+    expired_dedup_payload = state.cold_launch_dedup_payload;
+    expired_dedup_id = state.cold_launch_dedup_message_id;
+    state.cold_launch_dedup_payload = nil;
+    state.cold_launch_dedup_message_id = nil;
+    state.cold_launch_dedup_active = false;
+    state.cold_launch_already_delivered = false;
+  }
+
+  if (!initialized) {
+    const bool is_dup =
+        state.cold_launch_dedup_active &&
+        IsSameNotificationPayload(state.cold_launch_dedup_payload,
+                                  state.cold_launch_dedup_message_id, copied_payload, incoming_id);
+    if (!is_dup) {
+      displaced_pending = state.pending_notification;
+      displaced_dedup_payload = state.cold_launch_dedup_payload;
+      displaced_dedup_id = state.cold_launch_dedup_message_id;
+      state.pending_notification = copied_payload;
+      state.cold_launch_dedup_payload = copied_payload;
+      state.cold_launch_dedup_message_id = incoming_id;
+      state.cold_launch_dedup_active = true;
+      state.cold_launch_already_delivered = false;
+      state.cold_launch_dedup_expiry = now + kColdLaunchNotificationDedupWindow;
+    }
+  } else {
+    const bool matches_cold_launch =
+        state.cold_launch_dedup_active &&
+        IsSameNotificationPayload(state.cold_launch_dedup_payload,
+                                  state.cold_launch_dedup_message_id, copied_payload, incoming_id);
+    if (matches_cold_launch && state.cold_launch_already_delivered) {
+      if (!is_cold_launch_source) {
+        // didReceiveNotificationResponse: is the final cold-launch handoff callback;
+        // clear dedup state so later identical warm payloads without gcm.message_id
+        // are never suppressed.
+        displaced_dedup_payload = state.cold_launch_dedup_payload;
+        displaced_dedup_id = state.cold_launch_dedup_message_id;
+        state.cold_launch_dedup_payload = nil;
+        state.cold_launch_dedup_message_id = nil;
+        state.cold_launch_dedup_active = false;
+        state.cold_launch_already_delivered = false;
+      }
+    } else {
+      if (matches_cold_launch && state.pending_notification != nil) {
+        displaced_pending = state.pending_notification;
+        state.pending_notification = nil;
+      }
+      if (is_cold_launch_source || matches_cold_launch) {
+        displaced_dedup_payload = state.cold_launch_dedup_payload;
+        displaced_dedup_id = state.cold_launch_dedup_message_id;
+        state.cold_launch_dedup_payload = copied_payload;
+        state.cold_launch_dedup_message_id = incoming_id;
+        state.cold_launch_dedup_active = true;
+        state.cold_launch_already_delivered = true;
+        state.cold_launch_dedup_expiry = now + kColdLaunchNotificationDedupWindow;
+      } else if (state.cold_launch_dedup_active && state.cold_launch_already_delivered) {
+        // A distinct warm notification arrived; cold launch handoff is complete.
+        displaced_dedup_payload = state.cold_launch_dedup_payload;
+        displaced_dedup_id = state.cold_launch_dedup_message_id;
+        state.cold_launch_dedup_payload = nil;
+        state.cold_launch_dedup_message_id = nil;
+        state.cold_launch_dedup_active = false;
+        state.cold_launch_already_delivered = false;
+      }
+      should_deliver = true;
+    }
+  }
+  os_unfair_lock_unlock(&g_launch_notification_lock);
+
+  // Displaced ARC objects are released strictly after unlocking.
+  (void)expired_dedup_payload;
+  (void)expired_dedup_id;
+  (void)displaced_pending;
+  (void)displaced_dedup_payload;
+  (void)displaced_dedup_id;
+
+  if (should_deliver) {
+    NotifyApplicationAndServiceOfMessage(copied_payload, /*notification_opened=*/true);
+  }
+}
+
+static void FlushPendingLaunchNotification() {
+  if (!MessagingIsInitialized()) return;
+
+  NSDictionary *pending_to_deliver = nil;
+  const auto now = std::chrono::steady_clock::now();
+
+  os_unfair_lock_lock(&g_launch_notification_lock);
+  auto &state = GetLaunchNotificationState();
+  if (state.pending_notification != nil) {
+    pending_to_deliver = state.pending_notification;
+    state.pending_notification = nil;
+    state.cold_launch_already_delivered = true;
+    state.cold_launch_dedup_expiry = now + kColdLaunchNotificationDedupWindow;
+  }
+  os_unfair_lock_unlock(&g_launch_notification_lock);
+
+  if (pending_to_deliver != nil) {
+    NotifyApplicationAndServiceOfMessage(pending_to_deliver, /*notification_opened=*/true);
+  }
+}
+
+static void FlushPendingLaunchNotificationAsync() {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    FlushPendingLaunchNotification();
+  });
+}
+
+static void ResetLaunchNotificationState() {
+  NSDictionary *displaced_pending = nil;
+  NSDictionary *displaced_dedup_payload = nil;
+  NSString *displaced_dedup_id = nil;
+
+  os_unfair_lock_lock(&g_launch_notification_lock);
+  auto &state = GetLaunchNotificationState();
+  displaced_pending = state.pending_notification;
+  displaced_dedup_payload = state.cold_launch_dedup_payload;
+  displaced_dedup_id = state.cold_launch_dedup_message_id;
+  state.pending_notification = nil;
+  state.cold_launch_dedup_payload = nil;
+  state.cold_launch_dedup_message_id = nil;
+  state.cold_launch_dedup_active = false;
+  state.cold_launch_already_delivered = false;
+  state.cold_launch_dedup_expiry = std::chrono::steady_clock::time_point{};
+  os_unfair_lock_unlock(&g_launch_notification_lock);
+
+  (void)displaced_pending;
+  (void)displaced_dedup_payload;
+  (void)displaced_dedup_id;
+}
+#endif  // FIREBASE_PLATFORM_IOS
 
 static SafeFutureHandle<void>& PermissionPromptFutureHandle() {
   static NoDestructor<SafeFutureHandle<void>> handle;
@@ -182,6 +377,10 @@ void NotifyListenerSet(Listener* listener) {
     if (g_delegate.isListenerSet) return;
     g_delegate.isListenerSet = YES;
   }
+
+#if FIREBASE_PLATFORM_IOS
+  FlushPendingLaunchNotificationAsync();
+#endif  // FIREBASE_PLATFORM_IOS
 
   if (!g_messaging_options.suppress_notification_permission_prompt) {
     RequestPermission();
@@ -250,12 +449,6 @@ Future<void> RequestPermission() {
       [g_delegate processCachedRegistrationToken];
       RetrieveRegistrationToken();
     }
-
-    // Notify the application of the launch notification.
-    if (g_launch_notification != nil) {
-      NotifyApplicationAndServiceOfMessage(g_launch_notification);
-      g_launch_notification = nil;
-    }
   });
   return MakeFuture(api, PermissionPromptFutureHandle());
 }
@@ -294,6 +487,9 @@ void Terminate() {
     g_delegate.cachedRegistrationId = nil;
   }
   SetListener(nullptr);
+#if FIREBASE_PLATFORM_IOS
+  ResetLaunchNotificationState();
+#endif  // FIREBASE_PLATFORM_IOS
   g_app = nullptr;
 }
 
@@ -489,7 +685,8 @@ static void NSDictionaryToStringMap(const NSDictionary *dictionary,
 }
 
 // Notify the application of the message and the service.
-static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
+static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info,
+                                                 bool notification_opened) {
   Message message;
   Notification notification;
 
@@ -524,9 +721,8 @@ static void NotifyApplicationAndServiceOfMessage(NSDictionary *user_info) {
   message.error_description = NSDictionaryGetString(user_info, kErrorDescription);
   NSDictionaryToStringMap(user_info, &message.data);
   message.raw_data = NSDictionaryGetByteVector(user_info, kRawData);
-  message.notification_opened = g_message_notification_opened;
+  message.notification_opened = notification_opened;
   message.link = NSDictionaryGetString(user_info, kLink);
-  g_message_notification_opened = false;
   // TODO(smiles): Do we need to handle binary / raw payloads?
   if (HasListener()) {
     NotifyListenerOnMessage(message);
@@ -543,22 +739,27 @@ static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL sel
   if (notification_center_class && application) {
     LogInfo("Setting up iOS 10 message delegate.");
 
-    // Cache the existing delegate if one exists it so we can pass along messages when needed.
+    // Cache the existing delegate if one exists so we can pass along messages when needed.
     id user_notification_center = [notification_center_class currentNotificationCenter];
-    g_user_delegate = [user_notification_center delegate];
+    id existing_delegate = [user_notification_center delegate];
+    if (existing_delegate != (id<UNUserNotificationCenterDelegate>)application) {
+      g_user_delegate = existing_delegate;
+    }
 
     // Because we've added the methods, we know that `application` supports the
     // UNUserNotificationCenterDelegate protocol.
     [user_notification_center setDelegate:(id<UNUserNotificationCenterDelegate>)application];
   }
 
-  g_message_notification_opened = false;
-  #if FIREBASE_PLATFORM_IOS
-  // If the app was launched with a notification, cache it until we're connected.
-  g_launch_notification =
+#if FIREBASE_PLATFORM_IOS
+  // If the app was launched with a notification, cache or deliver it cleanly.
+  id launch_notification =
       [launch_options objectForKey:UIApplicationLaunchOptionsRemoteNotificationKey];
-  g_message_notification_opened = g_launch_notification != nil;
-  #endif // FIREBASE_PLATFORM_IOS
+  if ([launch_notification isKindOfClass:[NSDictionary class]]) {
+    CacheOrDeliverLaunchNotification((NSDictionary *)launch_notification,
+                                     /*is_cold_launch_source=*/true);
+  }
+#endif  // FIREBASE_PLATFORM_IOS
 
   IMP app_delegate_application_did_finish_launching_with_options =
       SwizzledMethodCache().GetMethodForObject(
@@ -588,8 +789,9 @@ static BOOL AppDelegateApplicationDidFinishLaunchingWithOptions(id self, SEL sel
 static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL selector_value,
                                                                UIApplication *application,
                                                                NSDictionary *user_info) {
-  g_message_notification_opened = (application.applicationState == UIApplicationStateInactive ||
-                                   application.applicationState == UIApplicationStateBackground);
+  const bool notification_opened =
+      (application.applicationState == UIApplicationStateInactive ||
+       application.applicationState == UIApplicationStateBackground);
 #if !defined(NDEBUG)
   LogInfo("FCM: Received notification (no handler): %s", [user_info description].UTF8String);
 #else
@@ -597,7 +799,7 @@ static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL sele
 #endif
 
   if (MessagingIsInitialized()) {
-    NotifyApplicationAndServiceOfMessage(user_info);
+    NotifyApplicationAndServiceOfMessage(user_info, notification_opened);
   }
   IMP app_delegate_application_did_receive_remote_notification =
       SwizzledMethodCache().GetMethodForObject(
@@ -623,15 +825,16 @@ static void AppDelegateApplicationDidReceiveRemoteNotification(id self, SEL sele
 static void AppDelegateApplicationDidReceiveRemoteNotificationFetchCompletionHandler(
     id self, SEL selector_value, UIApplication *application, NSDictionary *user_info,
     util::UIBackgroundFetchResultFunction handler) {
-  g_message_notification_opened = (application.applicationState == UIApplicationStateInactive ||
-                                   application.applicationState == UIApplicationStateBackground);
+  const bool notification_opened =
+      (application.applicationState == UIApplicationStateInactive ||
+       application.applicationState == UIApplicationStateBackground);
 #if !defined(NDEBUG)
   LogInfo("FCM: Received notification (using handler): %s", [user_info description].UTF8String);
 #else
   LogInfo("FCM: Received notification (using handler)");
 #endif
   if (MessagingIsInitialized()) {
-    NotifyApplicationAndServiceOfMessage(user_info);
+    NotifyApplicationAndServiceOfMessage(user_info, notification_opened);
   }
   IMP app_delegate_application_did_receive_remote_notification_fetch_completion_handler =
       SwizzledMethodCache().GetMethodForObject(
@@ -936,6 +1139,20 @@ extern "C" void FirebaseMessagingHookAppDelegate(Class app_delegate) {
   ::firebase::util::RunOnAppDelegateClasses(^(Class clazz) {
     FirebaseMessagingHookAppDelegate(clazz);
   });
+#if FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
+  ::firebase::util::SceneEventHandler scene_handler;
+  scene_handler.name = "messaging";
+  scene_handler.on_notification_response =
+      ^(NSDictionary *user_info, NSString *_Nullable action_identifier) {
+        if (action_identifier != nil &&
+            [action_identifier isEqualToString:UNNotificationDismissActionIdentifier]) {
+          return;
+        }
+        ::firebase::messaging::CacheOrDeliverLaunchNotification(
+            user_info, /*is_cold_launch_source=*/true);
+      };
+  ::firebase::util::RegisterSceneEventHandler(scene_handler);
+#endif  // FIREBASE_IOS_UISCENE_SUPPORTED && FIREBASE_PLATFORM_IOS
 }
 
 #if FIREBASE_PLATFORM_IOS
@@ -950,30 +1167,40 @@ extern "C" void FirebaseMessagingHookAppDelegate(Class app_delegate) {
 #if !defined(NDEBUG)
     ::firebase::LogInfo("FCM: userInfo: %s.", userInfo.description.UTF8String);
 #endif
-    ::firebase::messaging::g_message_notification_opened = false;
-    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
+    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo,
+                                                                /*notification_opened=*/false);
     id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
-    [user_delegate userNotificationCenter:notificationCenter
-                  willPresentNotification:notification
-                    withCompletionHandler:completionHandler];
+    if (user_delegate != nil && (id)user_delegate != (id)self &&
+        [user_delegate respondsToSelector:@selector(userNotificationCenter:
+                                                   willPresentNotification:withCompletionHandler:)]) {
+      [user_delegate userNotificationCenter:notificationCenter
+                    willPresentNotification:notification
+                      withCompletionHandler:completionHandler];
+    }
   }
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)notificationCenter
 didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)())completionHandler {
-  if (::firebase::messaging::MessagingIsInitialized()) {
+  NSString *action_identifier = response.actionIdentifier;
+  if (action_identifier == nil ||
+      ![action_identifier isEqualToString:UNNotificationDismissActionIdentifier]) {
     NSDictionary *userInfo = [[[[response notification] request] content] userInfo];
 #if !defined(NDEBUG)
     ::firebase::LogInfo("FCM: userInfo: %s.", userInfo.description.UTF8String);
 #endif
-    ::firebase::messaging::g_message_notification_opened = true;
-    ::firebase::messaging::NotifyApplicationAndServiceOfMessage(userInfo);
+    ::firebase::messaging::CacheOrDeliverLaunchNotification(
+        userInfo, /*is_cold_launch_source=*/false);
   }
   id<UNUserNotificationCenterDelegate> user_delegate = ::firebase::messaging::g_user_delegate;
-  [user_delegate userNotificationCenter:notificationCenter
-         didReceiveNotificationResponse:response
-                  withCompletionHandler:completionHandler];
+  if (user_delegate != nil && (id)user_delegate != (id)self &&
+      [user_delegate respondsToSelector:@selector(userNotificationCenter:
+                                          didReceiveNotificationResponse:withCompletionHandler:)]) {
+    [user_delegate userNotificationCenter:notificationCenter
+           didReceiveNotificationResponse:response
+                    withCompletionHandler:completionHandler];
+  }
 }
 #endif // FIREBASE_PLATFORM_IOS
 
