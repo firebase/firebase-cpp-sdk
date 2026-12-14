@@ -615,6 +615,13 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Database (Desktop): Fixed `DatabaseReference::RunTransaction()` completing
+      with `kErrorNone` (on `datastale` reruns) or `kErrorWriteCanceled` (on
+      initial invocations) when the transaction callback returns
+      `kTransactionResultAbort`. Both paths now complete with
+      `kErrorTransactionAbortedByUser`, a descriptive error message, and the
+      existing `DataSnapshot`.
+      ([#1905](https://github.com/firebase/firebase-cpp-sdk/issues/1905))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

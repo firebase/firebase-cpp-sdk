@@ -696,11 +696,14 @@ void Repo::StartTransaction(const Path& path,
     transaction_data->current_output_snapshot_raw = Variant::Null();
     transaction_data->current_output_snapshot_resolved = Variant::Null();
     transaction_data->status = TransactionData::kStatusNeedsAbort;
-    transaction_data->ref_future->Complete(transaction_data->future_handle,
-                                           kErrorWriteCanceled);
     // If there was an error, the listener must be removed to prevent calls to
     // it in case the listener is destroyed.
     RemoveEventCallback(listener_ptr, query_spec);
+    DataSnapshot snapshot(new DataSnapshotInternal(
+        database_, current_state, QuerySpec(transaction_data->path)));
+    transaction_data->ref_future->CompleteWithResult(
+        transaction_data->future_handle, kErrorTransactionAbortedByUser,
+        GetErrorMessage(kErrorTransactionAbortedByUser), snapshot);
   } else {
     // Mark as run and add to our queue.
     transaction_data->status = TransactionData::kStatusRun;
@@ -1068,7 +1071,6 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
         MutableDataInternal* mutable_data_impl =
             new MutableDataInternal(database_, current_input);
         MutableData mutable_data(mutable_data_impl);
-        Error error = kErrorNone;
         TransactionResult result = transaction->transaction_function(
             &mutable_data, transaction->context);
         if (result == kTransactionResultSuccess) {
@@ -1096,7 +1098,7 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
                               server_time_offset_));
         } else {
           abort_transaction = true;
-          abort_reason = error;
+          abort_reason = kErrorTransactionAbortedByUser;
           Extend(&events, server_sync_tree_->AckUserWrite(
                               transaction->current_write_id, kAckRevert,
                               kDoNotPersist, server_time_offset_));
@@ -1134,8 +1136,9 @@ void Repo::RerunTransactionQueue(const std::vector<TransactionDataPtr>& queue,
     Variant& node = future_to_complete.node;
     DataSnapshot snapshot(new DataSnapshotInternal(
         database_, node, QuerySpec(transaction->path)));
-    transaction->ref_future->CompleteWithResult(transaction->future_handle,
-                                                abort_reason, snapshot);
+    transaction->ref_future->CompleteWithResult(
+        transaction->future_handle, abort_reason, GetErrorMessage(abort_reason),
+        snapshot);
   }
 
   SendAllReadyTransactions();
