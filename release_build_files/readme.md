@@ -613,8 +613,10 @@ workflow use only during the development of your app, not for publicly shipping
 code.
 
 ## Release Notes
-### Upcoming
+### 14.3.0
 - Changes
+    - General (Android): Update to Firebase Android BoM version 35.3.0.
+    - General (iOS): Update to Firebase CocoaPods version 13.3.0.
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
