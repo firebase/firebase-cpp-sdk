@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import org.gradle.util.ConfigureUtil;
-
 // A map of library to the dependencies that need to be added for it.
 def firebaseDependenciesMap = [
   'app' : ['com.google.firebase:firebase-analytics'],
@@ -113,9 +111,6 @@ class Dependencies {
 class FirebaseCppExtension {
   Dependencies dependencies = new Dependencies()
 
-  void dependencies(Closure c) {
-    ConfigureUtil.configure(c, dependencies)
-  }
   void dependencies(Action<? super Dependencies> action) {
     action.execute(dependencies)
   }

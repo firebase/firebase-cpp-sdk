@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Android): Removed deprecated `org.gradle.util.ConfigureUtil`
+      usage and `flatDir` repository declarations from
+      `Android/firebase_dependencies.gradle` for compatibility with Gradle 8
+      and 9.
+      ([#1688](https://github.com/firebase/firebase-cpp-sdk/issues/1688))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.
