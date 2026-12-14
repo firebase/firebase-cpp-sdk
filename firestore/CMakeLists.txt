@@ -450,5 +450,10 @@ elseif(IOS)
   endif()
 endif()
 
+if(FIREBASE_CPP_BUILD_TESTS)
+  # Add the tests subdirectory
+  add_subdirectory(tests)
+endif()
+
 cpp_pack_library(firebase_firestore "")
 cpp_pack_public_headers()

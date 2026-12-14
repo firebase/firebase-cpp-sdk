@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Firestore (Desktop, iOS): Fixed heap corruption and data races when
+      deleting a `Firestore` instance while a write or other async operation is
+      in flight by releasing the core instance and transaction executor before
+      destroying the cleanup notifier and future manager, and synchronizing
+      `Promise` cleanup.
+      ([#1973](https://github.com/firebase/firebase-cpp-sdk/issues/1973))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

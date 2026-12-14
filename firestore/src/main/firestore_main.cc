@@ -113,13 +113,13 @@ FirestoreInternal::FirestoreInternal(
     std::shared_ptr<AuthCredentialsProvider> auth_credentials,
     std::shared_ptr<AppCheckCredentialsProvider> app_check_credentials)
     : app_(NOT_NULL(app)),
+      database_name_(database_id),
       firestore_core_(CreateFirestore(app,
                                       database_id,
                                       std::move(auth_credentials),
                                       std::move(app_check_credentials))),
       transaction_executor_(absl::ShareUniquePtr(Executor::CreateConcurrent(
-          "com.google.firebase.firestore.transaction", /*threads=*/5))),
-      database_name_(database_id) {
+          "com.google.firebase.firestore.transaction", /*threads=*/5))) {
   ApplyDefaultSettings();
 
 #if FIREBASE_PLATFORM_ANDROID
@@ -133,6 +133,11 @@ FirestoreInternal::~FirestoreInternal() {
   ClearListeners();
   transaction_executor_->Dispose();
   firestore_core_->Dispose();
+  // Release the executor and core while `cleanup_` and `future_manager_` are
+  // still alive so any pending callbacks holding `Promise` instances can
+  // unregister cleanly during destruction.
+  transaction_executor_.reset();
+  firestore_core_.reset();
 }
 
 std::shared_ptr<api::Firestore> FirestoreInternal::CreateFirestore(

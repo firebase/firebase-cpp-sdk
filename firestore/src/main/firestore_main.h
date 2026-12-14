@@ -175,7 +175,7 @@ class FirestoreInternal {
 
   App* app_ = nullptr;
   Firestore* firestore_public_ = nullptr;
-  std::shared_ptr<api::Firestore> firestore_core_;
+  std::string database_name_;
 
   CleanupNotifier cleanup_;
 
@@ -186,8 +186,13 @@ class FirestoreInternal {
   std::mutex listeners_mutex_;
   std::unordered_set<ListenerRegistrationInternal*> listeners_;
 
+  // Declared after `cleanup_`, `future_manager_`, and `promise_factory_` so
+  // they are destroyed first (in reverse declaration order). Pending callbacks
+  // owned by `firestore_core_` or `transaction_executor_` may hold `Promise`
+  // instances that unregister from `cleanup_` and release future handles on
+  // destruction.
+  std::shared_ptr<api::Firestore> firestore_core_;
   std::shared_ptr<util::Executor> transaction_executor_;
-  std::string database_name_;
 };
 
 }  // namespace firestore
