@@ -359,5 +359,33 @@ TEST_F(SchedulerTest, DeleteScheduler) {
          trigger_rate);
 }
 
+TEST_F(SchedulerTest, IsWorkerThreadAndHasWorkerThreadLifecycle) {
+  Scheduler local_scheduler;
+  EXPECT_FALSE(local_scheduler.HasWorkerThreadForTesting());
+  EXPECT_FALSE(local_scheduler.IsWorkerThread());
+
+  std::atomic<bool> saw_worker_thread(false);
+  std::atomic<bool> saw_has_worker_in_callback(false);
+  Semaphore callback_done(0);
+
+  local_scheduler.Schedule([&]() {
+    saw_worker_thread.store(local_scheduler.IsWorkerThread(),
+                            std::memory_order_release);
+    saw_has_worker_in_callback.store(
+        local_scheduler.HasWorkerThreadForTesting(), std::memory_order_release);
+    callback_done.Post();
+  });
+
+  EXPECT_TRUE(local_scheduler.HasWorkerThreadForTesting());
+  EXPECT_FALSE(local_scheduler.IsWorkerThread());
+  EXPECT_TRUE(callback_done.TimedWait(5000));
+  EXPECT_TRUE(saw_worker_thread.load(std::memory_order_acquire));
+  EXPECT_TRUE(saw_has_worker_in_callback.load(std::memory_order_acquire));
+
+  local_scheduler.CancelAllAndShutdownWorkerThread();
+  EXPECT_FALSE(local_scheduler.HasWorkerThreadForTesting());
+  EXPECT_FALSE(local_scheduler.IsWorkerThread());
+}
+
 }  // namespace scheduler
 }  // namespace firebase

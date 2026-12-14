@@ -223,6 +223,13 @@ firebase_cpp_cc_test(firebase_app_scheduler_test
     firebase_app
 )
 
+firebase_cpp_cc_test(firebase_app_future_teardown_test
+  SOURCES
+    future_teardown_test.cc
+  DEPENDS
+    firebase_app
+)
+
 firebase_cpp_cc_test(firebase_app_path_test
   SOURCES
     path_test.cc
@@ -440,4 +447,3 @@ firebase_cpp_cc_test(firebase_app_future_manager_test
 
 
 # google3 Dependencies ]]
-

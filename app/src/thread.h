@@ -83,6 +83,10 @@ class Thread {
   // detach()'ed.
   bool Joinable() const;
 
+  // Returns the ID of the thread represented by this object, or a
+  // default-constructed Id if no thread is attached.
+  Id GetId() const;
+
   // Block until the thread finishes execution. A non-detached thread must be
   // joined before the Thread object is destructed.
   void Join();

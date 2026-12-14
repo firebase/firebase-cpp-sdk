@@ -20,6 +20,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if !defined(SWIG)
+#include <atomic>
+#endif  // !defined(SWIG)
 #include <functional>
 #include <utility>
 
@@ -30,6 +33,9 @@ namespace firebase {
 
 // Predeclarations.
 /// @cond FIREBASE_APP_INTERNAL
+#if !defined(SWIG)
+class ReferenceCountedFutureImpl;
+#endif  // !defined(SWIG)
 namespace detail {
 class FutureApiInterface;
 class CompletionCallbackHandle;
@@ -80,7 +86,7 @@ class FutureHandle {
   }
 
   FutureHandleId id() const { return id_; }
-  detail::FutureApiInterface* api() const { return api_; }
+  detail::FutureApiInterface* api() const;
 
   // Detach from the FutureApi. This handle will no longer increment the
   // Future's reference count. This is mainly used for testing, so that you can
@@ -88,14 +94,20 @@ class FutureHandle {
   // reference count yourself.
   void Detach();
 
-  // Called by CleanupNotifier when the API is being deleted. At this point we
-  // can ignore all of the reference counts since all Future data is about to be
-  // deleted anyway.
-  void Cleanup() { api_ = nullptr; }
+  // Detaches this handle from its API without releasing the backing reference.
+  // Called during API teardown when all Future data is being deleted.
+  void Cleanup();
 
  private:
+#if !defined(SWIG)
+  friend class ReferenceCountedFutureImpl;
+#endif  // !defined(SWIG)
   FutureHandleId id_;
+#if !defined(SWIG)
+  std::atomic<detail::FutureApiInterface*> api_;
+#else
   detail::FutureApiInterface* api_;
+#endif  // !defined(SWIG)
   /// @endcond
 };
 
@@ -291,10 +303,7 @@ class FutureBase {
 #endif  // defined(INTERNAL_EXPERIMENTAL)
 
   /// Returns true if the two Futures reference the same result.
-  bool operator==(const FutureBase& rhs) const {
-    MutexLock lock(mutex_);
-    return api_ == rhs.api_ && handle_ == rhs.handle_;
-  }
+  bool operator==(const FutureBase& rhs) const;
 
   /// Returns true if the two Futures reference different results.
   bool operator!=(const FutureBase& rhs) const { return !operator==(rhs); }
@@ -309,6 +318,13 @@ class FutureBase {
 
  protected:
   /// @cond FIREBASE_APP_INTERNAL
+#if !defined(SWIG)
+  friend class ReferenceCountedFutureImpl;
+
+  detail::CompletionCallbackHandle AddCompletionCallbackInternal(
+      CompletionCallback callback, void* user_data,
+      void (*user_data_delete_fn)(void*), bool single_completion) const;
+#endif  // !defined(SWIG)
 
   mutable Mutex mutex_;
 

@@ -260,7 +260,9 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
@@ -1025,6 +1027,58 @@ TEST_F(AuthDesktopTest, TestSendPasswordResetEmail) {
 
   WaitForFuture(
       firebase_auth_->SendPasswordResetEmail("fake_email@example.com"));
+}
+
+// Regression test for https://github.com/firebase/firebase-cpp-sdk/issues/1969:
+// Keeping the default App + Auth alive keeps the shared UserSecureManager
+// scheduler thread running. Rapidly creating a secondary App + Auth, signing
+// in, signing out (scheduling DeleteUserData on the shared scheduler), and
+// immediately deleting the secondary Auth and App must never race on
+// FutureHandle or UserSecureManager teardown.
+TEST_F(AuthDesktopTest, MultiAppSignInSignOutImmediateDelete) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "signupNewUser")] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"idtoken123\","
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"localid123\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      FakeSuccessfulResponse("GetAccountInfoResponse",
+                             "\"users\": "
+                             "  ["
+                             "    {"
+                             "      \"localId\": \"localid123\","
+                             "      \"lastLoginAt\": \"123\","
+                             "      \"createdAt\": \"123\""
+                             "    }"
+                             "  ]");
+  InitializeConfigWithFakes(fakes);
+
+  // Default firebase_auth_ stays idle throughout.
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  AppOptions options = testing::MockAppOptions();
+  options.set_app_id("com.firebase.test.secondary");
+  options.set_api_key(API_KEY);
+
+  constexpr int kIterations = 60;
+  for (int i = 0; i < kIterations; ++i) {
+    const std::string app_name = "secondary_app_" + std::to_string(i);
+    std::unique_ptr<App> secondary_app(App::Create(options, app_name.c_str()));
+    ASSERT_NE(nullptr, secondary_app);
+    std::unique_ptr<Auth> secondary_auth(Auth::GetAuth(secondary_app.get()));
+    ASSERT_NE(nullptr, secondary_auth);
+
+    AuthResult result = WaitForFuture(secondary_auth->SignInAnonymously());
+    EXPECT_TRUE(result.user.is_anonymous());
+    secondary_auth->SignOut();
+    // Immediately destroy secondary Auth and App while default Auth keeps the
+    // shared UserSecureManager scheduler alive.
+    secondary_auth.reset();
+    secondary_app.reset();
+  }
 }
 
 TEST(UserViewTest, TestCopyUserView) {

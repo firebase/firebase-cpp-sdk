@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "app/src/assert.h"
 #include "app/src/time.h"
 
 namespace firebase {
@@ -64,6 +65,8 @@ Scheduler::RequestData::RequestData(RequestId id, callback::Callback* cb,
 
 Scheduler::Scheduler()
     : thread_(nullptr),
+      has_worker_thread_(false),
+      worker_thread_id_(),
       next_request_id_(0),
       terminating_(false),
       request_mutex_(Mutex::kModeRecursive),
@@ -72,21 +75,42 @@ Scheduler::Scheduler()
 Scheduler::~Scheduler() { CancelAllAndShutdownWorkerThread(); }
 
 void Scheduler::CancelAllAndShutdownWorkerThread() {
+  Thread* thread_to_join = nullptr;
+  bool has_worker = false;
+  Thread::Id worker_id;
   {
     // Notify the worker thread to stop processing anymore requests.
     MutexLock lock(request_mutex_);
     if (terminating_) return;
     terminating_ = true;
+    thread_to_join = thread_;
+    has_worker = has_worker_thread_;
+    worker_id = worker_thread_id_;
   }
 
-  // Signal the thread to wake if it is sleeping due to no callbacks in queue
+  // Signal the thread to wake if it is sleeping due to no callbacks in queue.
   sleep_sem_.Post();
 
-  if (thread_) {
-    thread_->Join();
-    delete thread_;
+  if (thread_to_join != nullptr) {
+    FIREBASE_ASSERT_MESSAGE(!has_worker || !Thread::IsCurrentThread(worker_id),
+                            "Scheduler cannot shut down its own worker thread");
+    thread_to_join->Join();
+    MutexLock lock(request_mutex_);
+    delete thread_to_join;
     thread_ = nullptr;
+    has_worker_thread_ = false;
+    worker_thread_id_ = Thread::Id();
   }
+}
+
+bool Scheduler::IsWorkerThread() const {
+  MutexLock lock(request_mutex_);
+  return has_worker_thread_ && Thread::IsCurrentThread(worker_thread_id_);
+}
+
+bool Scheduler::HasWorkerThreadForTesting() const {
+  MutexLock lock(request_mutex_);
+  return has_worker_thread_;
 }
 
 RequestHandle Scheduler::Schedule(callback::Callback* callback,
@@ -98,6 +122,8 @@ RequestHandle Scheduler::Schedule(callback::Callback* callback,
 
   if (!thread_ && !terminating_) {
     thread_ = new Thread(WorkerThreadRoutine, this);
+    worker_thread_id_ = thread_->GetId();
+    has_worker_thread_ = true;
   }
 
   RequestDataPtr request(

@@ -68,6 +68,10 @@ class FutureManager {
   // it's moved to the orphaned list.
   void InsertFutureApi(void* owner, ReferenceCountedFutureImpl* api);
 
+  // Same as InsertFutureApi(), but caller must already hold future_api_mutex_.
+  // Returns true if an existing API was moved to orphaned_future_apis_.
+  bool InsertFutureApiLocked(void* owner, ReferenceCountedFutureImpl* api);
+
   // Check whether a ReferenceCountedFutureImpl is safe to delete. It's safe to
   // delete if:
   // - No Futures are pending.

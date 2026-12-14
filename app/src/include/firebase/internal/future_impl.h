@@ -173,20 +173,17 @@ inline void DeleteTypedCompletionCallbackData(void* data_ptr) {
 template <class T>
 void Future<T>::OnCompletion(TypedCompletionCallback callback,
                              void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != nullptr) {
-    if (callback == nullptr) {
-      api_->AddCompletionCallback(
-          handle_, [](const FutureBase&, void*) {}, nullptr, nullptr,
-          /*clear_existing_callbacks=*/true);
-    } else {
-      auto* data =
-          new detail::TypedCompletionCallbackData<T>{callback, user_data};
-      api_->AddCompletionCallback(
-          handle_, detail::TypedCompletionCallbackTrampoline<T>, data,
-          detail::DeleteTypedCompletionCallbackData<T>,
-          /*clear_existing_callbacks=*/true);
-    }
+  if (callback == nullptr) {
+    AddCompletionCallbackInternal([](const FutureBase&, void*) {}, nullptr,
+                                  nullptr,
+                                  /*single_completion=*/true);
+  } else {
+    auto* data =
+        new detail::TypedCompletionCallbackData<T>{callback, user_data};
+    AddCompletionCallbackInternal(detail::TypedCompletionCallbackTrampoline<T>,
+                                  data,
+                                  detail::DeleteTypedCompletionCallbackData<T>,
+                                  /*single_completion=*/true);
   }
 }
 
@@ -206,19 +203,14 @@ inline void Future<ResultType>::OnCompletion(
 template <class T>
 FutureBase::CompletionCallbackHandle Future<T>::AddOnCompletion(
     TypedCompletionCallback callback, void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != nullptr) {
-    if (callback == nullptr) {
-      return CompletionCallbackHandle();
-    }
-    auto* data =
-        new detail::TypedCompletionCallbackData<T>{callback, user_data};
-    return api_->AddCompletionCallback(
-        handle_, detail::TypedCompletionCallbackTrampoline<T>, data,
-        detail::DeleteTypedCompletionCallbackData<T>,
-        /*clear_existing_callbacks=*/false);
+  if (callback == nullptr) {
+    return CompletionCallbackHandle();
   }
-  return CompletionCallbackHandle();
+  auto* data = new detail::TypedCompletionCallbackData<T>{callback, user_data};
+  return AddCompletionCallbackInternal(
+      detail::TypedCompletionCallbackTrampoline<T>, data,
+      detail::DeleteTypedCompletionCallbackData<T>,
+      /*single_completion=*/false);
 }
 
 template <class ResultType>
@@ -239,15 +231,6 @@ inline FutureBase::FutureBase()
       api_(NULL),
       handle_(0) {}  // NOLINT
 
-inline FutureBase::FutureBase(detail::FutureApiInterface* api,
-                              const FutureHandle& handle)
-    : mutex_(Mutex::Mode::kModeNonRecursive), api_(api), handle_(handle) {
-  api_->ReferenceFuture(handle_);
-  // Once the FutureBase has reference, we don't need extra handle reference.
-  handle_.Detach();
-  detail::RegisterForCleanup(api_, this);
-}
-
 inline FutureBase::~FutureBase() { Release(); }
 
 inline FutureBase::FutureBase(const FutureBase& rhs)
@@ -257,65 +240,11 @@ inline FutureBase::FutureBase(const FutureBase& rhs)
   *this = rhs;
 }
 
-inline FutureBase& FutureBase::operator=(const FutureBase& rhs) {
-  Release();
-
-  detail::FutureApiInterface* new_api;
-  FutureHandle new_handle;
-  {
-    MutexLock lock(rhs.mutex_);
-    new_api = rhs.api_;
-    new_handle = rhs.handle_;
-  }
-
-  {
-    MutexLock lock(mutex_);
-    api_ = new_api;
-    handle_ = new_handle;
-
-    if (api_ != NULL) {  // NOLINT
-      api_->ReferenceFuture(handle_);
-    }
-    detail::RegisterForCleanup(api_, this);
-  }
-
-  return *this;
-}
-
 inline FutureBase::FutureBase(FutureBase&& rhs) noexcept
     : mutex_(Mutex::Mode::kModeNonRecursive),
       api_(NULL)  // NOLINT
 {
   *this = std::move(rhs);
-}
-
-inline FutureBase& FutureBase::operator=(FutureBase&& rhs) noexcept {
-  Release();
-
-  detail::FutureApiInterface* new_api;
-  FutureHandle new_handle;
-  {
-    MutexLock lock(rhs.mutex_);
-    detail::UnregisterForCleanup(rhs.api_, &rhs);
-    new_api = rhs.api_;
-    new_handle = rhs.handle_;
-    rhs.api_ = NULL;  // NOLINT
-  }
-
-  MutexLock lock(mutex_);
-  api_ = new_api;
-  handle_ = new_handle;
-  detail::RegisterForCleanup(api_, this);
-  return *this;
-}
-
-inline void FutureBase::Release() {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    detail::UnregisterForCleanup(api_, this);
-    api_->ReleaseFuture(handle_);
-    api_ = NULL;  // NOLINT
-  }
 }
 
 inline FutureStatus FutureBase::status() const {
@@ -339,57 +268,6 @@ inline const void* FutureBase::result_void() const {
   MutexLock lock(mutex_);
   return api_ == NULL ? NULL : api_->GetFutureResult(handle_);  // NOLINT
 }
-
-inline void FutureBase::OnCompletion(CompletionCallback callback,
-                                     void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    api_->AddCompletionCallback(handle_, callback, user_data, nullptr,
-                                /*clear_existing_callbacks=*/true);
-  }
-}
-
-#if defined(INTERNAL_EXPERIMENTAL)
-inline FutureBase::CompletionCallbackHandle FutureBase::AddOnCompletion(
-    CompletionCallback callback, void* user_data) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    return api_->AddCompletionCallback(handle_, callback, user_data, nullptr,
-                                       /*clear_existing_callbacks=*/false);
-  }
-  return CompletionCallbackHandle();
-}
-
-inline void FutureBase::RemoveOnCompletion(
-    CompletionCallbackHandle completion_handle) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    api_->RemoveCompletionCallback(handle_, completion_handle);
-  }
-}
-#endif  // defined(INTERNAL_EXPERIMENTAL)
-
-inline void FutureBase::OnCompletion(
-    std::function<void(const FutureBase&)> callback) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    api_->AddCompletionCallbackLambda(handle_, callback,
-                                      /*clear_existing_callbacks=*/true);
-  }
-}
-
-#if defined(INTERNAL_EXPERIMENTAL)
-inline FutureBase::CompletionCallbackHandle FutureBase::AddOnCompletion(
-    std::function<void(const FutureBase&)> callback) const {
-  MutexLock lock(mutex_);
-  if (api_ != NULL) {  // NOLINT
-    return api_->AddCompletionCallbackLambda(
-        handle_, callback,
-        /*clear_existing_callbacks=*/false);
-  }
-  return CompletionCallbackHandle();
-}
-#endif  // defined(INTERNAL__EXPERIMENTAL)
 
 // NOLINTNEXTLINE - allow namespace overridden
 }  // namespace firebase

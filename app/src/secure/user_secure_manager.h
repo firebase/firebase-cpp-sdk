@@ -16,13 +16,13 @@
 #define FIREBASE_APP_SRC_SECURE_USER_SECURE_MANAGER_H_
 
 #include <cstdint>
-#include <map>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "app/src/include/firebase/future.h"
 #include "app/src/reference_counted_future_impl.h"
-#include "app/src/safe_reference.h"
+#include "app/src/scheduler.h"
 #include "app/src/secure/user_secure_data_handle.h"
 #include "app/src/secure/user_secure_internal.h"
 
@@ -64,33 +64,31 @@ class UserSecureManager {
   // Encode the given binary string into ASCII-friendly data.
   static void BinaryToAscii(const std::string& original, std::string* encoded);
 
+  // Exposed for unit testing only.
+  const scheduler::Scheduler* scheduler_for_testing() const {
+    return scheduler_.get();
+  }
+  // Exposed for unit testing only. Invoked in ~UserSecureManager() right after
+  // `shutting_down` is set and before waiting for live tasks to drain.
+  void SetShutdownHookForTesting(std::function<void()> hook);
+
  private:
-  // Cancel already scheduled tasks in destruction.
-  void CancelScheduledTasks();
+  struct TaskTracker;
+  class TaskToken;
+  template <typename T, typename WorkFn>
+  class ManagedSecureTask;
 
-  void CancelOperation(SecureOperationType operation_type);
+  template <typename T, typename WorkFn>
+  Future<T> ScheduleOperation(SecureOperationType operation_type,
+                              UserSecureFn fn_idx, const std::string& app_name,
+                              const std::string& user_data, WorkFn work_fn);
 
+  // Member declaration order ensures reverse-order teardown destroys
+  // `scheduler_` and `task_tracker_` before `future_api_` and `user_secure_`.
   std::unique_ptr<UserSecureInternal> user_secure_;
   ReferenceCountedFutureImpl future_api_;
-
-  static void CreateScheduler();
-  static void DestroyScheduler();
-
-  // Guards static scheduler pointer
-  static Mutex* s_scheduler_mutex_;
-  static scheduler::Scheduler* s_scheduler_;
-  static int32_t s_scheduler_ref_count_;
-
-  // map from operation type to scheduled request handle. Make sure only one
-  // request exist in scheduler for each type.
-  std::map<SecureOperationType, scheduler::RequestHandle> operation_handles_;
-
-  // Safe reference to this.  Set in constructor and cleared in destructor
-  // Should be safe to be copied in any thread because the std::shared_ptr never
-  // changes, until safe_this_ is completely destroyed.
-  typedef firebase::internal::SafeReference<UserSecureManager> ThisRef;
-  typedef firebase::internal::SafeReferenceLock<UserSecureManager> ThisRefLock;
-  ThisRef safe_this_;
+  std::shared_ptr<TaskTracker> task_tracker_;
+  std::shared_ptr<scheduler::Scheduler> scheduler_;
 };
 
 }  // namespace secure

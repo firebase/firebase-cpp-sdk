@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): Fixed a crash (`FutureHandle` null dereference or
+      use-after-free) when deleting a `firebase::App` or `firebase::auth::Auth`
+      instance while another `App` stays alive, by draining per-manager tasks on
+      the shared secure-storage scheduler and synchronizing `FutureHandle` and
+      `FutureBase` teardown across threads.
+      ([#1969](https://github.com/firebase/firebase-cpp-sdk/issues/1969))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

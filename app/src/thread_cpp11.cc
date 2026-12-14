@@ -33,6 +33,8 @@ Thread& Thread::operator=(Thread&& other) noexcept = default;
 
 bool Thread::Joinable() const { return thread_.joinable(); }
 
+Thread::Id Thread::GetId() const { return thread_.get_id(); }
+
 void Thread::Join() { thread_.join(); }
 
 void Thread::Detach() { thread_.detach(); }

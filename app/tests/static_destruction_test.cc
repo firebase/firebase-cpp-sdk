@@ -16,15 +16,22 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "app/src/callback.h"
 #include "app/src/cleanup_notifier.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/future.h"
+#include "app/src/include/firebase/internal/platform.h"
 #include "app/src/log.h"
 #include "app/src/reference_counted_future_impl.h"
+#if FIREBASE_PLATFORM_DESKTOP
+#include "app/src/secure/user_secure_internal.h"
+#include "app/src/secure/user_secure_manager.h"
+#endif  // FIREBASE_PLATFORM_DESKTOP
 #include "app/src/util.h"
 #include "gtest/gtest.h"
 
@@ -50,6 +57,37 @@ void AbortIfFalse(bool condition, const char* description) {
     std::abort();
   }
 }
+
+#if FIREBASE_PLATFORM_DESKTOP
+class InMemoryUserSecureInternal : public app::secure::UserSecureInternal {
+ public:
+  std::string LoadUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = store_.find(app_name);
+    return it == store_.end() ? std::string() : it->second;
+  }
+
+  void SaveUserData(const std::string& app_name,
+                    const std::string& user_data) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    store_[app_name] = user_data;
+  }
+
+  void DeleteUserData(const std::string& app_name) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    store_.erase(app_name);
+  }
+
+  void DeleteAllData() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    store_.clear();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<std::string, std::string> store_;
+};
+#endif  // FIREBASE_PLATFORM_DESKTOP
 
 AppOptions MakeTestAppOptions() {
   AppOptions options;
@@ -156,9 +194,28 @@ struct ExitTimeSdkHolder {
   std::unique_ptr<ReferenceCountedFutureImpl> future_impl;
   Future<int> exit_future;
   SafeFutureHandle<int> exit_future_handle;
+#if FIREBASE_PLATFORM_DESKTOP
+  std::unique_ptr<app::secure::UserSecureManager> secure_manager;
+  Future<std::string> secure_load_future;
+#endif  // FIREBASE_PLATFORM_DESKTOP
 
   ~ExitTimeSdkHolder() {
     if (!armed) return;
+
+#if FIREBASE_PLATFORM_DESKTOP
+    // 0. Tear down a desktop UserSecureManager and its Future during post-main
+    //    static destruction, touching only live NoDestructor
+    //    registries/stripes.
+    AbortIfFalse(secure_manager != nullptr,
+                 "secure_manager must be initialized");
+    AbortIfFalse(secure_load_future.status() == kFutureStatusComplete,
+                 "secure_load_future should be complete before static exit");
+    AbortIfFalse(secure_load_future.result() != nullptr &&
+                     *secure_load_future.result() == "static_payload",
+                 "secure_load_future result mismatch during static exit");
+    secure_load_future.Release();
+    secure_manager.reset();
+#endif  // FIREBASE_PLATFORM_DESKTOP
 
     // 1. Complete and release a live Future during static destruction.
     AbortIfFalse(future_impl != nullptr, "future_impl must be initialized");
@@ -265,6 +322,27 @@ TEST(StaticDestructionTest, SurvivesPostMainStaticDestruction) {
       Future<int>(g_exit_time_sdk_holder.future_impl.get(),
                   g_exit_time_sdk_holder.exit_future_handle.get());
   EXPECT_EQ(g_exit_time_sdk_holder.exit_future.status(), kFutureStatusPending);
+
+#if FIREBASE_PLATFORM_DESKTOP
+  g_exit_time_sdk_holder.secure_manager =
+      std::make_unique<app::secure::UserSecureManager>(
+          std::make_unique<InMemoryUserSecureInternal>());
+  Future<void> save_future =
+      g_exit_time_sdk_holder.secure_manager->SaveUserData("static_app",
+                                                          "static_payload");
+  ASSERT_TRUE(save_future.Wait(FutureBase::kWaitTimeoutInfinite));
+  EXPECT_EQ(save_future.status(), kFutureStatusComplete);
+
+  g_exit_time_sdk_holder.secure_load_future =
+      g_exit_time_sdk_holder.secure_manager->LoadUserData("static_app");
+  ASSERT_TRUE(g_exit_time_sdk_holder.secure_load_future.Wait(
+      FutureBase::kWaitTimeoutInfinite));
+  EXPECT_EQ(g_exit_time_sdk_holder.secure_load_future.status(),
+            kFutureStatusComplete);
+  ASSERT_NE(g_exit_time_sdk_holder.secure_load_future.result(), nullptr);
+  EXPECT_EQ(*g_exit_time_sdk_holder.secure_load_future.result(),
+            "static_payload");
+#endif  // FIREBASE_PLATFORM_DESKTOP
 
   g_exit_time_sdk_holder.armed = true;
   g_final_post_main_verifier.armed = true;

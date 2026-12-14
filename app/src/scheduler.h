@@ -121,6 +121,12 @@ class Scheduler {
   // Cancel all scheduled callbacks and shut down the worker thread.
   void CancelAllAndShutdownWorkerThread();
 
+  // Returns true if called on this scheduler's active worker thread.
+  bool IsWorkerThread() const;
+
+  // Returns true if the scheduler currently owns an active worker thread.
+  bool HasWorkerThreadForTesting() const;
+
  private:
   typedef uint64_t RequestId;
   // The request data for all scheduled callback.
@@ -167,6 +173,11 @@ class Scheduler {
   // The worker thread to process scheduled callback.
   Thread* thread_;
 
+  // Tracks whether `thread_` has been started and not yet joined, along with
+  // its thread ID. Guarded by `request_mutex_`.
+  bool has_worker_thread_;
+  Thread::Id worker_thread_id_;
+
   // Generate next available request id.
   RequestId next_request_id_;
 
@@ -180,8 +191,9 @@ class Scheduler {
                       RequestDataPtrComparer>
       request_queue_;
 
-  // Mutex to guard next_request_id_, terminating_ and request_queue_
-  Mutex request_mutex_;
+  // Mutex to guard next_request_id_, terminating_, worker thread state, and
+  // request_queue_.
+  mutable Mutex request_mutex_;
 
   // A semaphore with its count equivalent to the number of unfinished
   // requests.  Used to sleep the thread when there are no more unfinished

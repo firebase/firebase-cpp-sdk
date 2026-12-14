@@ -29,6 +29,12 @@
 
 #if FIREBASE_PLATFORM_DESKTOP
 
+#include <condition_variable>
+#include <mutex>
+
+#include "app/src/assert.h"
+#include "app/src/no_destructor.h"
+
 #if defined(_WIN32)
 #include "app/src/secure/user_secure_windows_internal.h"
 #define USER_SECURE_TYPE UserSecureWindowsInternal
@@ -51,165 +57,267 @@ namespace firebase {
 namespace app {
 namespace secure {
 
-using callback::NewCallback;
+namespace {
 
-Mutex* UserSecureManager::s_scheduler_mutex_ = new Mutex();
-scheduler::Scheduler* UserSecureManager::s_scheduler_;
-int32_t UserSecureManager::s_scheduler_ref_count_;
+constexpr size_t kSecureOperationTypeCount = 4;
+static_assert(kLoadUserData == 0 && kSaveUserData == 1 &&
+                  kDeleteUserData == 2 && kDeleteAllData == 3,
+              "SecureOperationType enumerators must stay dense [0, 3].");
+
+struct SharedSchedulerRegistry {
+  // Uses std::mutex instead of firebase::Mutex so NoDestructor never leaks a
+  // Windows kernel semaphore handle.
+  std::mutex mutex;
+  std::weak_ptr<scheduler::Scheduler> scheduler;
+};
+
+SharedSchedulerRegistry& GetSharedSchedulerRegistry() {
+  static NoDestructor<SharedSchedulerRegistry> registry;
+  return *registry;
+}
+
+std::shared_ptr<scheduler::Scheduler> AcquireSharedScheduler() {
+  auto& registry = GetSharedSchedulerRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  std::shared_ptr<scheduler::Scheduler> scheduler = registry.scheduler.lock();
+  if (!scheduler) {
+    scheduler = std::make_shared<scheduler::Scheduler>();
+    registry.scheduler = scheduler;
+  }
+  return scheduler;
+}
+
+}  // namespace
+
+struct UserSecureManager::TaskTracker {
+  std::mutex mutex;
+  std::condition_variable cv;
+  size_t live_tasks = 0;
+  bool shutting_down = false;
+  // Monotonic generation per SecureOperationType. Superseding an operation
+  // increments its slot under `mutex` without calling RequestHandle::Cancel(),
+  // avoiding RequestStatusBlock::mutex self-deadlocks and main-thread stalls
+  // behind slow OS keystore IPC.
+  uint64_t latest_op_gen[kSecureOperationTypeCount] = {};
+  std::function<void()> on_shutdown_for_testing;
+};
+
+class UserSecureManager::TaskToken {
+ public:
+  TaskToken() = default;
+
+  // Caller must hold tracker->mutex; increments live_tasks atomically with
+  // the shutting_down check.
+  static TaskToken AcquireLocked(std::shared_ptr<TaskTracker> tracker) {
+    ++tracker->live_tasks;
+    return TaskToken(std::move(tracker));
+  }
+
+  TaskToken(TaskToken&& other) noexcept : tracker_(std::move(other.tracker_)) {}
+  TaskToken& operator=(TaskToken&& other) noexcept {
+    FIREBASE_ASSERT(tracker_ == nullptr);
+    tracker_ = std::move(other.tracker_);
+    return *this;
+  }
+
+  TaskToken(const TaskToken&) = delete;
+  TaskToken& operator=(const TaskToken&) = delete;
+
+  ~TaskToken() {
+    if (!tracker_) return;
+    bool drained = false;
+    {
+      std::lock_guard<std::mutex> lock(tracker_->mutex);
+      FIREBASE_ASSERT(tracker_->live_tasks > 0);
+      --tracker_->live_tasks;
+      drained = (tracker_->live_tasks == 0);
+    }
+    if (drained) {
+      tracker_->cv.notify_all();
+    }
+  }
+
+  TaskTracker* tracker() const { return tracker_.get(); }
+
+ private:
+  explicit TaskToken(std::shared_ptr<TaskTracker> tracker)
+      : tracker_(std::move(tracker)) {}
+
+  std::shared_ptr<TaskTracker> tracker_;
+};
+
+template <typename T, typename WorkFn>
+class UserSecureManager::ManagedSecureTask : public callback::Callback {
+ public:
+  ManagedSecureTask(size_t op_index, UserSecureInternal* user_secure,
+                    const std::string& app_name, const std::string& user_data,
+                    ReferenceCountedFutureImpl* future_api,
+                    const SafeFutureHandle<T>& future_handle, WorkFn work_fn)
+      : op_index_(op_index),
+        gen_(0),
+        user_secure_(user_secure),
+        data_handle_(app_name, user_data, future_api, future_handle),
+        work_fn_(std::move(work_fn)) {}
+
+  // Called under TaskTracker::mutex right before scheduler_->Schedule().
+  void AttachTokenLocked(TaskToken token, uint64_t gen) {
+    token_ = std::move(token);
+    gen_ = gen;
+  }
+
+  void Run() override {
+    TaskTracker* tracker = token_.tracker();
+    FIREBASE_ASSERT(tracker != nullptr);
+    {
+      std::lock_guard<std::mutex> lock(tracker->mutex);
+      if (tracker->shutting_down || gen_ != tracker->latest_op_gen[op_index_]) {
+        return;
+      }
+    }
+    FIREBASE_ASSERT(user_secure_ != nullptr);
+    work_fn_(*user_secure_, data_handle_);
+  }
+
+ private:
+  // Declaration order is load-bearing: C++ destroys members in reverse
+  // declaration order, so `work_fn_` and `data_handle_` (owning
+  // `SafeFutureHandle<T>`) are ALWAYS destroyed BEFORE `token_`.
+  // `~TaskToken()` only decrements `live_tasks` and wakes
+  // `~UserSecureManager()` after `~SafeFutureHandle<T>()` has returned.
+  TaskToken token_;
+  size_t op_index_;
+  uint64_t gen_;
+  UserSecureInternal* user_secure_;
+  UserSecureDataHandle<T> data_handle_;
+  WorkFn work_fn_;
+};
 
 UserSecureManager::UserSecureManager(const char* domain, const char* app_id)
-    : future_api_(kUserSecureFnCount), safe_this_(this) {
-  user_secure_ = std::make_unique<USER_SECURE_TYPE>(domain, app_id);
-  CreateScheduler();
-}
+    : user_secure_(std::make_unique<USER_SECURE_TYPE>(domain, app_id)),
+      future_api_(kUserSecureFnCount),
+      task_tracker_(std::make_shared<TaskTracker>()),
+      scheduler_(AcquireSharedScheduler()) {}
 
 UserSecureManager::UserSecureManager(
     std::unique_ptr<UserSecureInternal> user_secure_internal)
     : user_secure_(std::move(user_secure_internal)),
       future_api_(kUserSecureFnCount),
-      safe_this_(this) {
-  CreateScheduler();
-}
+      task_tracker_(std::make_shared<TaskTracker>()),
+      scheduler_(AcquireSharedScheduler()) {}
 
 UserSecureManager::~UserSecureManager() {
-  CancelScheduledTasks();
-  // Clear safe reference immediately so that scheduled callback can skip
-  // executing code which requires reference to this.
-  safe_this_.ClearReference();
-  DestroyScheduler();
+  FIREBASE_ASSERT_MESSAGE(
+      !scheduler_->IsWorkerThread(),
+      "UserSecureManager cannot be destroyed on its own scheduler worker "
+      "thread");
+
+  {
+    std::unique_lock<std::mutex> lock(task_tracker_->mutex);
+    task_tracker_->shutting_down = true;
+    std::function<void()> shutdown_hook =
+        std::move(task_tracker_->on_shutdown_for_testing);
+    if (shutdown_hook) {
+      lock.unlock();
+      shutdown_hook();
+      lock.lock();
+    }
+    task_tracker_->cv.wait(lock,
+                           [this]() { return task_tracker_->live_tasks == 0; });
+  }
+
+  // Release the shared scheduler outside all locks; if this was the last
+  // UserSecureManager, ~Scheduler() joins the now-idle worker thread here.
+  scheduler_.reset();
+}
+
+void UserSecureManager::SetShutdownHookForTesting(std::function<void()> hook) {
+  std::lock_guard<std::mutex> lock(task_tracker_->mutex);
+  task_tracker_->on_shutdown_for_testing = std::move(hook);
+}
+
+template <typename T, typename WorkFn>
+Future<T> UserSecureManager::ScheduleOperation(
+    SecureOperationType operation_type, UserSecureFn fn_idx,
+    const std::string& app_name, const std::string& user_data, WorkFn work_fn) {
+  {
+    std::lock_guard<std::mutex> lock(task_tracker_->mutex);
+    if (task_tracker_->shutting_down) {
+      return Future<T>();
+    }
+  }
+
+  const SafeFutureHandle<T> future_handle = future_api_.SafeAlloc<T>(fn_idx);
+  Future<T> result = MakeFuture(&future_api_, future_handle);
+
+  const size_t op_index = static_cast<size_t>(operation_type);
+  FIREBASE_ASSERT(op_index < kSecureOperationTypeCount);
+  auto task = std::make_unique<ManagedSecureTask<T, WorkFn>>(
+      op_index, user_secure_.get(), app_name, user_data, &future_api_,
+      future_handle, std::move(work_fn));
+
+  {
+    std::lock_guard<std::mutex> lock(task_tracker_->mutex);
+    if (task_tracker_->shutting_down) {
+      // Returning here destroys `lock` (unlocking TaskTracker::mutex) BEFORE
+      // destroying `task` (~SafeFutureHandle), `result`, and `future_handle`.
+      return Future<T>();
+    }
+    const uint64_t gen = ++task_tracker_->latest_op_gen[op_index];
+    task->AttachTokenLocked(TaskToken::AcquireLocked(task_tracker_), gen);
+    scheduler_->Schedule(task.release());
+  }
+  return result;
 }
 
 Future<std::string> UserSecureManager::LoadUserData(
     const std::string& app_name) {
-  const auto future_handle =
-      future_api_.SafeAlloc<std::string>(kUserSecureFnLoad);
-
-  auto data_handle = std::make_shared<UserSecureDataHandle<std::string>>(
-      app_name, "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<std::string>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          std::string result = internal->LoadUserData(handle->app_name);
-          std::string empty_str("");
-          if (result.empty()) {
-            std::string message(
-                "Failed to read user data for app (" + handle->app_name +
-                ").  This could happen if the current user doesn't have access "
-                "to the keystore, the keystore has been corrupted or the app "
-                "intentionally deleted the stored data.");
-            handle->future_api->CompleteWithResult(
-                handle->future_handle, kNoEntry, message.c_str(), empty_str);
-          } else {
-            handle->future_api->CompleteWithResult(handle->future_handle,
-                                                   kSuccess, "", result);
-          }
+  return ScheduleOperation<std::string>(
+      kLoadUserData, kUserSecureFnLoad, app_name, "",
+      [](UserSecureInternal& internal,
+         UserSecureDataHandle<std::string>& handle) {
+        std::string result = internal.LoadUserData(handle.app_name);
+        std::string empty_str("");
+        if (result.empty()) {
+          std::string message(
+              "Failed to read user data for app (" + handle.app_name +
+              ").  This could happen if the current user doesn't have access "
+              "to the keystore, the keystore has been corrupted or the app "
+              "intentionally deleted the stored data.");
+          handle.future_api->CompleteWithResult(handle.future_handle, kNoEntry,
+                                                message.c_str(), empty_str);
+        } else {
+          handle.future_api->CompleteWithResult(handle.future_handle, kSuccess,
+                                                "", result);
         }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kLoadUserData);
-  operation_handles_[kLoadUserData] = s_scheduler_->Schedule(callback);
-  return MakeFuture(&future_api_, future_handle);
+      });
 }
 
 Future<void> UserSecureManager::SaveUserData(const std::string& app_name,
                                              const std::string& user_data) {
-  const auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnSave);
-
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      app_name, user_data, &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->SaveUserData(handle->app_name, handle->user_data);
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kSaveUserData);
-  operation_handles_[kSaveUserData] = s_scheduler_->Schedule(callback);
-  return MakeFuture(&future_api_, future_handle);
+  return ScheduleOperation<void>(
+      kSaveUserData, kUserSecureFnSave, app_name, user_data,
+      [](UserSecureInternal& internal, UserSecureDataHandle<void>& handle) {
+        internal.SaveUserData(handle.app_name, handle.user_data);
+        handle.future_api->Complete(handle.future_handle, kSuccess);
+      });
 }
 
 Future<void> UserSecureManager::DeleteUserData(const std::string& app_name) {
-  const auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnDelete);
-
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      app_name, "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->DeleteUserData(handle->app_name);
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kDeleteUserData);
-  operation_handles_[kDeleteUserData] = s_scheduler_->Schedule(callback);
-  return MakeFuture(&future_api_, future_handle);
+  return ScheduleOperation<void>(
+      kDeleteUserData, kUserSecureFnDelete, app_name, "",
+      [](UserSecureInternal& internal, UserSecureDataHandle<void>& handle) {
+        internal.DeleteUserData(handle.app_name);
+        handle.future_api->Complete(handle.future_handle, kSuccess);
+      });
 }
 
 Future<void> UserSecureManager::DeleteAllData() {
-  auto future_handle = future_api_.SafeAlloc<void>(kUserSecureFnDeleteAll);
-
-  auto data_handle = std::make_shared<UserSecureDataHandle<void>>(
-      "", "", &future_api_, future_handle);
-
-  auto callback = NewCallback(
-      [](ThisRef ref, std::shared_ptr<UserSecureDataHandle<void>> handle,
-         UserSecureInternal* internal) {
-        FIREBASE_ASSERT(internal);
-        ThisRefLock lock(&ref);
-        if (lock.GetReference() != nullptr) {
-          internal->DeleteAllData();
-          handle->future_api->Complete(handle->future_handle, kSuccess);
-        }
-      },
-      safe_this_, data_handle, user_secure_.get());
-
-  CancelOperation(kDeleteAllData);
-  operation_handles_[kDeleteAllData] = s_scheduler_->Schedule(callback);
-  return MakeFuture(&future_api_, future_handle);
-}
-
-void UserSecureManager::CreateScheduler() {
-  MutexLock lock(*s_scheduler_mutex_);
-  if (s_scheduler_ == nullptr) {
-    s_scheduler_ = new scheduler::Scheduler();
-    // reset count
-    s_scheduler_ref_count_ = 0;
-  }
-  s_scheduler_ref_count_++;
-}
-
-void UserSecureManager::DestroyScheduler() {
-  MutexLock lock(*s_scheduler_mutex_);
-  if (s_scheduler_ == nullptr) {
-    // reset count
-    s_scheduler_ref_count_ = 0;
-    return;
-  }
-  s_scheduler_ref_count_--;
-  if (s_scheduler_ref_count_ <= 0) {
-    delete s_scheduler_;
-    s_scheduler_ = nullptr;
-    // reset count
-    s_scheduler_ref_count_ = 0;
-  }
+  return ScheduleOperation<void>(
+      kDeleteAllData, kUserSecureFnDeleteAll, "", "",
+      [](UserSecureInternal& internal, UserSecureDataHandle<void>& handle) {
+        internal.DeleteAllData();
+        handle.future_api->Complete(handle.future_handle, kSuccess);
+      });
 }
 
 static bool IsHexDigit(char c) {
@@ -278,23 +386,6 @@ void UserSecureManager::BinaryToAscii(const std::string& original,
     *encoded = std::string() + kHeaderBase64Encoded + base64;
   } else {
     *encoded = std::string();
-  }
-}
-
-void UserSecureManager::CancelScheduledTasks() {
-  for (auto it = operation_handles_.begin(); it != operation_handles_.end();
-       ++it) {
-    it->second.Cancel();
-  }
-  operation_handles_.clear();
-}
-
-void UserSecureManager::CancelOperation(SecureOperationType operation_type) {
-  // Cancel and remove existing handle.
-  auto it = operation_handles_.find(operation_type);
-  if (it != operation_handles_.end()) {
-    it->second.Cancel();
-    operation_handles_.erase(it);
   }
 }
 
