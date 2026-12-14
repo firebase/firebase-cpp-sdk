@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General: Fixed `-Wundef` compiler warnings in public headers
+      (`firebase/app.h`, `firebase/internal/platform.h`, and
+      `firebase/auth/credential.h`) when compiling with `-Werror -Wundef`.
+      ([#1601](https://github.com/firebase/firebase-cpp-sdk/issues/1601))
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

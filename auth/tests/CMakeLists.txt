@@ -309,3 +309,29 @@ firebase_cpp_cc_test(
   DEPENDS
     firebase_auth
 )
+
+if (NOT ANDROID AND NOT IOS)
+  add_executable(firebase_auth_public_headers_wundef_test
+    public_headers_wundef_test.cc
+  )
+  add_test(firebase_auth_public_headers_wundef_test
+           firebase_auth_public_headers_wundef_test)
+  target_link_libraries(firebase_auth_public_headers_wundef_test
+    PRIVATE
+      firebase_auth
+  )
+  if (APPLE)
+    target_link_libraries(firebase_auth_public_headers_wundef_test
+      PRIVATE
+        "-framework Foundation"
+        "-framework Security"
+    )
+  endif()
+  if (NOT MSVC)
+    target_compile_options(firebase_auth_public_headers_wundef_test
+      PRIVATE
+        -Wundef
+        -Werror=undef
+    )
+  endif()
+endif()

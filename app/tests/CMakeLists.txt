@@ -389,6 +389,32 @@ firebase_cpp_cc_test(firebase_app_user_secure_internal_test
     ${SECURE_STORAGE_DEFINES}
 )
 
+if (NOT ANDROID AND NOT IOS)
+  add_executable(firebase_app_public_headers_wundef_test
+    public_headers_wundef_test.cc
+  )
+  add_test(firebase_app_public_headers_wundef_test
+           firebase_app_public_headers_wundef_test)
+  target_link_libraries(firebase_app_public_headers_wundef_test
+    PRIVATE
+      firebase_app
+  )
+  if (APPLE)
+    target_link_libraries(firebase_app_public_headers_wundef_test
+      PRIVATE
+        "-framework Foundation"
+        "-framework Security"
+    )
+  endif()
+  if (NOT MSVC)
+    target_compile_options(firebase_app_public_headers_wundef_test
+      PRIVATE
+        -Wundef
+        -Werror=undef
+    )
+  endif()
+endif()
+
 #[[ google3 Dependencies
 
 # google3 - FLAGS_test_srcdir

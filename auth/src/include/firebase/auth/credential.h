@@ -23,6 +23,7 @@
 
 #include "firebase/auth/types.h"
 #include "firebase/internal/common.h"
+#include "firebase/internal/platform.h"
 
 #if FIREBASE_PLATFORM_ANDROID
 #include <jni.h>

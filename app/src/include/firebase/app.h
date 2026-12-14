@@ -317,7 +317,7 @@ class AppOptions {
   static AppOptions* LoadFromJsonConfig(const char* config,
                                         AppOptions* options = nullptr);
 
-#if INTERNAL_EXPERIMENTAL
+#ifdef INTERNAL_EXPERIMENTAL
   /// @brief Determine whether the specified options match this set of options.
   ///
   /// Fields of this object that are empty are ignored in the comparison.
@@ -338,7 +338,7 @@ class AppOptions {
   }
 #endif  // INTERNAL_EXPERIMENTAL
 
-#if INTERNAL_EXPERIMENTAL
+#ifdef INTERNAL_EXPERIMENTAL
   /// @brief Determine whether the specified options don't match this set of
   /// options.
   ///
@@ -350,7 +350,7 @@ class AppOptions {
   }
 #endif  // INTERNAL_EXPERIMENTAL
 
-#if INTERNAL_EXPERIMENTAL
+#ifdef INTERNAL_EXPERIMENTAL
 #if FIREBASE_PLATFORM_ANDROID || defined(DOXYGEN)
   /// @brief Load default options from the resource file.
   ///
@@ -379,7 +379,7 @@ class AppOptions {
 #endif  // !FIREBASE_PLATFORM_ANDROID || defined(DOXYGEN)
 #endif  // INTERNAL_EXPERIMENTAL
 
-#if INTERNAL_EXPERIMENTAL
+#ifdef INTERNAL_EXPERIMENTAL
 #if FIREBASE_PLATFORM_ANDROID || defined(DOXYGEN)
   /// @brief Attempt to populate required options with default values if not
   /// specified.
