@@ -41,6 +41,8 @@ import shutil
 import subprocess
 import sys
 
+DEFAULT_MACOS_DEPLOYMENT_TARGET = '12.0'
+
 def append_line_to_file(path, line):
   """Append the given line to the end of the file if it's not already in the file.
 
@@ -135,7 +137,8 @@ def install_cpp_dependencies_with_vcpkg(arch, msvc_runtime_library, cleanup=True
 def cmake_configure(build_dir, arch, msvc_runtime_library='static', linux_abi='legacy',
                     build_tests=True, config=None, target_format=None,
                     use_openssl=False, disable_vcpkg=False, firestore_dep_source=None,
-                    gha_build=False, verbose=False):
+                    gha_build=False, verbose=False,
+                    macos_deployment_target=DEFAULT_MACOS_DEPLOYMENT_TARGET):
   """ CMake configure.
 
   If you are seeing problems when running this multiple times,
@@ -157,6 +160,7 @@ def cmake_configure(build_dir, arch, msvc_runtime_library='static', linux_abi='l
    gha_build (bool): If True, this build will be marked as having been built
                      from GitHub, which is useful for metrics tracking.
    verbose (bool): If True, enable verbose mode in the CMake file.
+   macos_deployment_target (str): Minimum macOS deployment target version on macOS.
   """
   cmd = ['cmake', '-S', '.', '-B', build_dir]
 
@@ -209,6 +213,8 @@ def cmake_configure(build_dir, arch, msvc_runtime_library='static', linux_abi='l
       cmd.append('-DCMAKE_OSX_ARCHITECTURES=arm64')
     else:
       cmd.append('-DCMAKE_OSX_ARCHITECTURES=x86_64')
+    if macos_deployment_target:
+      cmd.append('-DCMAKE_OSX_DEPLOYMENT_TARGET={0}'.format(macos_deployment_target))
 
   if utils.is_linux_os() and linux_abi == 'c++11':
       cmd.append('-DFIREBASE_LINUX_USE_CXX11_ABI=TRUE')
@@ -258,7 +264,8 @@ def main():
   # CMake configure
   cmake_configure(args.build_dir, args.arch, args.msvc_runtime_library, args.linux_abi,
                   args.build_tests, args.config, args.target_format,
-                  args.use_openssl, args.disable_vcpkg, args.firestore_dep_source, args.gha_build, args.verbose)
+                  args.use_openssl, args.disable_vcpkg, args.firestore_dep_source, args.gha_build, args.verbose,
+                  macos_deployment_target=args.macos_deployment_target)
 
   # CMake build
   # cmake --build build -j 8
@@ -299,6 +306,9 @@ def parse_cmdline_args():
   parser.add_argument('--config', default='Release', help='Release/Debug config')
   parser.add_argument('--target', nargs='+', help='A list of CMake build targets (eg: firebase_app firebase_auth)')
   parser.add_argument('--target_format', default=None, help='(Mac only) whether to output frameworks (default) or libraries.')
+  parser.add_argument('--macos_deployment_target', default=DEFAULT_MACOS_DEPLOYMENT_TARGET,
+                      help='(Mac only) Minimum macOS deployment target version (default: {0}).'.format(
+                          DEFAULT_MACOS_DEPLOYMENT_TARGET))
   parser.add_argument('--use_openssl', action='store_true', default=None, help='Use openssl for build instead of boringssl')
   parser.add_argument('--firestore_dep_source', default='RELEASED', help='Where to get Firestore C++ Core source code. "RELEASED"/"TIP"/(Git tag/branch/commit)')
   parser.add_argument('--gha_build', action='store_true', default=None, help='Set to true when building on GitHub, for metric tracking purposes (also changes some prerequisite installation behavior).')

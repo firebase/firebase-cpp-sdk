@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (macOS): Set a default macOS deployment target (`12.0`) before
+      CMake project initialization so prebuilt macOS libraries and bundled
+      dependencies stamp the minimum supported macOS version instead of the
+      build host/SDK version, eliminating "built for newer macOS version"
+      linker warnings (#2012).
     - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
       state notifications) runs concurrently with another thread calling
       `Auth::current_user()`, such as Firestore token requests.

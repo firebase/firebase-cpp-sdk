@@ -429,6 +429,114 @@ else
 fi
 cd "${run_path}"
 
+if [[ "${platform}" == "darwin" && "$(uname)" == "Darwin" ]]; then
+  expected_minos=$(awk -F= '/^CMAKE_OSX_DEPLOYMENT_TARGET:/ {print $2; exit}' "${built_sdk_path}/CMakeCache.txt")
+  if [[ -z "${expected_minos}" ]]; then
+    echo "ERROR: CMAKE_OSX_DEPLOYMENT_TARGET is empty in ${built_sdk_path}/CMakeCache.txt" >&2
+    exit 1
+  fi
+  if ! command -v otool >/dev/null 2>&1; then
+    echo "ERROR: otool not found; cannot verify macOS deployment target." >&2
+    exit 1
+  fi
+  echo "Verifying macOS deployment target (minos <= ${expected_minos}) in ${full_output_path}..."
+  "${python_cmd}" - "${expected_minos}" "${full_output_path}" "${binutils_ar}" <<'PY'
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+VER_RE = re.compile(r'^\d+(?:\.\d+)*$')
+
+def parse_ver(ver):
+  parts = [int(x) for x in ver.split('.')]
+  while len(parts) < 3:
+    parts.append(0)
+  return tuple(parts)
+
+def inspect_otool_output(text, lib_name, expected_ver, seen, failures):
+  current_obj = lib_name
+  in_build_ver = False
+  in_min_macosx = False
+  for line in text.splitlines():
+    stripped = line.strip()
+    if line.endswith(':') and not line.startswith(' '):
+      current_obj = os.path.basename(line[:-1])
+      in_build_ver = False
+      in_min_macosx = False
+    elif stripped.startswith('cmd '):
+      in_build_ver = (stripped == 'cmd LC_BUILD_VERSION')
+      in_min_macosx = (stripped == 'cmd LC_VERSION_MIN_MACOSX')
+    elif in_build_ver and stripped.startswith('minos '):
+      tokens = stripped.split()
+      if len(tokens) >= 2 and VER_RE.match(tokens[1]):
+        ver = tokens[1]
+        seen.add(ver)
+        if parse_ver(ver) > expected_ver:
+          failures.append((lib_name, current_obj, ver))
+    elif in_min_macosx and stripped.startswith('version '):
+      tokens = stripped.split()
+      if len(tokens) >= 2 and VER_RE.match(tokens[1]):
+        ver = tokens[1]
+        seen.add(ver)
+        if parse_ver(ver) > expected_ver:
+          failures.append((lib_name, current_obj, ver))
+
+expected_str = sys.argv[1]
+lib_dir = sys.argv[2]
+ar_cmd = sys.argv[3]
+if not VER_RE.match(expected_str):
+  sys.stderr.write("ERROR: Unexpected CMAKE_OSX_DEPLOYMENT_TARGET format: %s\n" % expected_str)
+  sys.exit(1)
+expected_ver = parse_ver(expected_str)
+libs = sorted(glob.glob(os.path.join(lib_dir, '*.a')))
+if not libs:
+  sys.stderr.write("ERROR: No packaged static libraries (*.a) found in %s\n" % lib_dir)
+  sys.exit(1)
+failures = []
+empty_minos_libs = []
+
+for lib in libs:
+  lib_name = os.path.basename(lib)
+  seen = set()
+  used_fast_path = False
+  proc = subprocess.run(['otool', '-l', lib], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+  if proc.returncode == 0 and not proc.stderr and proc.stdout:
+    fast_seen = set()
+    fast_failures = []
+    inspect_otool_output(proc.stdout, lib_name, expected_ver, fast_seen, fast_failures)
+    if fast_seen:
+      used_fast_path = True
+      seen.update(fast_seen)
+      failures.extend(fast_failures)
+  if not used_fast_path:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      subprocess.run([ar_cmd, 'x', lib], cwd=tmpdir, check=True)
+      objs = sorted(glob.glob(os.path.join(tmpdir, '*.o')))
+      for i in range(0, len(objs), 200):
+        batch = objs[i:i + 200]
+        obj_proc = subprocess.run(['otool', '-l'] + batch, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True)
+        inspect_otool_output(obj_proc.stdout, lib_name, expected_ver, seen, failures)
+  if not seen:
+    empty_minos_libs.append(lib_name)
+  print("  %s: minos=%s" % (lib_name, ', '.join(sorted(seen)) if seen else '<none>'))
+
+if empty_minos_libs:
+  sys.stderr.write(
+      "ERROR: Found no LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX minos entries in: %s\n"
+      % ', '.join(empty_minos_libs))
+  sys.exit(1)
+
+if failures:
+  sys.stderr.write("ERROR: Found %d object file(s) with minos > %s:\n" % (len(failures), expected_str))
+  for lib_name, obj, ver in failures[:20]:
+    sys.stderr.write("  %s: %s has minos %s\n" % (lib_name, obj, ver))
+  sys.exit(1)
+PY
+fi
+
 echo "Copying extra header files..."
 # Copy generated headers for app and analytics into the package's include directory.
 mkdir -p "${output_package_path}/include/firebase"

@@ -106,7 +106,52 @@ set(FIREBASE_XCODE_TARGET_FORMAT "frameworks" CACHE STRING
 # then refer to.
 set(FIREBASE_CPP_SDK_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR})
 
+# Set default Apple deployment targets before project() so CMake's
+# Darwin-Initialize.cmake applies them when configuring compilers,
+# try_compile checks, and flags instead of defaulting to the host/SDK version.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+  if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING
+        "Minimum iOS/tvOS deployment version")
+  endif()
+else()
+  set(_firebase_is_macos_toolchain OFF)
+  if(NOT CMAKE_TOOLCHAIN_FILE)
+    set(_firebase_is_macos_toolchain ON)
+  else()
+    get_filename_component(_firebase_toolchain_name "${CMAKE_TOOLCHAIN_FILE}" NAME)
+    if(_firebase_toolchain_name MATCHES "^(vcpkg|macos.*)\\.cmake$" AND
+       NOT VCPKG_CHAINLOAD_TOOLCHAIN_FILE AND
+       (NOT VCPKG_TARGET_TRIPLET OR VCPKG_TARGET_TRIPLET MATCHES "osx"))
+      set(_firebase_is_macos_toolchain ON)
+    endif()
+    unset(_firebase_toolchain_name)
+  endif()
+
+  if((CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR
+      (CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND
+       NOT CMAKE_SYSTEM_NAME AND
+       NOT DEFINED ANDROID_NDK AND
+       _firebase_is_macos_toolchain)) AND
+     NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND
+     "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "" AND
+     CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING
+        "Minimum macOS deployment version")
+  endif()
+  unset(_firebase_is_macos_toolchain)
+endif()
+
 project (firebase NONE)
+
+# Fallback for toolchain-file-driven iOS/tvOS builds where CMAKE_SYSTEM_NAME
+# is populated when project() loads CMAKE_TOOLCHAIN_FILE.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+  if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING
+        "Minimum iOS/tvOS deployment version")
+  endif()
+endif()
 
 set(CMAKE_Swift_LANGUAGE_VERSION 6.2)
 
@@ -144,9 +189,6 @@ endif()
 
 # CMake 3.14+ native iOS support sets CMAKE_SYSTEM_NAME to iOS, 3.21+ for tvOS
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
-  if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum OS X deployment version")
-  endif()
   set(IOS ON CACHE BOOL "")
   set(FIREBASE_IOS_BUILD ON CACHE BOOL "")
 endif()
