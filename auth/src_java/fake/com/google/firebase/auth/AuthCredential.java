@@ -28,6 +28,10 @@ public final class AuthCredential {
     this.provider = provider;
   }
 
+  public String getProvider() {
+    return this.provider;
+  }
+
   public String getSignInMethod() {
     return this.provider;
   }

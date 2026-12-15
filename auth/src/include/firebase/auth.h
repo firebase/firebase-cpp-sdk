@@ -430,6 +430,51 @@ class Auth {
   Future<void> SendPasswordResetEmailLastResult() const;
 
 #ifndef SWIG
+  // ----- Email Link Sign-In ---------------------------------------------
+  /// @brief Sends a passwordless sign-in link to the given email address.
+  ///
+  /// action_code_settings.url must be a valid absolute URL with scheme and host
+  /// and action_code_settings.handle_code_in_app must be true.
+  ///
+  /// @param[in] email The recipient email address.
+  /// @param[in] action_code_settings Link routing and app-handling settings.
+  /// @return A Future that completes when the backend accepts the send request.
+  Future<void> SendSignInLinkToEmail(
+      const char* email, const ActionCodeSettings& action_code_settings);
+
+  /// @brief Gets the result of the most recent call to
+  /// SendSignInLinkToEmail().
+  ///
+  /// @return A Future representing the most recent SendSignInLinkToEmail()
+  /// call.
+  Future<void> SendSignInLinkToEmailLastResult() const;
+
+  /// @brief Checks whether the supplied URL is a valid Firebase email sign-in
+  /// link.
+  ///
+  /// Returns false if email_link is null, empty, or does not contain a valid
+  /// email sign-in action code (mode=signIn, non-empty oobCode, and apiKey).
+  ///
+  /// @param[in] email_link The deep link URL received by the application.
+  /// @return True if email_link can be redeemed with SignInWithEmailLink().
+  bool IsSignInWithEmailLink(const char* email_link) const;
+
+  /// @brief Asynchronously signs in using an email address and the email
+  /// sign-in link sent via SendSignInLinkToEmail().
+  ///
+  /// @param[in] email The email address to confirm against the sign-in link.
+  /// @param[in] email_link The full sign-in link URL received by the user.
+  /// @return A Future containing the resulting AuthResult on success.
+  Future<AuthResult> SignInWithEmailLink(const char* email,
+                                         const char* email_link);
+
+  /// @brief Gets the result of the most recent call to SignInWithEmailLink().
+  ///
+  /// @return A Future representing the most recent SignInWithEmailLink() call.
+  Future<AuthResult> SignInWithEmailLinkLastResult() const;
+#endif  // !SWIG
+
+#ifndef SWIG
   /// @brief Registers a listener to changes in the authentication state.
   ///
   /// There can be more than one listener registered at the same time.

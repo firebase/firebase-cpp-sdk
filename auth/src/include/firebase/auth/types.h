@@ -258,9 +258,8 @@ enum AuthError {
   /// @note This error is iOS and tvOS-specific.
   kAuthErrorInvalidClientId,
 
-  /// Indicates that the domain specified in the continue URI is not valid.
-  ///
-  /// @note This error is iOS and tvOS-specific.
+  /// Indicates that the domain specified in the continue URI is not valid
+  /// (for example, malformed URL or missing scheme/host in ActionCodeSettings).
   kAuthErrorInvalidContinueUri,
 
   /// Indicates that a continue URI was not provided in a request to the backend
@@ -281,10 +280,8 @@ enum AuthError {
   /// @note This error is iOS and tvOS-specific.
   kAuthErrorMissingAppToken,
 
-  /// Indicates that the iOS bundle ID is missing when an iOS App Store ID is
-  /// provided.
-  ///
-  /// @note This error is iOS and tvOS-specific.
+  /// Indicates that the iOS bundle ID is missing when required (for example,
+  /// when an iOS App Store ID is provided or required by action code settings).
   kAuthErrorMissingIosBundleId,
 
   /// Indicates that the app fails to forward remote notification to FIRAuth.
@@ -292,10 +289,9 @@ enum AuthError {
   /// @note This error is iOS and tvOS-specific.
   kAuthErrorNotificationNotForwarded,
 
-  /// Indicates that the domain specified in the continue URL is not white-
-  /// listed in the Firebase console.
-  ///
-  /// @note This error is iOS and tvOS-specific.
+  /// Indicates that the domain specified in the continue URL is not whitelisted
+  /// in the Firebase console under Authentication > Settings > Authorized
+  /// domains.
   kAuthErrorUnauthorizedDomain,
 
   /// Indicates that an attempt was made to present a new web context while one
@@ -329,8 +325,9 @@ enum AuthError {
   /// ID for an operation that does not support multi-tenancy.
   kAuthErrorUnsupportedTenantOperation,
 
-  /// Indicates that an FDL domain used for an out of band code flow is either
-  /// not configured or is unauthorized for the current project.
+  /// Indicates that the Firebase Hosting link domain or legacy Dynamic Link
+  /// domain used for an out-of-band action code flow is not configured or is
+  /// unauthorized for the current project.
   kAuthErrorInvalidLinkDomain,
 
   /// Indicates that credential related request data is invalid. This can occur
@@ -466,6 +463,61 @@ struct FederatedOAuthProviderData : FederatedProviderData {
   /// OAuth parameters which are provided to the federated provider service.
   std::map<std::string, std::string> custom_parameters;
 };
+
+#ifndef SWIG
+/// @brief Settings that configure how Firebase constructs and handles an
+/// out-of-band action code link (such as an email sign-in link).
+struct ActionCodeSettings {
+  /// The continue or state URL embedded in the action link. Required.
+  /// Must be an absolute URL with scheme and host whose domain is whitelisted
+  /// in the Firebase console under Authentication > Settings > Authorized
+  /// domains.
+  std::string url;
+
+  /// When true, the action code link opens directly in the app as a Universal
+  /// Link (Apple) or Android App Link, bypassing the web widget.
+  /// Must be set to true for Auth::SendSignInLinkToEmail().
+  bool handle_code_in_app = false;
+
+  /// Optional Apple bundle identifier (for example, "com.example.ios").
+  /// When empty on Apple platforms, the Firebase iOS SDK defaults to the
+  /// running app's main bundle identifier.
+  std::string ios_bundle_id;
+
+  /// Optional Android package name (for example, "com.example.android").
+  /// Required when android_install_if_not_available is true or
+  /// android_minimum_version is non-empty.
+  std::string android_package_name;
+
+  /// If true, prompts the user to install the Android app from Google Play
+  /// when the link is opened on a device without the app installed.
+  /// Requires a non-empty android_package_name.
+  bool android_install_if_not_available = false;
+
+  /// Optional minimum Android app version required to open the link directly.
+  /// Requires a non-empty android_package_name.
+  std::string android_minimum_version;
+
+  /// Optional custom Firebase Hosting domain for constructing action links
+  /// (for example, "auth.example.com"). When empty, Firebase uses the project's
+  /// default Firebase Hosting domain.
+  std::string link_domain;
+
+  bool operator==(const ActionCodeSettings& other) const {
+    return url == other.url && handle_code_in_app == other.handle_code_in_app &&
+           ios_bundle_id == other.ios_bundle_id &&
+           android_package_name == other.android_package_name &&
+           android_install_if_not_available ==
+               other.android_install_if_not_available &&
+           android_minimum_version == other.android_minimum_version &&
+           link_domain == other.link_domain;
+  }
+
+  bool operator!=(const ActionCodeSettings& other) const {
+    return !(*this == other);
+  }
+};
+#endif  // !SWIG
 
 }  // namespace auth
 }  // namespace firebase

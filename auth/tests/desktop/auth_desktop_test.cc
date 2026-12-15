@@ -16,11 +16,13 @@
 
 #include <atomic>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "app/rest/transport_builder.h"
 #include "app/rest/transport_curl.h"
@@ -227,11 +229,47 @@ bool WaitOnLoadPersistence(AuthData* auth_data) {
   return load_finished;
 }
 
+struct RecordedRequest {
+  std::string url;
+  std::string post_fields;
+  std::map<std::string, std::string> header;
+};
+
+struct RecordedRequestLog {
+  std::mutex mutex;
+  std::vector<RecordedRequest> requests;
+
+  std::vector<RecordedRequest> Snapshot() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return requests;
+  }
+};
+
+std::atomic<RecordedRequestLog*> g_active_recording_log{nullptr};
+
+class RecordingTransport : public rest::TransportMock {
+ public:
+  void PerformInternal(
+      rest::Request* request, rest::Response* response,
+      flatbuffers::unique_ptr<rest::Controller>* controller_out) override {
+    RecordedRequestLog* log =
+        g_active_recording_log.load(std::memory_order_acquire);
+    if (log != nullptr) {
+      std::lock_guard<std::mutex> lock(log->mutex);
+      log->requests.push_back(RecordedRequest{request->options().url,
+                                              request->options().post_fields,
+                                              request->options().header});
+    }
+    rest::TransportMock::PerformInternal(request, response, controller_out);
+  }
+};
+
 }  // namespace
 
 class AuthDesktopTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    g_active_recording_log.store(nullptr, std::memory_order_release);
     rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
       return flatbuffers::unique_ptr<rest::Transport>(
           new rest::TransportMock());
@@ -260,13 +298,28 @@ class AuthDesktopTest : public ::testing::Test {
     // This is to avoid race conditions where the next test's SignIn
     // doesn't cause a change in auth state or id tokens because persistent
     // cache has valid user logged in, preventing listeners from firing.
-    { SleepUponDestruction sleep_for_listeners; }
+    {
+      SleepUponDestruction sleep_for_listeners;
+    }
 
     firebase_auth_.reset(nullptr);
     firebase_app_.reset(nullptr);
+    g_active_recording_log.store(nullptr, std::memory_order_release);
+    rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+      return flatbuffers::unique_ptr<rest::Transport>(
+          new rest::TransportMock());
+    });
     // cppsdk needs to be the last thing torn down, because the mocks are still
     // needed for parts of the firebase destructors.
     firebase::testing::cppsdk::ConfigReset();
+  }
+
+  RecordedRequestLog* InstallRecordingTransport() {
+    g_active_recording_log.store(&recording_log_, std::memory_order_release);
+    rest::SetTransportBuilder([]() -> flatbuffers::unique_ptr<rest::Transport> {
+      return flatbuffers::unique_ptr<rest::Transport>(new RecordingTransport());
+    });
+    return &recording_log_;
   }
 
   Future<AuthResult> ProcessSignInWithProviderFlow(
@@ -289,6 +342,7 @@ class AuthDesktopTest : public ::testing::Test {
 
   test::IdTokenChangesCounter id_token_listener;
   test::AuthStateChangesCounter auth_state_listener;
+  RecordedRequestLog recording_log_;
 };
 
 // Auth exposes itself to other products through its App's function registry.
@@ -1025,6 +1079,503 @@ TEST_F(AuthDesktopTest, TestSendPasswordResetEmail) {
 
   WaitForFuture(
       firebase_auth_->SendPasswordResetEmail("fake_email@example.com"));
+}
+
+TEST_F(AuthDesktopTest, TestSendSignInLinkToEmailAndLastResult) {
+  auto log = InstallRecordingTransport();
+  InitializeConfigWithAFake(
+      GetUrlForApi(API_KEY, "getOobConfirmationCode"),
+      FakeSuccessfulResponse("GetOobConfirmationCodeResponse",
+                             "\"email\": \"player@example.com\""));
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  firebase_auth_->set_language_code("ja-JP");
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/finishSignIn";
+  settings.handle_code_in_app = true;
+  settings.ios_bundle_id = "com.example.ios";
+  settings.android_package_name = "com.example.android";
+  settings.android_install_if_not_available = true;
+  settings.android_minimum_version = "12";
+  settings.link_domain = "auth.example.com";
+
+  Future<void> future =
+      firebase_auth_->SendSignInLinkToEmail("player@example.com", settings);
+  WaitForFuture(future);
+
+  Future<void> last_result = firebase_auth_->SendSignInLinkToEmailLastResult();
+  EXPECT_EQ(kFutureStatusComplete, last_result.status());
+  EXPECT_EQ(kAuthErrorNone, last_result.error());
+
+  const auto recorded = log->Snapshot();
+  ASSERT_EQ(1U, recorded.size());
+  EXPECT_EQ(GetUrlForApi(API_KEY, "getOobConfirmationCode"), recorded[0].url);
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"requestType\": \"EMAIL_SIGNIN\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"email\": \"player@example.com\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find(
+                "\"continueUrl\": \"https://example.com/finishSignIn\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"canHandleCodeInApp\": true"));
+  EXPECT_NE(std::string::npos, recorded[0].post_fields.find(
+                                   "\"iOSBundleId\": \"com.example.ios\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find(
+                "\"androidPackageName\": \"com.example.android\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"androidInstallApp\": true"));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"androidMinimumVersion\": \"12\""));
+  EXPECT_NE(std::string::npos, recorded[0].post_fields.find(
+                                   "\"linkDomain\": \"auth.example.com\""));
+  auto locale_it = recorded[0].header.find("X-Firebase-Locale");
+  ASSERT_NE(recorded[0].header.end(), locale_it);
+  EXPECT_EQ("ja-JP", locale_it->second);
+}
+
+TEST_F(AuthDesktopTest, TestSendSignInLinkToEmailValidationErrors) {
+  auto log = InstallRecordingTransport();
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  ActionCodeSettings valid;
+  valid.url = "https://example.com/finish";
+  valid.handle_code_in_app = true;
+
+  // Null and empty email.
+  WaitForFuture(firebase_auth_->SendSignInLinkToEmail(nullptr, valid),
+                kAuthErrorMissingEmail);
+  WaitForFuture(firebase_auth_->SendSignInLinkToEmail("", valid),
+                kAuthErrorMissingEmail);
+
+  // Empty URL.
+  ActionCodeSettings empty_url = valid;
+  empty_url.url = "";
+  WaitForFuture(
+      firebase_auth_->SendSignInLinkToEmail("user@example.com", empty_url),
+      kAuthErrorMissingContinueUri);
+
+  // Invalid URL syntax.
+  ActionCodeSettings bad_url = valid;
+  bad_url.url = "not-a-valid-url";
+  WaitForFuture(
+      firebase_auth_->SendSignInLinkToEmail("user@example.com", bad_url),
+      kAuthErrorInvalidContinueUri);
+
+  // handle_code_in_app == false.
+  ActionCodeSettings no_in_app = valid;
+  no_in_app.handle_code_in_app = false;
+  WaitForFuture(
+      firebase_auth_->SendSignInLinkToEmail("user@example.com", no_in_app),
+      kAuthErrorFailure);
+
+  // Android install flag without package name.
+  ActionCodeSettings android_install_no_pkg = valid;
+  android_install_no_pkg.android_install_if_not_available = true;
+  WaitForFuture(firebase_auth_->SendSignInLinkToEmail("user@example.com",
+                                                      android_install_no_pkg),
+                kAuthErrorFailure);
+
+  // Android minimum version without package name.
+  ActionCodeSettings android_ver_no_pkg = valid;
+  android_ver_no_pkg.android_minimum_version = "10";
+  WaitForFuture(firebase_auth_->SendSignInLinkToEmail("user@example.com",
+                                                      android_ver_no_pkg),
+                kAuthErrorFailure);
+
+  // Client-side validation must prevent any RPC from being sent.
+  EXPECT_TRUE(log->Snapshot().empty());
+}
+
+TEST_F(AuthDesktopTest, TestSendSignInLinkToEmailBackendErrors) {
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  ActionCodeSettings settings;
+  settings.url = "https://unapproved.example.com/finish";
+  settings.handle_code_in_app = true;
+
+  InitializeConfigWithAFake(
+      GetUrlForApi(API_KEY, "getOobConfirmationCode"),
+      CreateErrorHttpResponse("UNAUTHORIZED_DOMAIN : Domain not whitelisted"));
+  WaitForFuture(
+      firebase_auth_->SendSignInLinkToEmail("user@example.com", settings),
+      kAuthErrorUnauthorizedDomain);
+
+  InitializeConfigWithAFake(
+      GetUrlForApi(API_KEY, "getOobConfirmationCode"),
+      CreateErrorHttpResponse("INVALID_HOSTING_LINK_DOMAIN"));
+  WaitForFuture(
+      firebase_auth_->SendSignInLinkToEmail("user@example.com", settings),
+      kAuthErrorInvalidLinkDomain);
+}
+
+TEST_F(AuthDesktopTest, TestIsSignInWithEmailLink) {
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  EXPECT_TRUE(firebase_auth_->IsSignInWithEmailLink(
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123"));
+  EXPECT_TRUE(firebase_auth_->IsSignInWithEmailLink(
+      "https://wrap.page.link/?link=https%3A%2F%2Fproj.firebaseapp.com%2F__"
+      "%2Fauth%2Faction%3FapiKey%3DK%26mode%3DsignIn%26oobCode%3DCODE123"));
+
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(nullptr));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(""));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=resetPassword"
+      "&oobCode=CODE123"));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"));
+}
+
+TEST_F(AuthDesktopTest, TestSignInWithEmailLinkAndLastResult) {
+  auto log = InstallRecordingTransport();
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"localid123\","
+                             "\"email\": \"testsignin@example.com\","
+                             "\"idToken\": \"idtoken123\","
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\","
+                             "\"isNewUser\": true");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+
+  const char* const wrapped_link =
+      "https://wrap.example.com/?link="
+      "https%3A%2F%2Fproj.firebaseapp.com%2F__%2Fauth%2Faction"
+      "%3FapiKey%3DMyKey%26mode%3DsignIn%26oobCode%3Doob%2Bcode%2F1";
+  AuthResult result = WaitForFuture(firebase_auth_->SignInWithEmailLink(
+      "testsignin@example.com", wrapped_link));
+  EXPECT_FALSE(result.user.is_anonymous());
+  VerifyUser(result.user);
+  EXPECT_EQ("password", result.additional_user_info.provider_id);
+
+  Future<AuthResult> last_result =
+      firebase_auth_->SignInWithEmailLinkLastResult();
+  EXPECT_EQ(kFutureStatusComplete, last_result.status());
+  EXPECT_EQ(kAuthErrorNone, last_result.error());
+
+  const auto recorded = log->Snapshot();
+  ASSERT_GE(recorded.size(), 1U);
+  EXPECT_EQ(GetUrlForApi(API_KEY, "emailLinkSignin"), recorded[0].url);
+  EXPECT_NE(std::string::npos, recorded[0].post_fields.find(
+                                   "\"email\": \"testsignin@example.com\""));
+  EXPECT_NE(std::string::npos,
+            recorded[0].post_fields.find("\"oobCode\": \"oob+code/1\""));
+  EXPECT_EQ(std::string::npos, recorded[0].post_fields.find("\"idToken\""));
+}
+
+TEST_F(AuthDesktopTest, TestSignInWithEmailLinkValidationAndBackendErrors) {
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(1);
+
+  const char* const valid_link =
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123";
+
+  WaitForFuture(firebase_auth_->SignInWithEmailLink(nullptr, valid_link),
+                kAuthErrorMissingEmail);
+  WaitForFuture(firebase_auth_->SignInWithEmailLink("", valid_link),
+                kAuthErrorMissingEmail);
+  WaitForFuture(
+      firebase_auth_->SignInWithEmailLink("user@example.com", nullptr),
+      kAuthErrorInvalidActionCode);
+  WaitForFuture(firebase_auth_->SignInWithEmailLink("user@example.com", ""),
+                kAuthErrorInvalidActionCode);
+  WaitForFuture(firebase_auth_->SignInWithEmailLink("user@example.com",
+                                                    "https://example.com/bad"),
+                kAuthErrorInvalidActionCode);
+
+  InitializeConfigWithAFake(GetUrlForApi(API_KEY, "emailLinkSignin"),
+                            CreateErrorHttpResponse("EXPIRED_OOB_CODE"));
+  WaitForFuture(
+      firebase_auth_->SignInWithEmailLink("user@example.com", valid_link),
+      kAuthErrorExpiredActionCode);
+
+  InitializeConfigWithAFake(GetUrlForApi(API_KEY, "emailLinkSignin"),
+                            CreateErrorHttpResponse("INVALID_OOB_CODE"));
+  WaitForFuture(
+      firebase_auth_->SignInWithEmailLink("user@example.com", valid_link),
+      kAuthErrorInvalidActionCode);
+}
+
+TEST_F(AuthDesktopTest, TestSignInWithCredentialEmailLinkAndInvalidCopy) {
+  FakeSetT fakes;
+  fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"localid123\","
+                             "\"email\": \"testsignin@example.com\","
+                             "\"idToken\": \"idtoken123\","
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(fakes);
+
+  // Error preservation across copy construction, assignment, and self-assign.
+  Credential missing_email_cred = EmailAuthProvider::GetCredentialWithLink(
+      "", "https://e.com/?mode=signIn&oobCode=C&apiKey=K");
+  EXPECT_FALSE(missing_email_cred.is_valid());
+  Credential missing_email_copy(missing_email_cred);
+  Credential assigned_cred;
+  assigned_cred = missing_email_copy;
+  Credential* self_ptr = &assigned_cred;
+  assigned_cred = *self_ptr;
+  WaitForFuture(firebase_auth_->SignInWithCredential(assigned_cred),
+                kAuthErrorMissingEmail);
+  WaitForFuture(
+      firebase_auth_->SignInAndRetrieveDataWithCredential(assigned_cred),
+      kAuthErrorMissingEmail);
+
+  Credential bad_link_cred = EmailAuthProvider::GetCredentialWithLink(
+      "testsignin@example.com", "https://e.com/notalink");
+  Credential bad_link_assigned;
+  bad_link_assigned = bad_link_cred;
+  WaitForFuture(
+      firebase_auth_->SignInAndRetrieveDataWithCredential(bad_link_assigned),
+      kAuthErrorInvalidActionCode);
+
+  Credential default_invalid_cred;
+  WaitForFuture(firebase_auth_->SignInWithCredential(default_invalid_cred),
+                kAuthErrorInvalidCredential);
+  WaitForFuture(
+      firebase_auth_->SignInAndRetrieveDataWithCredential(default_invalid_cred),
+      kAuthErrorInvalidCredential);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+
+  Credential valid_cred = EmailAuthProvider::GetCredentialWithLink(
+      "testsignin@example.com",
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123");
+  ASSERT_TRUE(valid_cred.is_valid());
+  EXPECT_EQ("password", valid_cred.provider());
+  AuthResult result = WaitForFuture(
+      firebase_auth_->SignInAndRetrieveDataWithCredential(valid_cred));
+  EXPECT_EQ("password", result.additional_user_info.provider_id);
+  VerifyUser(result.user);
+}
+
+TEST_F(AuthDesktopTest,
+       TestLinkAnonymousUserWithEmailLinkPersistsAndReloadsNonAnonymous) {
+  auto log = InstallRecordingTransport();
+
+  // 1. Sign in anonymously.
+  FakeSetT anon_fakes;
+  anon_fakes[GetUrlForApi(API_KEY, "signupNewUser")] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"anon_token_1\","
+                             "\"refreshToken\": \"anon_refresh_1\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"anon_uid_1\"");
+  anon_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeSuccessfulResponse(
+      "GetAccountInfoResponse", "\"users\": [{\"localId\": \"anon_uid_1\"}]");
+  InitializeConfigWithFakes(anon_fakes);
+
+  id_token_listener.ExpectChanges(2);
+  auth_state_listener.ExpectChanges(2);
+  AuthResult anon_result = WaitForFuture(firebase_auth_->SignInAnonymously());
+  ASSERT_TRUE(anon_result.user.is_valid());
+  ASSERT_TRUE(anon_result.user.is_anonymous());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  // 2. Link with email link credential returning a NEW idToken.
+  // Passwordless email-link account has NO passwordHash, only providerUserInfo.
+  const std::string linked_account_info =
+      FakeSuccessfulResponse("GetAccountInfoResponse",
+                             "\"users\": [{"
+                             "  \"localId\": \"anon_uid_1\","
+                             "  \"email\": \"linked@example.com\","
+                             "  \"emailVerified\": true,"
+                             "  \"providerUserInfo\": [{"
+                             "    \"federatedId\": \"linked@example.com\","
+                             "    \"email\": \"linked@example.com\","
+                             "    \"providerId\": \"password\""
+                             "  }]"
+                             "}]");
+  FakeSetT link_fakes;
+  link_fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"anon_uid_1\","
+                             "\"email\": \"linked@example.com\","
+                             "\"idToken\": \"linked_token_2\","
+                             "\"refreshToken\": \"linked_refresh_2\","
+                             "\"expiresIn\": \"3600\"");
+  link_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = linked_account_info;
+  InitializeConfigWithFakes(link_fakes);
+
+  // IdTokenListener must fire exactly once (no double-fire when token changes).
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(0);
+
+  Credential link_cred = EmailAuthProvider::GetCredentialWithLink(
+      "linked@example.com",
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=LINK_OOB_1");
+  User current = firebase_auth_->current_user();
+  AuthResult linked = WaitForFuture(current.LinkWithCredential(link_cred));
+  EXPECT_FALSE(linked.user.is_anonymous());
+  EXPECT_EQ("linked@example.com", linked.user.email());
+  EXPECT_EQ("password", linked.additional_user_info.provider_id);
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  // Verify emailLinkSignin carried the current user's idToken.
+  bool saw_link_request = false;
+  for (const auto& req : log->Snapshot()) {
+    if (req.url == GetUrlForApi(API_KEY, "emailLinkSignin")) {
+      saw_link_request = true;
+      EXPECT_NE(std::string::npos,
+                req.post_fields.find("\"idToken\": \"anon_token_1\""));
+      EXPECT_NE(std::string::npos,
+                req.post_fields.find("\"oobCode\": \"LINK_OOB_1\""));
+    }
+  }
+  EXPECT_TRUE(saw_link_request);
+
+  // 3. Reload the passwordless account and verify is_anonymous() stays false.
+  WaitForFuture(firebase_auth_->current_user().Reload());
+  EXPECT_FALSE(firebase_auth_->current_user().is_anonymous());
+
+  // 4. Linking a second time when provider is already linked fails.
+  WaitForFuture(firebase_auth_->current_user().LinkWithCredential(link_cred),
+                kAuthErrorProviderAlreadyLinked);
+
+  // 5. Invalid credentials fail cleanly on LinkWithCredential.
+  Credential bad_cred =
+      EmailAuthProvider::GetCredentialWithLink("linked@example.com", "bad");
+  WaitForFuture(firebase_auth_->current_user().LinkWithCredential(bad_cred),
+                kAuthErrorInvalidActionCode);
+  WaitForFuture(firebase_auth_->current_user().LinkWithCredential(Credential()),
+                kAuthErrorInvalidCredential);
+}
+
+TEST_F(AuthDesktopTest,
+       TestLinkAnonymousUserWithEmailLinkSameTokenFiresIdTokenListenerOnce) {
+  FakeSetT anon_fakes;
+  anon_fakes[GetUrlForApi(API_KEY, "signupNewUser")] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"same_token_1\","
+                             "\"refreshToken\": \"anon_refresh_1\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"anon_uid_2\"");
+  anon_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeSuccessfulResponse(
+      "GetAccountInfoResponse", "\"users\": [{\"localId\": \"anon_uid_2\"}]");
+  InitializeConfigWithFakes(anon_fakes);
+  WaitForFuture(firebase_auth_->SignInAnonymously());
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  FakeSetT link_fakes;
+  link_fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"anon_uid_2\","
+                             "\"email\": \"same@example.com\","
+                             "\"idToken\": \"same_token_1\","
+                             "\"refreshToken\": \"linked_refresh_2\","
+                             "\"expiresIn\": \"3600\"");
+  link_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      FakeSuccessfulResponse("GetAccountInfoResponse",
+                             "\"users\": [{"
+                             "  \"localId\": \"anon_uid_2\","
+                             "  \"email\": \"same@example.com\","
+                             "  \"providerUserInfo\": [{"
+                             "    \"providerId\": \"password\""
+                             "  }]"
+                             "}]");
+  InitializeConfigWithFakes(link_fakes);
+
+  id_token_listener.ExpectChanges(1);
+  auth_state_listener.ExpectChanges(0);
+  Credential link_cred = EmailAuthProvider::GetCredentialWithLink(
+      "same@example.com",
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=LINK_SAME");
+  WaitForFuture(firebase_auth_->current_user().LinkWithCredential(link_cred));
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+}
+
+TEST_F(AuthDesktopTest, TestReauthenticateWithEmailLinkMatchingAndMismatch) {
+  auto log = InstallRecordingTransport();
+  FakeSetT sign_in_fakes;
+  sign_in_fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"localid123\","
+                             "\"email\": \"testsignin@example.com\","
+                             "\"idToken\": \"idtoken123\","
+                             "\"refreshToken\": \"refreshtoken123\","
+                             "\"expiresIn\": \"3600\"");
+  sign_in_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      CreateGetAccountInfoFake();
+  InitializeConfigWithFakes(sign_in_fakes);
+
+  Credential cred = EmailAuthProvider::GetCredentialWithLink(
+      "testsignin@example.com",
+      "https://proj.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=REAUTH_OOB");
+  WaitForFuture(firebase_auth_->SignInAndRetrieveDataWithCredential(cred));
+  id_token_listener.VerifyAndReset();
+  auth_state_listener.VerifyAndReset();
+
+  // Reauthenticate and ReauthenticateAndRetrieveData with matching UID.
+  WaitForFuture(firebase_auth_->current_user().Reauthenticate(cred));
+  AuthResult reauth_result = WaitForFuture(
+      firebase_auth_->current_user().ReauthenticateAndRetrieveData(cred));
+  EXPECT_EQ("localid123", reauth_result.user.uid());
+  EXPECT_EQ("password", reauth_result.additional_user_info.provider_id);
+
+  // Reauthentication must omit idToken from emailLinkSignin payload.
+  int email_link_sign_in_count = 0;
+  for (const auto& req : log->Snapshot()) {
+    if (req.url == GetUrlForApi(API_KEY, "emailLinkSignin")) {
+      ++email_link_sign_in_count;
+      EXPECT_EQ(std::string::npos, req.post_fields.find("\"idToken\""));
+    }
+  }
+  EXPECT_EQ(3, email_link_sign_in_count);
+
+  // Reauthenticate with different UID fails with kAuthErrorUserMismatch.
+  FakeSetT mismatch_fakes;
+  mismatch_fakes[GetUrlForApi(API_KEY, "emailLinkSignin")] =
+      FakeSuccessfulResponse("EmailLinkSigninResponse",
+                             "\"localId\": \"other_uid_999\","
+                             "\"email\": \"other@example.com\","
+                             "\"idToken\": \"other_token\","
+                             "\"refreshToken\": \"other_refresh\","
+                             "\"expiresIn\": \"3600\"");
+  mismatch_fakes[GetUrlForApi(API_KEY, "getAccountInfo")] =
+      FakeSuccessfulResponse("GetAccountInfoResponse",
+                             "\"users\": [{\"localId\": \"other_uid_999\"}]");
+  InitializeConfigWithFakes(mismatch_fakes);
+
+  WaitForFuture(firebase_auth_->current_user().Reauthenticate(cred),
+                kAuthErrorUserMismatch);
+  WaitForFuture(
+      firebase_auth_->current_user().ReauthenticateAndRetrieveData(cred),
+      kAuthErrorUserMismatch);
+
+  // Invalid credentials fail cleanly on Reauthenticate*.
+  Credential bad_cred = EmailAuthProvider::GetCredentialWithLink("", "bad");
+  WaitForFuture(firebase_auth_->current_user().Reauthenticate(bad_cred),
+                kAuthErrorMissingEmail);
+  WaitForFuture(
+      firebase_auth_->current_user().ReauthenticateAndRetrieveData(bad_cred),
+      kAuthErrorMissingEmail);
+  WaitForFuture(firebase_auth_->current_user().Reauthenticate(Credential()),
+                kAuthErrorInvalidCredential);
 }
 
 TEST(UserViewTest, TestCopyUserView) {

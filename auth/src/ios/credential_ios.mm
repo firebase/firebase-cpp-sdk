@@ -15,8 +15,11 @@
  */
 
 #include <cassert>
+#include <optional>
+#include <string>
 #include "app/src/assert.h"
 #include "app/src/util_ios.h"
+#include "auth/src/email_link_util.h"
 #include "auth/src/ios/common_ios.h"
 
 #import <GameKit/GameKit.h>
@@ -82,6 +85,9 @@ Credential::Credential(const Credential& rhs) : impl_(NULL) {
 
 // Default assigment.
 Credential& Credential::operator=(const Credential& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   if (impl_ != rhs.impl_) {
     if (impl_ != nullptr) {
       delete static_cast<FIRAuthCredentialPointer*>(impl_);
@@ -91,9 +97,9 @@ Credential& Credential::operator=(const Credential& rhs) {
     if (rhs.impl_ != NULL) {
       impl_ = new FIRAuthCredentialPointer(CredentialFromImpl(rhs.impl_));
     }
-    error_code_ = rhs.error_code_;
-    error_message_ = rhs.error_message_;
   }
+  error_code_ = rhs.error_code_;
+  error_message_ = rhs.error_message_;
   return *this;
 }
 
@@ -108,6 +114,9 @@ std::string Credential::provider() const {
 // PhoneAuthCredential methods
 //
 PhoneAuthCredential& PhoneAuthCredential::operator=(const PhoneAuthCredential& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   if (impl_ != rhs.impl_) {
     if (impl_ != nullptr) {
       delete static_cast<FIRPhoneAuthCredentialPointer*>(impl_);
@@ -116,10 +125,10 @@ PhoneAuthCredential& PhoneAuthCredential::operator=(const PhoneAuthCredential& r
     if (rhs.impl_ != NULL) {
       impl_ = new FIRPhoneAuthCredentialPointer(PhoneAuthCredentialFromImpl(rhs.impl_));
     }
-    error_code_ = rhs.error_code_;
-    error_message_ = rhs.error_message_;
-    sms_code_ = rhs.sms_code_;
   }
+  error_code_ = rhs.error_code_;
+  error_message_ = rhs.error_message_;
+  sms_code_ = rhs.sms_code_;
   return *this;
 }
 
@@ -140,6 +149,41 @@ Credential EmailAuthProvider::GetCredential(const char* email, const char* passw
   FIREBASE_ASSERT_RETURN(Credential(), email && password);
   FIRAuthCredential* credential = [FIREmailAuthProvider credentialWithEmail:@(email)
                                                                    password:@(password)];
+  return Credential(new FIRAuthCredentialPointer(credential));
+}
+
+// static
+Credential EmailAuthProvider::GetCredentialWithLink(const char* email, const char* email_link) {
+  if (!email || email[0] == '\0') {
+    Credential cred;
+    cred.error_code_ = kAuthErrorMissingEmail;
+    cred.error_message_ = "An email address must be provided.";
+    return cred;
+  }
+  NSString* ns_email = [NSString stringWithUTF8String:email];
+  if (ns_email == nil) {
+    Credential cred;
+    cred.error_code_ = kAuthErrorInvalidEmail;
+    cred.error_message_ = "The email address is not valid UTF-8.";
+    return cred;
+  }
+  const std::optional<ParsedEmailLink> parsed =
+      email_link ? ParseEmailLink(email_link) : std::nullopt;
+  if (!parsed.has_value()) {
+    Credential cred;
+    cred.error_code_ = kAuthErrorInvalidActionCode;
+    cred.error_message_ = "The email sign-in link is invalid.";
+    return cred;
+  }
+  const std::string normalized = BuildNormalizedEmailLink(*parsed);
+  NSString* ns_link = [NSString stringWithUTF8String:normalized.c_str()];
+  if (ns_link == nil) {
+    Credential cred;
+    cred.error_code_ = kAuthErrorInvalidActionCode;
+    cred.error_message_ = "The email sign-in link is invalid.";
+    return cred;
+  }
+  FIRAuthCredential* credential = [FIREmailAuthProvider credentialWithEmail:ns_email link:ns_link];
   return Credential(new FIRAuthCredentialPointer(credential));
 }
 

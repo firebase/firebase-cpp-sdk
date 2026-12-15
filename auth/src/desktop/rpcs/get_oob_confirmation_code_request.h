@@ -24,6 +24,7 @@
 #include "auth/request_generated.h"
 #include "auth/request_resource.h"
 #include "auth/src/desktop/rpcs/auth_request.h"
+#include "auth/src/include/firebase/auth/types.h"
 
 namespace firebase {
 namespace auth {
@@ -43,6 +44,12 @@ class GetOobConfirmationCodeRequest : public AuthRequest {
   CreateSendPasswordResetEmailRequest(::firebase::App& app, const char* api_key,
                                       const char* email,
                                       const char* language_code = nullptr);
+
+  static std::unique_ptr<GetOobConfirmationCodeRequest>
+  CreateSendSignInLinkToEmailRequest(
+      ::firebase::App& app, const char* api_key, const char* email,
+      const ActionCodeSettings& action_code_settings,
+      const char* language_code = nullptr);
 
   void SetIdToken(const char* const id_token) {
     if (id_token) {

@@ -88,5 +88,101 @@ TEST(GetOobConfirmationCodeTest, TestGetOobConfirmationCodeResponse) {
   response.MarkCompleted();
 }
 
+TEST(GetOobConfirmationCodeTest, SendSignInLinkToEmailRequestAllFields) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/finishSignIn";
+  settings.handle_code_in_app = true;
+  settings.ios_bundle_id = "com.example.ios";
+  settings.android_package_name = "com.example.android";
+  settings.android_install_if_not_available = true;
+  settings.android_minimum_version = "12";
+  settings.link_domain = "auth.example.com";
+
+  auto request = RequestT::CreateSendSignInLinkToEmailRequest(
+      *app, "APIKEY", "player@example.com", settings, "fr-FR");
+  EXPECT_EQ(
+      "https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "getOobConfirmationCode?key=APIKEY",
+      request->options().url);
+  EXPECT_EQ("POST", request->options().method);
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"player@example.com\",\n"
+      "  \"requestType\": \"EMAIL_SIGNIN\",\n"
+      "  \"continueUrl\": \"https://example.com/finishSignIn\",\n"
+      "  \"canHandleCodeInApp\": true,\n"
+      "  \"iOSBundleId\": \"com.example.ios\",\n"
+      "  \"androidPackageName\": \"com.example.android\",\n"
+      "  \"androidInstallApp\": true,\n"
+      "  \"androidMinimumVersion\": \"12\",\n"
+      "  \"linkDomain\": \"auth.example.com\"\n"
+      "}\n",
+      request->options().post_fields);
+  auto locale_it = request->options().header.find("X-Firebase-Locale");
+  ASSERT_NE(request->options().header.end(), locale_it);
+  EXPECT_EQ("fr-FR", locale_it->second);
+}
+
+TEST(GetOobConfirmationCodeTest, SendSignInLinkToEmailRequestMinimalFields) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  ActionCodeSettings settings;
+  settings.url = "https://minimal.example.com/finish";
+  settings.handle_code_in_app = true;
+
+  auto request = RequestT::CreateSendSignInLinkToEmailRequest(
+      *app, "APIKEY", "min@example.com", settings);
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"min@example.com\",\n"
+      "  \"requestType\": \"EMAIL_SIGNIN\",\n"
+      "  \"continueUrl\": \"https://minimal.example.com/finish\",\n"
+      "  \"canHandleCodeInApp\": true\n"
+      "}\n",
+      request->options().post_fields);
+  EXPECT_EQ(request->options().header.end(),
+            request->options().header.find("X-Firebase-Locale"));
+}
+
+TEST(GetOobConfirmationCodeTest,
+     SendSignInLinkToEmailRequestOmitsAndroidFieldsWhenPackageEmpty) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/noandroid";
+  settings.handle_code_in_app = true;
+  settings.android_install_if_not_available = true;
+  settings.android_minimum_version = "14";
+
+  auto request = RequestT::CreateSendSignInLinkToEmailRequest(
+      *app, "APIKEY", "user@example.com", settings);
+  EXPECT_EQ(
+      "{\n"
+      "  \"email\": \"user@example.com\",\n"
+      "  \"requestType\": \"EMAIL_SIGNIN\",\n"
+      "  \"continueUrl\": \"https://example.com/noandroid\",\n"
+      "  \"canHandleCodeInApp\": true\n"
+      "}\n",
+      request->options().post_fields);
+}
+
+TEST(GetOobConfirmationCodeTest, SendSignInLinkToEmailRequestWithEmulator) {
+  std::unique_ptr<App> app(testing::CreateApp());
+  std::unique_ptr<Auth> auth(Auth::GetAuth(app.get()));
+  auth->UseEmulator("localhost", 9099);
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/emu";
+  settings.handle_code_in_app = true;
+
+  auto request = RequestT::CreateSendSignInLinkToEmailRequest(
+      *app, "APIKEY", "emu@example.com", settings);
+  EXPECT_EQ(
+      "http://localhost:9099/www.googleapis.com/identitytoolkit/v3/"
+      "relyingparty/getOobConfirmationCode?key=APIKEY",
+      request->options().url);
+}
+
 }  // namespace auth
 }  // namespace firebase

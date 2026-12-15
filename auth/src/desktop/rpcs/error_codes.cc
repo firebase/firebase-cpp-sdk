@@ -77,6 +77,14 @@ static const BackendErrorToCode kBackendErrorsToErrorCodeMap[] = {
      kAuthErrorMaximumSecondFactorCountExceeded},
     {"UNSUPPORTED_FIRST_FACTOR", kAuthErrorUnsupportedFirstFactor},
     {"EMAIL_CHANGE_NEEDS_VERIFICATION", kAuthErrorEmailChangeNeedsVerification},
+    {"MISSING_CONTINUE_URI", kAuthErrorMissingContinueUri},
+    {"INVALID_CONTINUE_URI", kAuthErrorInvalidContinueUri},
+    {"UNAUTHORIZED_DOMAIN", kAuthErrorUnauthorizedDomain},
+    {"MISSING_IOS_BUNDLE_ID", kAuthErrorMissingIosBundleId},
+    {"INVALID_HOSTING_LINK_DOMAIN", kAuthErrorInvalidLinkDomain},
+    {"INVALID_DYNAMIC_LINK_DOMAIN", kAuthErrorInvalidLinkDomain},
+    {"DYNAMIC_LINK_NOT_ACTIVATED", kAuthErrorDynamicLinkNotActivated},
+    {"MISSING_OOB_CODE", kAuthErrorInvalidActionCode},
 };
 
 static const struct ErrorCodeToDescription {
@@ -207,7 +215,21 @@ static const struct ErrorCodeToDescription {
      "Enrolling a second factor or signing in with a multi-factor account "
      "requires sign-in with a supported first factor."},
     {kAuthErrorEmailChangeNeedsVerification,
-     "Multi-factor users must always have a verified email."}};
+     "Multi-factor users must always have a verified email."},
+    {kAuthErrorMissingContinueUri,
+     "A continue URL must be provided in the request."},
+    {kAuthErrorInvalidContinueUri,
+     "The continue URL provided in the request is invalid."},
+    {kAuthErrorUnauthorizedDomain,
+     "The domain of the continue URL is not whitelisted in the Firebase "
+     "Console."},
+    {kAuthErrorMissingIosBundleId,
+     "An iOS Bundle ID must be provided if an App Store ID is provided."},
+    {kAuthErrorInvalidLinkDomain,
+     "The Firebase Hosting link domain or Dynamic Link domain used in the "
+     "request is not configured or is unauthorized for the current project."},
+    {kAuthErrorDynamicLinkNotActivated,
+     "Dynamic Links are not activated for this project."}};
 
 }  // namespace
 
@@ -225,9 +247,9 @@ AuthError GetAuthErrorCode(const std::string& error,
     // Couldn't find it, check again with just the first word.
     // Sometimes the backend will return the error code along with
     // some explanatory text (see kAuthErrorNoSuchProvider above).
-    size_t space = error.find(' ');
-    if (space != std::string::npos) {
-      std::string first_word = error.substr(0, space);
+    size_t separator = error.find_first_of(" :");
+    if (separator != std::string::npos) {
+      std::string first_word = error.substr(0, separator);
       found = find_error(first_word);
     }
   }

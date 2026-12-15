@@ -21,4 +21,14 @@ public final class EmailAuthProvider {
   public static AuthCredential getCredential(String email, String password) {
     return new AuthCredential("password");
   }
+
+  public static AuthCredential getCredentialWithLink(String email, String emailLink) {
+    if (email == null || email.isEmpty()) {
+      throw new IllegalArgumentException("Email must not be empty.");
+    }
+    if (!FirebaseAuth.isValidSignInEmailLink(emailLink)) {
+      throw new IllegalArgumentException("Invalid email sign-in link.");
+    }
+    return new AuthCredential("password");
+  }
 }

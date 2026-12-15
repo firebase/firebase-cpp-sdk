@@ -542,6 +542,17 @@ Future<AuthResult> User::LinkWithCredential(const Credential& credential) {
   const auto handle = futures.SafeAlloc<AuthResult>(kUserFn_LinkWithCredential);
   JNIEnv* env = Env(auth_data_);
 
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_,
+                     credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
+  if (!credential.is_valid()) {
+    futures.Complete(handle, kAuthErrorInvalidCredential,
+                     "Invalid credential is not allowed.");
+    return MakeFuture(&futures, handle);
+  }
+
   jobject pending_result = env->CallObjectMethod(
       UserImpl(auth_data_), user::GetMethodId(user::kLinkWithCredential),
       CredentialFromImpl(credential.impl_));
@@ -633,6 +644,17 @@ Future<void> User::Reauthenticate(const Credential& credential) {
   const auto handle = futures.SafeAlloc<void>(kUserFn_Reauthenticate);
   JNIEnv* env = Env(auth_data_);
 
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_,
+                     credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
+  if (!credential.is_valid()) {
+    futures.Complete(handle, kAuthErrorInvalidCredential,
+                     "Invalid credential is not allowed.");
+    return MakeFuture(&futures, handle);
+  }
+
   jobject pending_result = env->CallObjectMethod(
       UserImpl(auth_data_), user::GetMethodId(user::kReauthenticate),
       CredentialFromImpl(credential.impl_));
@@ -653,6 +675,17 @@ Future<AuthResult> User::ReauthenticateAndRetrieveData(
   const auto handle =
       futures.SafeAlloc<AuthResult>(kUserFn_ReauthenticateAndRetrieveData);
   JNIEnv* env = Env(auth_data_);
+
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_,
+                     credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
+  if (!credential.is_valid()) {
+    futures.Complete(handle, kAuthErrorInvalidCredential,
+                     "Invalid credential is not allowed.");
+    return MakeFuture(&futures, handle);
+  }
 
   jobject pending_result = env->CallObjectMethod(
       UserImpl(auth_data_),

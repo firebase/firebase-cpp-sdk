@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "app/rest/transport_builder.h"
@@ -35,6 +36,8 @@
 #include "auth/src/desktop/promise.h"
 #include "auth/src/desktop/rpcs/delete_account_request.h"
 #include "auth/src/desktop/rpcs/delete_account_response.h"
+#include "auth/src/desktop/rpcs/email_link_sign_in_request.h"
+#include "auth/src/desktop/rpcs/email_link_sign_in_response.h"
 #include "auth/src/desktop/rpcs/get_oob_confirmation_code_request.h"
 #include "auth/src/desktop/rpcs/get_oob_confirmation_code_response.h"
 #include "auth/src/desktop/rpcs/secure_token_request.h"
@@ -50,6 +53,7 @@
 #include "auth/src/desktop/sign_in_flow.h"
 #include "auth/src/desktop/user_view.h"
 #include "auth/src/desktop/validate_credential.h"
+#include "auth/src/email_link_util.h"
 #include "auth/src/id_token_util.h"
 #include "auth/src/include/firebase/auth/types.h"
 #include "auth/user_data_generated.h"
@@ -271,6 +275,33 @@ void PerformSignUpFlow(AuthDataHandle<ResultT, SignUpRequest>* const handle) {
 }
 
 template <typename ResultT>
+void PerformLinkWithEmailLinkFlow(
+    AuthDataHandle<ResultT, EmailLinkSignInRequest>* const handle) {
+  FIREBASE_ASSERT_RETURN_VOID(handle && handle->request);
+
+  const auto response = GetResponse<EmailLinkSignInResponse>(*handle->request);
+  const AuthenticationResult auth_response =
+      CompleteSignInFlow(handle->auth_data, response);
+
+  if (auth_response.IsValid()) {
+    std::string previous_id_token;
+    UserView::TryRead(handle->auth_data, [&](const UserView::Reader& user) {
+      previous_id_token = user->id_token;
+    });
+    const AuthResult auth_result =
+        auth_response.SetAsCurrentUser(handle->auth_data);
+    TriggerSaveUserFlow(handle->auth_data);
+    if (previous_id_token == auth_response.id_token()) {
+      NotifyIdTokenListeners(handle->auth_data);
+    }
+    CompletePromise(&handle->promise, auth_result);
+  } else {
+    SignOutIfUserNoLongerValid(handle->auth_data->auth, auth_response.error());
+    FailPromise(&handle->promise, auth_response.error());
+  }
+}
+
+template <typename ResultT>
 void PerformSetAccountInfoFlow(
     AuthDataHandle<ResultT, SetAccountInfoRequest>* const handle) {
   const auto response = GetResponse<SetAccountInfoResponse>(*handle->request);
@@ -353,6 +384,22 @@ Future<ResultT> DoLinkCredential(Promise<ResultT> promise,
   }
 
   if (provider == kEmailPasswordAuthProviderId) {
+    const EmailAuthCredential* email_credential =
+        GetEmailCredential(raw_credential);
+    if (email_credential && email_credential->IsEmailLink()) {
+      const std::optional<std::string> oob_code =
+          ParseEmailLinkOobCode(email_credential->GetEmailLink());
+      if (!oob_code.has_value()) {
+        FailPromise(&promise, kAuthErrorInvalidActionCode);
+        return promise.LastResult();
+      }
+      auto request = std::unique_ptr<EmailLinkSignInRequest>(  // NOLINT
+          new EmailLinkSignInRequest(*auth_data->app, GetApiKey(*auth_data),
+                                     email_credential->GetEmail().c_str(),
+                                     oob_code->c_str()));
+      return CallAsyncWithFreshToken(auth_data, promise, std::move(request),
+                                     PerformLinkWithEmailLinkFlow<ResultT>);
+    }
     return DoLinkWithEmailAndPassword(auth_data, promise, raw_credential);
   }
 
@@ -434,11 +481,22 @@ Future<ResultT> DoReauthenticate(Promise<ResultT> promise,
 
   auto request =
       CreateRequestFromCredential(auth_data, provider, raw_credential);
+  if (!request) {
+    FailPromise(&promise, kAuthErrorInvalidActionCode);
+    return promise.LastResult();
+  }
 
   // Note: no need to get fresh tokens for reauthentication
   if (provider == kEmailPasswordAuthProviderId) {
-    CallAsync(auth_data, promise, std::move(request),
-              PerformReauthFlow<VerifyPasswordResponse>);
+    const EmailAuthCredential* email_credential =
+        GetEmailCredential(raw_credential);
+    if (email_credential && email_credential->IsEmailLink()) {
+      CallAsync(auth_data, promise, std::move(request),
+                PerformReauthFlow<EmailLinkSignInResponse>);
+    } else {
+      CallAsync(auth_data, promise, std::move(request),
+                PerformReauthFlow<VerifyPasswordResponse>);
+    }
   } else {
     CallAsync(auth_data, promise, std::move(request),
               PerformReauthFlow<VerifyAssertionResponse>);
@@ -987,6 +1045,17 @@ Future<AuthResult> User::LinkWithCredential(const Credential& credential) {
   if (!ValidateCurrentUser(&promise, auth_data_)) {
     return promise.LastResult();
   }
+  if (credential.error_code_ != kAuthErrorNone) {
+    promise.Fail(credential.error_code_,
+                 credential.error_message_.empty()
+                     ? GetAuthErrorMessage(credential.error_code_)
+                     : credential.error_message_.c_str());
+    return promise.LastResult();
+  }
+  if (!credential.is_valid()) {
+    FailPromise(&promise, kAuthErrorInvalidCredential);
+    return promise.LastResult();
+  }
   return DoLinkCredential(promise, auth_data_, credential.provider(),
                           credential.impl_);
 }
@@ -1014,6 +1083,17 @@ Future<void> User::Reauthenticate(const Credential& credential) {
   if (!ValidateCurrentUser(&promise, auth_data_)) {
     return promise.LastResult();
   }
+  if (credential.error_code_ != kAuthErrorNone) {
+    promise.Fail(credential.error_code_,
+                 credential.error_message_.empty()
+                     ? GetAuthErrorMessage(credential.error_code_)
+                     : credential.error_message_.c_str());
+    return promise.LastResult();
+  }
+  if (!credential.is_valid()) {
+    FailPromise(&promise, kAuthErrorInvalidCredential);
+    return promise.LastResult();
+  }
   return DoReauthenticate(promise, auth_data_, credential.provider(),
                           credential.impl_);
 }
@@ -1026,6 +1106,17 @@ Future<AuthResult> User::ReauthenticateAndRetrieveData(
   Promise<AuthResult> promise(&auth_data_->future_impl,
                               kUserFn_ReauthenticateAndRetrieveData);
   if (!ValidateCurrentUser(&promise, auth_data_)) {
+    return promise.LastResult();
+  }
+  if (credential.error_code_ != kAuthErrorNone) {
+    promise.Fail(credential.error_code_,
+                 credential.error_message_.empty()
+                     ? GetAuthErrorMessage(credential.error_code_)
+                     : credential.error_message_.c_str());
+    return promise.LastResult();
+  }
+  if (!credential.is_valid()) {
+    FailPromise(&promise, kAuthErrorInvalidCredential);
     return promise.LastResult();
   }
   return DoReauthenticate(promise, auth_data_, credential.provider(),

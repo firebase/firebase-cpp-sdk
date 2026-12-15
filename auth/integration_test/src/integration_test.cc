@@ -1346,6 +1346,95 @@ TEST_F(FirebaseAuthTest, TestPhoneAuth) {
   FLAKY_TEST_SECTION_END();
 }
 
+TEST_F(FirebaseAuthTest, TestEmailLinkSignIn) {
+  const std::string email = GenerateEmailAddress("EmailLinkSignIn");
+  const std::string project_id =
+      app_->options().project_id() ? app_->options().project_id() : "";
+  const std::string continue_url =
+      project_id.empty()
+          ? "https://localhost/finishSignIn"
+          : "https://" + project_id + ".firebaseapp.com/finishSignIn";
+
+  // Client-side validation failure cases.
+  firebase::auth::ActionCodeSettings invalid_settings;
+  invalid_settings.url = continue_url;
+  invalid_settings.handle_code_in_app = false;
+  WaitForCompletion(
+      auth_->SendSignInLinkToEmail(email.c_str(), invalid_settings),
+      "SendSignInLinkToEmail (handle_code_in_app=false)",
+      firebase::auth::kAuthErrorFailure);
+
+  firebase::auth::ActionCodeSettings empty_url_settings;
+  empty_url_settings.url = "";
+  empty_url_settings.handle_code_in_app = true;
+  WaitForCompletion(
+      auth_->SendSignInLinkToEmail(email.c_str(), empty_url_settings),
+      "SendSignInLinkToEmail (empty url)",
+      firebase::auth::kAuthErrorMissingContinueUri);
+
+  firebase::auth::ActionCodeSettings valid_settings;
+  valid_settings.url = continue_url;
+  valid_settings.handle_code_in_app = true;
+  WaitForCompletion(auth_->SendSignInLinkToEmail("", valid_settings),
+                    "SendSignInLinkToEmail (empty email)",
+                    firebase::auth::kAuthErrorMissingEmail);
+
+  // Send a sign-in link against the active test project or Auth Emulator.
+  firebase::Future<void> send_future =
+      auth_->SendSignInLinkToEmail(email.c_str(), valid_settings);
+  WaitForCompletionOrInvalidStatus(send_future, "SendSignInLinkToEmail");
+  EXPECT_EQ(firebase::kFutureStatusComplete, send_future.status());
+  const bool using_emulator = std::getenv("USE_AUTH_EMULATOR") != nullptr;
+  if (using_emulator) {
+    EXPECT_EQ(firebase::auth::kAuthErrorNone, send_future.error())
+        << "SendSignInLinkToEmail failed against Auth Emulator with error "
+        << send_future.error() << ": "
+        << (send_future.error_message() ? send_future.error_message() : "");
+  } else {
+    EXPECT_TRUE(send_future.error() == firebase::auth::kAuthErrorNone ||
+                send_future.error() ==
+                    firebase::auth::kAuthErrorOperationNotAllowed)
+        << "SendSignInLinkToEmail failed with unexpected error "
+        << send_future.error() << ": "
+        << (send_future.error_message() ? send_future.error_message() : "");
+  }
+  EXPECT_EQ(auth_->SendSignInLinkToEmailLastResult().error(),
+            send_future.error());
+
+  // IsSignInWithEmailLink validation for direct, wrapped, and invalid links.
+  EXPECT_TRUE(auth_->IsSignInWithEmailLink(
+      "https://example.firebaseapp.com/__/auth/action"
+      "?apiKey=TestKey&mode=signIn&oobCode=TestCode"));
+  EXPECT_TRUE(auth_->IsSignInWithEmailLink(
+      "https://wrapper.example.com/?link=https%3A%2F%2Fexample.firebaseapp.com"
+      "%2F__%2Fauth%2Faction%3FapiKey%3DTestKey%26mode%3DsignIn"
+      "%26oobCode%3DTestCode"));
+  EXPECT_FALSE(auth_->IsSignInWithEmailLink(nullptr));
+  EXPECT_FALSE(auth_->IsSignInWithEmailLink(""));
+  EXPECT_FALSE(auth_->IsSignInWithEmailLink(
+      "https://example.firebaseapp.com/__/auth/action"
+      "?apiKey=TestKey&mode=resetPassword&oobCode=TestCode"));
+
+  // Invalid-link and empty-email redemption errors.
+  WaitForCompletion(
+      auth_->SignInWithEmailLink(email.c_str(), "https://example.com/bad"),
+      "SignInWithEmailLink (invalid link)",
+      firebase::auth::kAuthErrorInvalidActionCode);
+  WaitForCompletion(
+      auth_->SignInWithEmailLink(
+          "", "https://example.com/?mode=signIn&oobCode=C&apiKey=K"),
+      "SignInWithEmailLink (empty email)",
+      firebase::auth::kAuthErrorMissingEmail);
+
+  firebase::auth::Credential bad_link_cred =
+      firebase::auth::EmailAuthProvider::GetCredentialWithLink(
+          email.c_str(), "https://example.com/bad");
+  EXPECT_FALSE(bad_link_cred.is_valid());
+  WaitForCompletion(auth_->SignInAndRetrieveDataWithCredential(bad_link_cred),
+                    "SignInAndRetrieveDataWithCredential (invalid email link)",
+                    firebase::auth::kAuthErrorInvalidActionCode);
+}
+
 #if defined(ENABLE_OAUTH_TESTS)
 // SignInWithProvider
 TEST_F(FirebaseAuthTest, TestSuccessfulSignInFederatedProviderNoScopes) {

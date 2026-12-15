@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -39,6 +40,8 @@
 #include "auth/src/desktop/promise.h"
 #include "auth/src/desktop/rpcs/create_auth_uri_request.h"
 #include "auth/src/desktop/rpcs/create_auth_uri_response.h"
+#include "auth/src/desktop/rpcs/email_link_sign_in_request.h"
+#include "auth/src/desktop/rpcs/email_link_sign_in_response.h"
 #include "auth/src/desktop/rpcs/get_account_info_request.h"
 #include "auth/src/desktop/rpcs/get_account_info_response.h"
 #include "auth/src/desktop/rpcs/get_oob_confirmation_code_request.h"
@@ -55,6 +58,7 @@
 #include "auth/src/desktop/user_desktop.h"
 #include "auth/src/desktop/user_view.h"
 #include "auth/src/desktop/validate_credential.h"
+#include "auth/src/email_link_util.h"
 
 namespace firebase {
 namespace auth {
@@ -74,10 +78,21 @@ Future<ResultT> DoSignInWithCredential(Promise<ResultT> promise,
 
   auto request =
       CreateRequestFromCredential(auth_data, provider, raw_credential);
+  if (!request) {
+    FailPromise(&promise, kAuthErrorInvalidActionCode);
+    return promise.LastResult();
+  }
 
   if (provider == kEmailPasswordAuthProviderId) {
-    CallAsync(auth_data, promise, std::move(request),
-              PerformSignInFlow<VerifyPasswordResponse>);
+    const EmailAuthCredential* email_credential =
+        GetEmailCredential(raw_credential);
+    if (email_credential && email_credential->IsEmailLink()) {
+      CallAsync(auth_data, promise, std::move(request),
+                PerformSignInFlow<EmailLinkSignInResponse>);
+    } else {
+      CallAsync(auth_data, promise, std::move(request),
+                PerformSignInFlow<VerifyPasswordResponse>);
+    }
   } else {
     CallAsync(auth_data, promise, std::move(request),
               PerformSignInFlow<VerifyAssertionResponse>);
@@ -359,7 +374,15 @@ Future<AuthResult> Auth::SignInWithCustomToken(const char* custom_token) {
 
 Future<User> Auth::SignInWithCredential(const Credential& credential) {
   Promise<User> promise(&auth_data_->future_impl, kAuthFn_SignInWithCredential);
-  if (!ValidateCredential(&promise, credential.provider(), credential.impl_)) {
+  if (credential.error_code_ != kAuthErrorNone) {
+    promise.Fail(credential.error_code_,
+                 credential.error_message_.empty()
+                     ? GetAuthErrorMessage(credential.error_code_)
+                     : credential.error_message_.c_str());
+    return promise.LastResult();
+  }
+  if (!credential.is_valid()) {
+    FailPromise(&promise, kAuthErrorInvalidCredential);
     return promise.LastResult();
   }
 
@@ -443,6 +466,17 @@ Future<AuthResult> Auth::SignInAndRetrieveDataWithCredential(
     const Credential& credential) {
   Promise<AuthResult> promise(&auth_data_->future_impl,
                               kAuthFn_SignInAndRetrieveDataWithCredential);
+  if (credential.error_code_ != kAuthErrorNone) {
+    promise.Fail(credential.error_code_,
+                 credential.error_message_.empty()
+                     ? GetAuthErrorMessage(credential.error_code_)
+                     : credential.error_message_.c_str());
+    return promise.LastResult();
+  }
+  if (!credential.is_valid()) {
+    FailPromise(&promise, kAuthErrorInvalidCredential);
+    return promise.LastResult();
+  }
   return DoSignInWithCredential(promise, auth_data_, credential.provider(),
                                 credential.impl_);
 }
@@ -503,6 +537,101 @@ Future<void> Auth::SendPasswordResetEmail(const char* email) {
   };
 
   return CallAsync(auth_data_, promise, std::move(request), callback);
+}
+
+Future<void> Auth::SendSignInLinkToEmail(
+    const char* email, const ActionCodeSettings& action_code_settings) {
+  if (!auth_data_) {
+    return Future<void>();
+  }
+  Promise<void> promise(&auth_data_->future_impl,
+                        kAuthFn_SendSignInLinkToEmail);
+  if (!ValidateEmail(&promise, email)) {
+    return promise.LastResult();
+  }
+  if (action_code_settings.url.empty()) {
+    FailPromise(&promise, kAuthErrorMissingContinueUri);
+    return promise.LastResult();
+  }
+  if (!IsValidContinueUrl(action_code_settings.url)) {
+    FailPromise(&promise, kAuthErrorInvalidContinueUri);
+    return promise.LastResult();
+  }
+  if (!action_code_settings.handle_code_in_app) {
+    promise.Fail(
+        kAuthErrorFailure,
+        "ActionCodeSettings::handle_code_in_app must be true for email-link "
+        "sign-in.");
+    return promise.LastResult();
+  }
+  if (action_code_settings.android_package_name.empty() &&
+      (action_code_settings.android_install_if_not_available ||
+       !action_code_settings.android_minimum_version.empty())) {
+    promise.Fail(
+        kAuthErrorFailure,
+        "ActionCodeSettings::android_package_name must be non-empty when "
+        "android_install_if_not_available or android_minimum_version is set.");
+    return promise.LastResult();
+  }
+
+  const char* language_code = nullptr;
+  auto auth_impl = static_cast<AuthImpl*>(auth_data_->auth_impl);
+  if (!auth_impl->language_code.empty()) {
+    language_code = auth_impl->language_code.c_str();
+  }
+
+  typedef GetOobConfirmationCodeRequest RequestT;
+  auto request = RequestT::CreateSendSignInLinkToEmailRequest(
+      *auth_data_->app, GetApiKey(*auth_data_), email, action_code_settings,
+      language_code);
+
+  const auto callback = [](AuthDataHandle<void, RequestT>* handle) {
+    const auto response =
+        GetResponse<GetOobConfirmationCodeResponse>(*handle->request);
+    if (response.IsSuccessful()) {
+      handle->promise.Complete();
+    } else {
+      FailPromise(&handle->promise, response.error_code());
+    }
+  };
+
+  return CallAsync(auth_data_, promise, std::move(request), callback);
+}
+
+bool Auth::IsSignInWithEmailLink(const char* email_link) const {
+  if (!auth_data_ || !email_link || email_link[0] == '\0') {
+    return false;
+  }
+  return ParseEmailLinkOobCode(email_link).has_value();
+}
+
+Future<AuthResult> Auth::SignInWithEmailLink(const char* email,
+                                             const char* email_link) {
+  if (!auth_data_) {
+    return Future<AuthResult>();
+  }
+  Promise<AuthResult> promise(&auth_data_->future_impl,
+                              kAuthFn_SignInWithEmailLink);
+  if (!ValidateEmail(&promise, email)) {
+    return promise.LastResult();
+  }
+  if (!email_link || email_link[0] == '\0') {
+    FailPromise(&promise, kAuthErrorInvalidActionCode);
+    return promise.LastResult();
+  }
+  const std::optional<std::string> oob_code = ParseEmailLinkOobCode(email_link);
+  if (!oob_code.has_value()) {
+    FailPromise(&promise, kAuthErrorInvalidActionCode);
+    return promise.LastResult();
+  }
+
+  typedef EmailLinkSignInRequest RequestT;
+  auto request = std::unique_ptr<RequestT>(  // NOLINT
+      new RequestT(*auth_data_->app, GetApiKey(*auth_data_), email,
+                   oob_code->c_str()));
+
+  return CallAsync(auth_data_, promise, std::move(request),
+                   PerformSignInFlow<EmailLinkSignInResponse>);
 }
 
 void Auth::SignOut() {

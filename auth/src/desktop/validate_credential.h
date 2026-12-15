@@ -22,6 +22,7 @@
 #include "auth/src/desktop/auth_providers/email_auth_credential.h"
 #include "auth/src/desktop/credential_util.h"
 #include "auth/src/desktop/promise.h"
+#include "auth/src/email_link_util.h"
 
 namespace firebase {
 namespace auth {
@@ -93,6 +94,17 @@ inline bool ValidateCredential(Promise<FutureResultT>* const promise,
   if (provider == kEmailPasswordAuthProviderId) {
     const EmailAuthCredential* email_credential =
         GetEmailCredential(raw_credential);
+    if (email_credential->IsEmailLink()) {
+      if (!ValidateEmail(promise, email_credential->GetEmail().c_str())) {
+        return false;
+      }
+      if (!ParseEmailLinkOobCode(email_credential->GetEmailLink())
+               .has_value()) {
+        FailPromise(promise, kAuthErrorInvalidActionCode);
+        return false;
+      }
+      return true;
+    }
     return ValidateEmailAndPassword(promise,
                                     email_credential->GetEmail().c_str(),
                                     email_credential->GetPassword().c_str());

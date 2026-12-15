@@ -68,6 +68,14 @@ static int AuthErrorFromConfig(const char *config_key) {
       if (error_code == "ERROR_EMAIL_ALREADY_IN_USE") return FIRAuthErrorCodeEmailAlreadyInUse;
       if (error_code == "ERROR_INVALID_MESSAGE_PAYLOAD")
         return FIRAuthErrorCodeInvalidMessagePayload;
+      if (error_code == "ERROR_INVALID_ACTION_CODE") return FIRAuthErrorCodeInvalidActionCode;
+      if (error_code == "ERROR_EXPIRED_ACTION_CODE") return FIRAuthErrorCodeExpiredActionCode;
+      if (error_code == "ERROR_UNAUTHORIZED_DOMAIN") return FIRAuthErrorCodeUnauthorizedDomain;
+      if (error_code == "ERROR_INVALID_CONTINUE_URI") return FIRAuthErrorCodeInvalidContinueURI;
+      if (error_code == "ERROR_MISSING_CONTINUE_URI") return FIRAuthErrorCodeMissingContinueURI;
+      if (error_code == "ERROR_MISSING_IOS_BUNDLE_ID") return FIRAuthErrorCodeMissingIosBundleID;
+      if (error_code == "ERROR_INVALID_HOSTING_LINK_DOMAIN")
+        return FIRAuthErrorCodeInvalidHostingLinkDomain;
     }
   }
   return -1;
@@ -121,7 +129,11 @@ static int AuthErrorFromConfig(const char *config_key) {
 
 - (void)signInWithEmail:(NSString *)email
                    link:(NSString *)link
-             completion:(nullable FIRAuthDataResultCallback)completion {}
+             completion:(nullable FIRAuthDataResultCallback)completion {
+  _callbackManager.Add(@"FIRAuth.signInWithEmail:link:completion:", completion,
+                       [[FIRAuthDataResult alloc] init],
+                       AuthErrorFromConfig("FIRAuth.signInWithEmail:link:completion:"));
+}
 
 - (void)signInWithProvider:(id<FIRFederatedAuthProvider>)provider
                 UIDelegate:(nullable id<FIRAuthUIDelegate>)UIDelegate
@@ -164,7 +176,10 @@ static int AuthErrorFromConfig(const char *config_key) {
 
 - (void)sendSignInLinkToEmail:(NSString *)email
            actionCodeSettings:(FIRActionCodeSettings *)actionCodeSettings
-                   completion:(nullable FIRSendSignInLinkToEmailCallback)completion {}
+                   completion:(nullable FIRSendSignInLinkToEmailCallback)completion {
+  _callbackManager.Add(@"FIRAuth.sendSignInLinkToEmail:actionCodeSettings:completion:", completion,
+                       AuthErrorFromConfig("FIRAuth.sendSignInLinkToEmail:actionCodeSettings:completion:"));
+}
 
 - (BOOL)signOut:(NSError *_Nullable *_Nullable)error {
   return YES;

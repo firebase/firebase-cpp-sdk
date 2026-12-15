@@ -15,10 +15,13 @@
  */
 
 #include <cassert>
+#include <optional>
 
 #include "app/src/assert.h"
 #include "auth/src/desktop/auth_providers/email_auth_credential.h"
 #include "auth/src/desktop/credential_impl.h"
+#include "auth/src/desktop/rpcs/error_codes.h"
+#include "auth/src/email_link_util.h"
 #include "auth/src/include/firebase/auth/credential.h"
 
 namespace firebase {
@@ -30,6 +33,25 @@ Credential EmailAuthProvider::GetCredential(const char* const email,
   FIREBASE_ASSERT_RETURN(Credential(), email && password);
   return Credential{
       new CredentialImpl{new EmailAuthCredential(email, password)}};
+}
+
+// static
+Credential EmailAuthProvider::GetCredentialWithLink(
+    const char* const email, const char* const email_link) {
+  if (!email || email[0] == '\0') {
+    Credential cred;
+    cred.error_code_ = kAuthErrorMissingEmail;
+    cred.error_message_ = GetAuthErrorMessage(kAuthErrorMissingEmail);
+    return cred;
+  }
+  if (!email_link || !ParseEmailLinkOobCode(email_link).has_value()) {
+    Credential cred;
+    cred.error_code_ = kAuthErrorInvalidActionCode;
+    cred.error_message_ = GetAuthErrorMessage(kAuthErrorInvalidActionCode);
+    return cred;
+  }
+  return Credential{new CredentialImpl{
+      EmailAuthCredential::FromEmailLink(email, email_link)}};
 }
 
 }  // namespace auth

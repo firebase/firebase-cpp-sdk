@@ -223,6 +223,10 @@ Future<AuthResult> User::LinkWithCredential(const Credential &credential) {
   }
   ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<AuthResult>(kUserFn_LinkWithCredential, AuthResult());
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_, credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
   if (!credential.is_valid()) {
     futures.Complete(handle, kAuthErrorInvalidCredential, "Invalid credential is not allowed.");
     return MakeFuture(&futures, handle);
@@ -301,6 +305,10 @@ Future<void> User::Reauthenticate(const Credential &credential) {
   }
   ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<void>(kUserFn_Reauthenticate);
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_, credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
   if (!credential.is_valid()) {
     futures.Complete(handle, kAuthErrorInvalidCredential, "Invalid credential is not allowed.");
     return MakeFuture(&futures, handle);
@@ -323,6 +331,10 @@ Future<AuthResult> User::ReauthenticateAndRetrieveData(const Credential &credent
   ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
   const auto handle = auth_data_->future_impl.SafeAlloc<AuthResult>(
       kUserFn_ReauthenticateAndRetrieveData, AuthResult());
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_, credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
   if (!credential.is_valid()) {
     futures.Complete(handle, kAuthErrorInvalidCredential, "Invalid credential is not allowed.");
     return MakeFuture(&futures, handle);

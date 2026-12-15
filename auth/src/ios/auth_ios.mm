@@ -25,6 +25,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <string>
 #include "app/src/app_ios.h"
 #include "app/src/assert.h"
 #include "app/src/include/firebase/internal/common.h"
@@ -32,6 +34,7 @@
 #include "app/src/log.h"
 #include "app/src/reference_counted_future_impl.h"
 #include "app/src/util_ios.h"
+#include "auth/src/email_link_util.h"
 #include "auth/src/ios/common_ios.h"
 
 // Wraps AuthData with an Obj-C object so that it's possible to remove
@@ -109,6 +112,7 @@ static const struct {
     {FIRAuthErrorCodeInvalidProviderID, kAuthErrorInvalidProviderId},
     {FIRAuthErrorCodeWebSignInUserInteractionFailure,
      kAuthErrorFederatedSignInUserInteractionFailure},
+    {FIRAuthErrorCodeInvalidHostingLinkDomain, kAuthErrorInvalidLinkDomain},
     // TODO(b/137141080): Handle New Thick Client Error
     // Uncomment once support for MISSING_CLIENT_IDENTIFIER is added to the iOS SDK.
     // {FIRAuthErrorCodeMissingClientIdentifier, kAuthErrorMissingClientIdentifier},
@@ -481,6 +485,10 @@ Future<AuthResult> Auth::SignInWithCustomToken(const char *token) {
 Future<User> Auth::SignInWithCredential(const Credential &credential) {
   ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
   const auto handle = futures.SafeAlloc<User>(kAuthFn_SignInWithCredential, User());
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_, credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
   if (!credential.is_valid()) {
     futures.Complete(handle, kAuthErrorInvalidCredential, "Invalid credential is not allowed.");
     return MakeFuture(&futures, handle);
@@ -499,6 +507,10 @@ Future<AuthResult> Auth::SignInAndRetrieveDataWithCredential(const Credential &c
   ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
   const auto handle =
       futures.SafeAlloc<AuthResult>(kAuthFn_SignInAndRetrieveDataWithCredential, AuthResult());
+  if (credential.error_code_ != kAuthErrorNone) {
+    futures.Complete(handle, credential.error_code_, credential.error_message_.c_str());
+    return MakeFuture(&futures, handle);
+  }
   if (!credential.is_valid()) {
     futures.Complete(handle, kAuthErrorInvalidCredential, "Invalid credential is not allowed.");
     return MakeFuture(&futures, handle);
@@ -586,6 +598,173 @@ Future<void> Auth::SendPasswordResetEmail(const char *email) {
                                                            [error.localizedDescription UTF8String]);
                                         }];
 
+  return MakeFuture(&futures, handle);
+}
+
+Future<void> Auth::SendSignInLinkToEmail(const char *email,
+                                         const ActionCodeSettings &action_code_settings) {
+  if (!auth_data_) {
+    return Future<void>();
+  }
+  ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
+  const auto handle = futures.SafeAlloc<void>(kAuthFn_SendSignInLinkToEmail);
+
+  if (!email || email[0] == '\0') {
+    futures.Complete(handle, kAuthErrorMissingEmail, "An email address must be provided.");
+    return MakeFuture(&futures, handle);
+  }
+  NSString *ns_email = [NSString stringWithUTF8String:email];
+  if (ns_email == nil) {
+    futures.Complete(handle, kAuthErrorInvalidEmail, "The email address is not valid UTF-8.");
+    return MakeFuture(&futures, handle);
+  }
+
+  if (action_code_settings.url.empty()) {
+    futures.Complete(handle, kAuthErrorMissingContinueUri,
+                     "A continue URL must be provided in the request.");
+    return MakeFuture(&futures, handle);
+  }
+  if (!IsValidContinueUrl(action_code_settings.url)) {
+    futures.Complete(handle, kAuthErrorInvalidContinueUri,
+                     "The continue URL provided in the request is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+  NSString *ns_url = [NSString stringWithUTF8String:action_code_settings.url.c_str()];
+  if (ns_url == nil) {
+    futures.Complete(handle, kAuthErrorInvalidContinueUri,
+                     "The continue URL provided in the request is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+  NSURL *continue_url = [NSURL URLWithString:ns_url];
+  if (continue_url == nil || continue_url.scheme.length == 0 || continue_url.host.length == 0) {
+    futures.Complete(handle, kAuthErrorInvalidContinueUri,
+                     "The continue URL provided in the request is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+
+  if (!action_code_settings.handle_code_in_app) {
+    futures.Complete(handle, kAuthErrorFailure,
+                     "ActionCodeSettings::handle_code_in_app must be true for email-link sign-in.");
+    return MakeFuture(&futures, handle);
+  }
+  if (action_code_settings.android_package_name.empty() &&
+      (action_code_settings.android_install_if_not_available ||
+       !action_code_settings.android_minimum_version.empty())) {
+    futures.Complete(handle, kAuthErrorFailure,
+                     "ActionCodeSettings::android_package_name must be non-empty when "
+                     "android_install_if_not_available or android_minimum_version is set.");
+    return MakeFuture(&futures, handle);
+  }
+
+  FIRActionCodeSettings *fir_settings = [[FIRActionCodeSettings alloc] init];
+  fir_settings.URL = continue_url;
+  fir_settings.handleCodeInApp = YES;
+
+  if (!action_code_settings.ios_bundle_id.empty()) {
+    NSString *ns_ios_bundle_id =
+        [NSString stringWithUTF8String:action_code_settings.ios_bundle_id.c_str()];
+    if (ns_ios_bundle_id == nil) {
+      futures.Complete(handle, kAuthErrorFailure,
+                       "ActionCodeSettings::ios_bundle_id is not valid UTF-8.");
+      return MakeFuture(&futures, handle);
+    }
+    fir_settings.iOSBundleID = ns_ios_bundle_id;
+  }
+
+  if (!action_code_settings.android_package_name.empty()) {
+    NSString *ns_android_package =
+        [NSString stringWithUTF8String:action_code_settings.android_package_name.c_str()];
+    if (ns_android_package == nil) {
+      futures.Complete(handle, kAuthErrorFailure,
+                       "ActionCodeSettings::android_package_name is not valid UTF-8.");
+      return MakeFuture(&futures, handle);
+    }
+    NSString *ns_android_min_version = nil;
+    if (!action_code_settings.android_minimum_version.empty()) {
+      ns_android_min_version =
+          [NSString stringWithUTF8String:action_code_settings.android_minimum_version.c_str()];
+      if (ns_android_min_version == nil) {
+        futures.Complete(handle, kAuthErrorFailure,
+                         "ActionCodeSettings::android_minimum_version is not valid UTF-8.");
+        return MakeFuture(&futures, handle);
+      }
+    }
+    [fir_settings setAndroidPackageName:ns_android_package
+                  installIfNotAvailable:(action_code_settings.android_install_if_not_available
+                                             ? YES
+                                             : NO)minimumVersion:ns_android_min_version];
+  }
+
+  if (!action_code_settings.link_domain.empty()) {
+    NSString *ns_link_domain =
+        [NSString stringWithUTF8String:action_code_settings.link_domain.c_str()];
+    if (ns_link_domain == nil) {
+      futures.Complete(handle, kAuthErrorFailure,
+                       "ActionCodeSettings::link_domain is not valid UTF-8.");
+      return MakeFuture(&futures, handle);
+    }
+    fir_settings.linkDomain = ns_link_domain;
+  }
+
+  AuthData *auth_data = auth_data_;
+  [AuthImpl(auth_data)
+      sendSignInLinkToEmail:ns_email
+         actionCodeSettings:fir_settings
+                 completion:^(NSError *_Nullable error) {
+                   std::string message =
+                       error != nil ? util::NSStringToString(error.localizedDescription) : "";
+                   auth_data->future_impl.Complete(handle, AuthErrorFromNSError(error),
+                                                   message.c_str());
+                 }];
+  return MakeFuture(&futures, handle);
+}
+
+bool Auth::IsSignInWithEmailLink(const char *email_link) const {
+  if (!auth_data_ || !email_link || email_link[0] == '\0') {
+    return false;
+  }
+  return ParseEmailLink(email_link).has_value();
+}
+
+Future<AuthResult> Auth::SignInWithEmailLink(const char *email, const char *email_link) {
+  if (!auth_data_) {
+    return Future<AuthResult>();
+  }
+  ReferenceCountedFutureImpl &futures = auth_data_->future_impl;
+  const auto handle = futures.SafeAlloc<AuthResult>(kAuthFn_SignInWithEmailLink, AuthResult());
+
+  if (!email || email[0] == '\0') {
+    futures.Complete(handle, kAuthErrorMissingEmail, "An email address must be provided.");
+    return MakeFuture(&futures, handle);
+  }
+  NSString *ns_email = [NSString stringWithUTF8String:email];
+  if (ns_email == nil) {
+    futures.Complete(handle, kAuthErrorInvalidEmail, "The email address is not valid UTF-8.");
+    return MakeFuture(&futures, handle);
+  }
+  if (!email_link || email_link[0] == '\0') {
+    futures.Complete(handle, kAuthErrorInvalidActionCode, "The email sign-in link is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+  const std::optional<ParsedEmailLink> parsed = ParseEmailLink(email_link);
+  if (!parsed.has_value()) {
+    futures.Complete(handle, kAuthErrorInvalidActionCode, "The email sign-in link is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+  const std::string normalized = BuildNormalizedEmailLink(*parsed);
+  NSString *ns_link = [NSString stringWithUTF8String:normalized.c_str()];
+  if (ns_link == nil) {
+    futures.Complete(handle, kAuthErrorInvalidActionCode, "The email sign-in link is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+
+  AuthData *auth_data = auth_data_;
+  [AuthImpl(auth_data)
+      signInWithEmail:ns_email
+                 link:ns_link
+           completion:^(FIRAuthDataResult *_Nullable auth_result, NSError *_Nullable error) {
+             AuthResultCallback(auth_result, error, handle, auth_data);
+           }];
   return MakeFuture(&futures, handle);
 }
 

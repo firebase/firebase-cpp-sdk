@@ -55,6 +55,8 @@ set(common_SRCS
     src/common.cc
     src/common.h
     src/data.h
+    src/email_link_util.cc
+    src/email_link_util.h
     src/user.cc)
 
 # Define the resource build needed for Android
@@ -122,6 +124,9 @@ set(desktop_SRCS
     src/desktop/rpcs/auth_response.cc
     src/desktop/rpcs/create_auth_uri_request.cc
     src/desktop/rpcs/delete_account_request.cc
+    src/desktop/rpcs/email_link_sign_in_request.cc
+    src/desktop/rpcs/email_link_sign_in_request.h
+    src/desktop/rpcs/email_link_sign_in_response.h
     src/desktop/rpcs/error_codes.cc
     src/desktop/rpcs/get_account_info_request.cc
     src/desktop/rpcs/get_oob_confirmation_code_request.cc

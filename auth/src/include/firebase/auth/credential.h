@@ -191,6 +191,23 @@ class EmailAuthProvider {
   /// @returns New Credential.
   static Credential GetCredential(const char* email, const char* password);
 
+#ifndef SWIG
+  /// Generate a credential from the given email address and email sign-in link.
+  ///
+  /// The resulting Credential can be passed to Auth::SignInWithCredential(),
+  /// Auth::SignInAndRetrieveDataWithCredential(), User::LinkWithCredential(),
+  /// User::Reauthenticate(), and User::ReauthenticateAndRetrieveData().
+  /// If email is null/empty or email_link is not a valid sign-in link, returns
+  /// an invalid Credential whose error is reported when used with Auth or User.
+  ///
+  /// @param email E-mail address associated with the sign-in link.
+  /// @param email_link Full sign-in link URL received by the user.
+  ///
+  /// @returns New Credential (check Credential::is_valid()).
+  static Credential GetCredentialWithLink(const char* email,
+                                          const char* email_link);
+#endif  // !SWIG
+
   /// The string used to identify this provider.
   static const char* const kProviderId;
 };

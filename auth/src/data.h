@@ -65,6 +65,10 @@ enum AuthApiFunction {
   kInternalFn_GetTokenForRefresher,
   kInternalFn_GetTokenForFunctionRegistry,
 
+  // Email link authentication functions in the Auth API.
+  kAuthFn_SendSignInLinkToEmail,
+  kAuthFn_SignInWithEmailLink,
+
   kNumAuthFunctions
 };
 

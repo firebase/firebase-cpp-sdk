@@ -736,5 +736,44 @@ TEST_F(UserTest, TestComparisonOperator) {
   }
 }
 
+TEST_F(UserTest, TestInvalidEmailLinkCredentialErrors) {
+  Credential missing_email_cred = EmailAuthProvider::GetCredentialWithLink(
+      "",
+      "https://example.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE");
+  EXPECT_FALSE(missing_email_cred.is_valid());
+
+  Credential invalid_link_cred = EmailAuthProvider::GetCredentialWithLink(
+      "player@example.com", "https://example.com/not-a-sign-in-link");
+  EXPECT_FALSE(invalid_link_cred.is_valid());
+
+  Credential default_invalid_cred;
+  EXPECT_FALSE(default_invalid_cred.is_valid());
+
+  Future<AuthResult> link_missing_email =
+      firebase_user_.LinkWithCredential(missing_email_cred);
+  MaybeWaitForFuture(link_missing_email);
+  EXPECT_EQ(firebase::kFutureStatusComplete, link_missing_email.status());
+  EXPECT_EQ(kAuthErrorMissingEmail, link_missing_email.error());
+
+  Future<void> reauth_invalid_link =
+      firebase_user_.Reauthenticate(invalid_link_cred);
+  MaybeWaitForFuture(reauth_invalid_link);
+  EXPECT_EQ(firebase::kFutureStatusComplete, reauth_invalid_link.status());
+  EXPECT_EQ(kAuthErrorInvalidActionCode, reauth_invalid_link.error());
+
+  Future<AuthResult> reauth_data_default =
+      firebase_user_.ReauthenticateAndRetrieveData(default_invalid_cred);
+  MaybeWaitForFuture(reauth_data_default);
+  EXPECT_EQ(firebase::kFutureStatusComplete, reauth_data_default.status());
+  EXPECT_EQ(kAuthErrorInvalidCredential, reauth_data_default.error());
+
+  Future<AuthResult> link_default =
+      firebase_user_.LinkWithCredential(default_invalid_cred);
+  MaybeWaitForFuture(link_default);
+  EXPECT_EQ(firebase::kFutureStatusComplete, link_default.status());
+  EXPECT_EQ(kAuthErrorInvalidCredential, link_default.error());
+}
+
 }  // namespace auth
 }  // namespace firebase

@@ -28,6 +28,7 @@
 #include "app/src/util_android.h"
 #include "auth/auth_resources.h"
 #include "auth/src/android/common_android.h"
+#include "auth/src/email_link_util.h"
 
 namespace firebase {
 namespace auth {
@@ -77,6 +78,14 @@ using util::JniStringToString;
     "Lcom/google/android/gms/tasks/Task;"),                                    \
   X(SendPasswordResetEmail, "sendPasswordResetEmail",                          \
     "(Ljava/lang/String;)"                                                     \
+    "Lcom/google/android/gms/tasks/Task;"),                                    \
+  X(SendSignInLinkToEmail, "sendSignInLinkToEmail",                            \
+    "(Ljava/lang/String;Lcom/google/firebase/auth/ActionCodeSettings;)"        \
+    "Lcom/google/android/gms/tasks/Task;"),                                    \
+  X(IsSignInWithEmailLink, "isSignInWithEmailLink",                            \
+    "(Ljava/lang/String;)Z"),                                                  \
+  X(SignInWithEmailLink, "signInWithEmailLink",                                \
+    "(Ljava/lang/String;Ljava/lang/String;)"                                   \
     "Lcom/google/android/gms/tasks/Task;")
 // clang-format on
 
@@ -85,6 +94,44 @@ METHOD_LOOKUP_DEFINITION(auth,
                          PROGUARD_KEEP_CLASS
                          "com/google/firebase/auth/FirebaseAuth",
                          AUTH_METHODS)
+
+// clang-format off
+#define ACTION_CODE_SETTINGS_METHODS(X)                                        \
+  X(NewBuilder, "newBuilder",                                                  \
+    "()Lcom/google/firebase/auth/ActionCodeSettings$Builder;",                 \
+    util::kMethodTypeStatic)
+// clang-format on
+METHOD_LOOKUP_DECLARATION(action_code_settings, ACTION_CODE_SETTINGS_METHODS)
+METHOD_LOOKUP_DEFINITION(action_code_settings,
+                         PROGUARD_KEEP_CLASS
+                         "com/google/firebase/auth/ActionCodeSettings",
+                         ACTION_CODE_SETTINGS_METHODS)
+
+// clang-format off
+#define ACTION_CODE_SETTINGS_BUILDER_METHODS(X)                                \
+  X(SetUrl, "setUrl",                                                          \
+    "(Ljava/lang/String;)"                                                     \
+    "Lcom/google/firebase/auth/ActionCodeSettings$Builder;"),                  \
+  X(SetHandleCodeInApp, "setHandleCodeInApp",                                  \
+    "(Z)Lcom/google/firebase/auth/ActionCodeSettings$Builder;"),               \
+  X(SetIOSBundleId, "setIOSBundleId",                                          \
+    "(Ljava/lang/String;)"                                                     \
+    "Lcom/google/firebase/auth/ActionCodeSettings$Builder;"),                  \
+  X(SetAndroidPackageName, "setAndroidPackageName",                            \
+    "(Ljava/lang/String;ZLjava/lang/String;)"                                  \
+    "Lcom/google/firebase/auth/ActionCodeSettings$Builder;"),                  \
+  X(SetLinkDomain, "setLinkDomain",                                            \
+    "(Ljava/lang/String;)"                                                     \
+    "Lcom/google/firebase/auth/ActionCodeSettings$Builder;"),                  \
+  X(Build, "build",                                                            \
+    "()Lcom/google/firebase/auth/ActionCodeSettings;")
+// clang-format on
+METHOD_LOOKUP_DECLARATION(action_code_settings_builder,
+                          ACTION_CODE_SETTINGS_BUILDER_METHODS)
+METHOD_LOOKUP_DEFINITION(action_code_settings_builder,
+                         PROGUARD_KEEP_CLASS
+                         "com/google/firebase/auth/ActionCodeSettings$Builder",
+                         ACTION_CODE_SETTINGS_BUILDER_METHODS)
 
 // clang-format off
 #define SIGNIN_METHOD_QUERY_RESULT_METHODS(X)                                  \
@@ -140,7 +187,9 @@ bool CacheAuthMethodIds(
     JNIEnv* env, jobject activity,
     const std::vector<internal::EmbeddedFile>& embedded_files) {
   if (!(auth::CacheMethodIds(env, activity) &&
-        signinmethodquery::CacheMethodIds(env, activity))) {
+        signinmethodquery::CacheMethodIds(env, activity) &&
+        action_code_settings::CacheMethodIds(env, activity) &&
+        action_code_settings_builder::CacheMethodIds(env, activity))) {
     return false;
   }
 
@@ -163,6 +212,8 @@ bool CacheAuthMethodIds(
 void ReleaseAuthClasses(JNIEnv* env) {
   auth::ReleaseClass(env);
   signinmethodquery::ReleaseClass(env);
+  action_code_settings::ReleaseClass(env);
+  action_code_settings_builder::ReleaseClass(env);
   jnilistener::ReleaseClass(env);
   jni_id_token_listener::ReleaseClass(env);
 }
@@ -458,6 +509,9 @@ Future<User> Auth::SignInWithCredential(const Credential& credential) {
   if (credential.error_code_ != kAuthErrorNone) {
     futures.Complete(handle, credential.error_code_,
                      credential.error_message_.c_str());
+  } else if (!credential.is_valid()) {
+    futures.Complete(handle, kAuthErrorInvalidCredential,
+                     "Invalid credential is not allowed.");
   } else {
     jobject pending_result = env->CallObjectMethod(
         AuthImpl(auth_data_), auth::GetMethodId(auth::kSignInWithCredential),
@@ -483,6 +537,9 @@ Future<AuthResult> Auth::SignInAndRetrieveDataWithCredential(
   if (credential.error_code_ != kAuthErrorNone) {
     futures.Complete(handle, credential.error_code_,
                      credential.error_message_.c_str());
+  } else if (!credential.is_valid()) {
+    futures.Complete(handle, kAuthErrorInvalidCredential,
+                     "Invalid credential is not allowed.");
   } else {
     jobject pending_result = env->CallObjectMethod(
         AuthImpl(auth_data_), auth::GetMethodId(auth::kSignInWithCredential),
@@ -665,6 +722,395 @@ Future<void> Auth::SendPasswordResetEmail(const char* email) {
     RegisterCallback(pending_result, handle, auth_data_, nullptr);
     env->DeleteLocalRef(pending_result);
   }
+  return MakeFuture(&futures, handle);
+}
+
+namespace {
+
+AuthError ClearBuilderException(JNIEnv* env, AuthError fallback_error,
+                                std::string* error_message_out) {
+  AuthError error = CheckAndClearJniAuthExceptions(env, error_message_out);
+  if (error == kAuthErrorUnimplemented || error == kAuthErrorNone) {
+    error = fallback_error;
+  }
+  return error;
+}
+
+// Constructs a local jobject reference to
+// com.google.firebase.auth.ActionCodeSettings with per-step JNI exception
+// checking and local-reference cleanup. Returns nullptr on failure and sets
+// error_out / error_message_out.
+jobject BuildJavaActionCodeSettings(JNIEnv* env,
+                                    const ActionCodeSettings& settings,
+                                    AuthError* error_out,
+                                    std::string* error_message_out) {
+  *error_out = kAuthErrorNone;
+  error_message_out->clear();
+
+  // 1. ActionCodeSettings.newBuilder()
+  jobject j_builder = env->CallStaticObjectMethod(
+      action_code_settings::GetClass(),
+      action_code_settings::GetMethodId(action_code_settings::kNewBuilder));
+  if (env->ExceptionCheck()) {
+    if (j_builder != nullptr) {
+      env->DeleteLocalRef(j_builder);
+    }
+    *error_out =
+        ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+    return nullptr;
+  }
+  if (j_builder == nullptr) {
+    *error_out = kAuthErrorFailure;
+    *error_message_out = "Failed to create ActionCodeSettings.Builder.";
+    return nullptr;
+  }
+
+  // 2. setUrl(String)
+  jstring j_url = env->NewStringUTF(settings.url.c_str());
+  if (env->ExceptionCheck() || j_url == nullptr) {
+    if (j_url != nullptr) {
+      env->DeleteLocalRef(j_url);
+    }
+    *error_out = ClearBuilderException(env, kAuthErrorInvalidContinueUri,
+                                       error_message_out);
+    env->DeleteLocalRef(j_builder);
+    return nullptr;
+  }
+  jobject j_ret =
+      env->CallObjectMethod(j_builder,
+                            action_code_settings_builder::GetMethodId(
+                                action_code_settings_builder::kSetUrl),
+                            j_url);
+  env->DeleteLocalRef(j_url);
+  if (j_ret != nullptr) {
+    env->DeleteLocalRef(j_ret);
+  }
+  if (env->ExceptionCheck()) {
+    *error_out = ClearBuilderException(env, kAuthErrorInvalidContinueUri,
+                                       error_message_out);
+    env->DeleteLocalRef(j_builder);
+    return nullptr;
+  }
+
+  // 3. setHandleCodeInApp(boolean)
+  j_ret = env->CallObjectMethod(
+      j_builder,
+      action_code_settings_builder::GetMethodId(
+          action_code_settings_builder::kSetHandleCodeInApp),
+      static_cast<jboolean>(settings.handle_code_in_app ? JNI_TRUE
+                                                        : JNI_FALSE));
+  if (j_ret != nullptr) {
+    env->DeleteLocalRef(j_ret);
+  }
+  if (env->ExceptionCheck()) {
+    *error_out =
+        ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+    env->DeleteLocalRef(j_builder);
+    return nullptr;
+  }
+
+  // 4. setIOSBundleId(String)
+  if (!settings.ios_bundle_id.empty()) {
+    jstring j_ios_bundle_id = env->NewStringUTF(settings.ios_bundle_id.c_str());
+    if (env->ExceptionCheck() || j_ios_bundle_id == nullptr) {
+      if (j_ios_bundle_id != nullptr) {
+        env->DeleteLocalRef(j_ios_bundle_id);
+      }
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+    j_ret = env->CallObjectMethod(
+        j_builder,
+        action_code_settings_builder::GetMethodId(
+            action_code_settings_builder::kSetIOSBundleId),
+        j_ios_bundle_id);
+    env->DeleteLocalRef(j_ios_bundle_id);
+    if (j_ret != nullptr) {
+      env->DeleteLocalRef(j_ret);
+    }
+    if (env->ExceptionCheck()) {
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+  }
+
+  // 5. setAndroidPackageName(String, boolean, String)
+  if (!settings.android_package_name.empty()) {
+    jstring j_pkg = env->NewStringUTF(settings.android_package_name.c_str());
+    if (env->ExceptionCheck() || j_pkg == nullptr) {
+      if (j_pkg != nullptr) {
+        env->DeleteLocalRef(j_pkg);
+      }
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+    jstring j_min_ver = nullptr;
+    if (!settings.android_minimum_version.empty()) {
+      j_min_ver = env->NewStringUTF(settings.android_minimum_version.c_str());
+      if (env->ExceptionCheck() || j_min_ver == nullptr) {
+        env->DeleteLocalRef(j_pkg);
+        if (j_min_ver != nullptr) {
+          env->DeleteLocalRef(j_min_ver);
+        }
+        *error_out =
+            ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+        env->DeleteLocalRef(j_builder);
+        return nullptr;
+      }
+    }
+    j_ret = env->CallObjectMethod(
+        j_builder,
+        action_code_settings_builder::GetMethodId(
+            action_code_settings_builder::kSetAndroidPackageName),
+        j_pkg,
+        static_cast<jboolean>(
+            settings.android_install_if_not_available ? JNI_TRUE : JNI_FALSE),
+        j_min_ver);
+    env->DeleteLocalRef(j_pkg);
+    if (j_min_ver != nullptr) {
+      env->DeleteLocalRef(j_min_ver);
+    }
+    if (j_ret != nullptr) {
+      env->DeleteLocalRef(j_ret);
+    }
+    if (env->ExceptionCheck()) {
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+  }
+
+  // 6. setLinkDomain(String)
+  if (!settings.link_domain.empty()) {
+    jstring j_link_domain = env->NewStringUTF(settings.link_domain.c_str());
+    if (env->ExceptionCheck() || j_link_domain == nullptr) {
+      if (j_link_domain != nullptr) {
+        env->DeleteLocalRef(j_link_domain);
+      }
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+    j_ret =
+        env->CallObjectMethod(j_builder,
+                              action_code_settings_builder::GetMethodId(
+                                  action_code_settings_builder::kSetLinkDomain),
+                              j_link_domain);
+    env->DeleteLocalRef(j_link_domain);
+    if (j_ret != nullptr) {
+      env->DeleteLocalRef(j_ret);
+    }
+    if (env->ExceptionCheck()) {
+      *error_out =
+          ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+      env->DeleteLocalRef(j_builder);
+      return nullptr;
+    }
+  }
+
+  // 7. build()
+  jobject j_settings = env->CallObjectMethod(
+      j_builder, action_code_settings_builder::GetMethodId(
+                     action_code_settings_builder::kBuild));
+  env->DeleteLocalRef(j_builder);
+  if (env->ExceptionCheck()) {
+    if (j_settings != nullptr) {
+      env->DeleteLocalRef(j_settings);
+    }
+    *error_out =
+        ClearBuilderException(env, kAuthErrorFailure, error_message_out);
+    return nullptr;
+  }
+  if (j_settings == nullptr) {
+    *error_out = kAuthErrorFailure;
+    *error_message_out = "ActionCodeSettings.Builder.build() returned null.";
+    return nullptr;
+  }
+  return j_settings;
+}
+
+}  // namespace
+
+Future<void> Auth::SendSignInLinkToEmail(
+    const char* email, const ActionCodeSettings& action_code_settings) {
+  if (!auth_data_) {
+    return Future<void>();
+  }
+  ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
+  const auto handle = futures.SafeAlloc<void>(kAuthFn_SendSignInLinkToEmail);
+
+  if (!email || email[0] == '\0') {
+    futures.Complete(handle, kAuthErrorMissingEmail,
+                     "An email address must be provided.");
+    return MakeFuture(&futures, handle);
+  }
+  if (action_code_settings.url.empty()) {
+    futures.Complete(handle, kAuthErrorMissingContinueUri,
+                     "A continue URL must be provided in the request.");
+    return MakeFuture(&futures, handle);
+  }
+  if (!IsValidContinueUrl(action_code_settings.url)) {
+    futures.Complete(handle, kAuthErrorInvalidContinueUri,
+                     "The continue URL provided in the request is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+  if (!action_code_settings.handle_code_in_app) {
+    futures.Complete(
+        handle, kAuthErrorFailure,
+        "ActionCodeSettings::handle_code_in_app must be true for email-link "
+        "sign-in.");
+    return MakeFuture(&futures, handle);
+  }
+  if (action_code_settings.android_package_name.empty() &&
+      (action_code_settings.android_install_if_not_available ||
+       !action_code_settings.android_minimum_version.empty())) {
+    futures.Complete(
+        handle, kAuthErrorFailure,
+        "ActionCodeSettings::android_package_name must be non-empty when "
+        "android_install_if_not_available or android_minimum_version is set.");
+    return MakeFuture(&futures, handle);
+  }
+
+  JNIEnv* env = Env(auth_data_);
+  AuthError build_error = kAuthErrorNone;
+  std::string error_message;
+  jobject j_settings = BuildJavaActionCodeSettings(
+      env, action_code_settings, &build_error, &error_message);
+  if (j_settings == nullptr) {
+    futures.Complete(handle, build_error, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+
+  jstring j_email = env->NewStringUTF(email);
+  if (env->ExceptionCheck() || j_email == nullptr) {
+    if (j_email != nullptr) {
+      env->DeleteLocalRef(j_email);
+    }
+    env->DeleteLocalRef(j_settings);
+    AuthError error_code =
+        ClearBuilderException(env, kAuthErrorFailure, &error_message);
+    futures.Complete(handle, error_code, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+
+  jobject pending_result = env->CallObjectMethod(
+      AuthImpl(auth_data_), auth::GetMethodId(auth::kSendSignInLinkToEmail),
+      j_email, j_settings);
+  env->DeleteLocalRef(j_email);
+  env->DeleteLocalRef(j_settings);
+
+  AuthError error_code = CheckAndClearJniAuthExceptions(env, &error_message);
+  if (error_code != kAuthErrorNone) {
+    if (error_code == kAuthErrorUnimplemented) {
+      error_code = kAuthErrorFailure;
+    }
+    if (pending_result != nullptr) {
+      env->DeleteLocalRef(pending_result);
+    }
+    futures.Complete(handle, error_code, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+
+  RegisterCallback(pending_result, handle, auth_data_, nullptr);
+  env->DeleteLocalRef(pending_result);
+  return MakeFuture(&futures, handle);
+}
+
+bool Auth::IsSignInWithEmailLink(const char* email_link) const {
+  if (!auth_data_ || !email_link || email_link[0] == '\0') {
+    return false;
+  }
+  JNIEnv* env = Env(auth_data_);
+  jstring j_link = env->NewStringUTF(email_link);
+  if (firebase::util::CheckAndClearJniExceptions(env) || j_link == nullptr) {
+    if (j_link != nullptr) {
+      env->DeleteLocalRef(j_link);
+    }
+    return false;
+  }
+  jboolean result = env->CallBooleanMethod(
+      AuthImpl(auth_data_), auth::GetMethodId(auth::kIsSignInWithEmailLink),
+      j_link);
+  env->DeleteLocalRef(j_link);
+  if (firebase::util::CheckAndClearJniExceptions(env)) {
+    return false;
+  }
+  return result == JNI_TRUE;
+}
+
+Future<AuthResult> Auth::SignInWithEmailLink(const char* email,
+                                             const char* email_link) {
+  if (!auth_data_) {
+    return Future<AuthResult>();
+  }
+  ReferenceCountedFutureImpl& futures = auth_data_->future_impl;
+  const auto handle =
+      futures.SafeAlloc<AuthResult>(kAuthFn_SignInWithEmailLink);
+
+  if (!email || email[0] == '\0') {
+    futures.Complete(handle, kAuthErrorMissingEmail,
+                     "An email address must be provided.");
+    return MakeFuture(&futures, handle);
+  }
+  if (!email_link || email_link[0] == '\0' ||
+      !IsSignInWithEmailLink(email_link)) {
+    futures.Complete(handle, kAuthErrorInvalidActionCode,
+                     "The email sign-in link is invalid.");
+    return MakeFuture(&futures, handle);
+  }
+
+  JNIEnv* env = Env(auth_data_);
+  std::string error_message;
+  jstring j_email = env->NewStringUTF(email);
+  if (env->ExceptionCheck() || j_email == nullptr) {
+    if (j_email != nullptr) {
+      env->DeleteLocalRef(j_email);
+    }
+    AuthError error_code =
+        ClearBuilderException(env, kAuthErrorFailure, &error_message);
+    futures.Complete(handle, error_code, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+  jstring j_link = env->NewStringUTF(email_link);
+  if (env->ExceptionCheck() || j_link == nullptr) {
+    env->DeleteLocalRef(j_email);
+    if (j_link != nullptr) {
+      env->DeleteLocalRef(j_link);
+    }
+    AuthError error_code =
+        ClearBuilderException(env, kAuthErrorInvalidActionCode, &error_message);
+    futures.Complete(handle, error_code, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+
+  jobject pending_result = env->CallObjectMethod(
+      AuthImpl(auth_data_), auth::GetMethodId(auth::kSignInWithEmailLink),
+      j_email, j_link);
+  env->DeleteLocalRef(j_email);
+  env->DeleteLocalRef(j_link);
+
+  AuthError error_code = CheckAndClearJniAuthExceptions(env, &error_message);
+  if (error_code != kAuthErrorNone) {
+    if (error_code == kAuthErrorUnimplemented) {
+      error_code = kAuthErrorInvalidActionCode;
+    }
+    if (pending_result != nullptr) {
+      env->DeleteLocalRef(pending_result);
+    }
+    futures.Complete(handle, error_code, error_message.c_str());
+    return MakeFuture(&futures, handle);
+  }
+
+  RegisterCallback(pending_result, handle, auth_data_, ReadAuthResult);
+  env->DeleteLocalRef(pending_result);
   return MakeFuture(&futures, handle);
 }
 

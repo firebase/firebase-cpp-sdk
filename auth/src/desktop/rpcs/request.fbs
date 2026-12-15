@@ -59,6 +59,14 @@ table Request {
   nonce:string;
 
   newEmail:string;
+
+  continueUrl:string;
+  canHandleCodeInApp:bool;
+  iOSBundleId:string;
+  androidPackageName:string;
+  androidInstallApp:bool;
+  androidMinimumVersion:string;
+  linkDomain:string;
 }
 
 root_type Request;

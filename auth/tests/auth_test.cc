@@ -592,5 +592,147 @@ TEST_F(AuthTest, TestSendPasswordResetEmailFailed) {
 #endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP) || FIREBASE_PLATFORM_IOS ||
         // FIREBASE_PLATFORM_TVOS
 
+TEST_F(AuthTest, TestSendSignInLinkToEmailSucceeded) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.sendSignInLinkToEmail',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'FIRAuth.sendSignInLinkToEmail:actionCodeSettings:"
+      "completion:',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "getOobConfirmationCode?key=not_a_real_api_key',"
+      "     httpresponse: {"
+      "       header: ['HTTP/1.1 200 Ok','Server:mock server 101'],"
+      "       body: ['{\"email\": \"my@email.com\"}']"
+      "     }"
+      "    }"
+      "  ]"
+      "}");
+  MakeAuth();
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/finishSignIn";
+  settings.handle_code_in_app = true;
+  settings.ios_bundle_id = "com.example.ios";
+  settings.android_package_name = "com.example.android";
+  settings.android_install_if_not_available = true;
+  settings.android_minimum_version = "12";
+  settings.link_domain = "auth.example.com";
+  Future<void> result =
+      firebase_auth_->SendSignInLinkToEmail("my@email.com", settings);
+  Verify(kAuthErrorNone, result);
+  Future<void> last_result = firebase_auth_->SendSignInLinkToEmailLastResult();
+  EXPECT_EQ(firebase::kFutureStatusComplete, last_result.status());
+  EXPECT_EQ(kAuthErrorNone, last_result.error());
+}
+
+TEST_F(AuthTest, TestIsSignInWithEmailLink) {
+  MakeAuth();
+  EXPECT_TRUE(firebase_auth_->IsSignInWithEmailLink(
+      "https://example.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123"));
+  EXPECT_TRUE(firebase_auth_->IsSignInWithEmailLink(
+      "https://wrapper.page.link/?link=https%3A%2F%2Fexample.firebaseapp.com"
+      "%2F__%2Fauth%2Faction%3FapiKey%3DK%26mode%3DsignIn%26oobCode%3DCODE"));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(nullptr));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(""));
+  EXPECT_FALSE(firebase_auth_->IsSignInWithEmailLink(
+      "https://example.firebaseapp.com/__/auth/action?apiKey=K"
+      "&mode=resetPassword&oobCode=CODE123"));
+}
+
+TEST_F(AuthTest, TestSignInWithEmailLinkSucceeded) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInWithEmailLink',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'FIRAuth.signInWithEmail:link:completion:',"
+      "     futuregeneric:{ticker:1}},"
+      "    {fake:'https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "emailLinkSignin?key=not_a_real_api_key',"
+      "     httpresponse: {"
+      "       header: ['HTTP/1.1 200 Ok','Server:mock server 101'],"
+      "       body: ['{\"localId\": \"uid1\", \"email\": \"my@email.com\","
+      "                \"idToken\": \"tok1\", \"refreshToken\": \"ref1\","
+      "                \"expiresIn\": \"3600\"}']"
+      "     }"
+      "    },"
+      "    {fake:'https://www.googleapis.com/identitytoolkit/v3/relyingparty/"
+      "getAccountInfo?key=not_a_real_api_key',"
+      "     httpresponse: {"
+      "       header: ['HTTP/1.1 200 Ok','Server:mock server 101'],"
+      "       body: ['{\"users\": [{\"localId\": \"uid1\"}]}']"
+      "     }"
+      "    }"
+      "  ]"
+      "}");
+  MakeAuth();
+  Future<AuthResult> result = firebase_auth_->SignInWithEmailLink(
+      "my@email.com",
+      "https://example.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123");
+  Verify(kAuthErrorNone, result);
+  Future<AuthResult> last_result =
+      firebase_auth_->SignInWithEmailLinkLastResult();
+  EXPECT_EQ(firebase::kFutureStatusComplete, last_result.status());
+  EXPECT_EQ(kAuthErrorNone, last_result.error());
+}
+
+#if defined(FIREBASE_ANDROID_FOR_DESKTOP) || FIREBASE_PLATFORM_IOS || \
+    FIREBASE_PLATFORM_TVOS
+TEST_F(AuthTest, TestSendSignInLinkToEmailFailed) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.sendSignInLinkToEmail',"
+      "     futuregeneric:{throwexception:true,"
+      "                    exceptionmsg:'[FirebaseAuthException:"
+      "ERROR_UNAUTHORIZED_DOMAIN] domain not allowed',"
+      "                    ticker:1}},"
+      "    {fake:'FIRAuth.sendSignInLinkToEmail:actionCodeSettings:"
+      "completion:',"
+      "     futuregeneric:{throwexception:true,"
+      "                    exceptionmsg:'[FirebaseAuthException:"
+      "ERROR_UNAUTHORIZED_DOMAIN] domain not allowed',"
+      "                    ticker:1}}"
+      "  ]"
+      "}");
+  MakeAuth();
+  ActionCodeSettings settings;
+  settings.url = "https://example.com/finishSignIn";
+  settings.handle_code_in_app = true;
+  Future<void> result =
+      firebase_auth_->SendSignInLinkToEmail("my@email.com", settings);
+  Verify(kAuthErrorUnauthorizedDomain, result);
+}
+
+TEST_F(AuthTest, TestSignInWithEmailLinkFailed) {
+  firebase::testing::cppsdk::ConfigSet(
+      "{"
+      "  config:["
+      "    {fake:'FirebaseAuth.signInWithEmailLink',"
+      "     futuregeneric:{throwexception:true,"
+      "                    exceptionmsg:'[FirebaseAuthActionCodeException:"
+      "ERROR_EXPIRED_ACTION_CODE] expired code',"
+      "                    ticker:1}},"
+      "    {fake:'FIRAuth.signInWithEmail:link:completion:',"
+      "     futuregeneric:{throwexception:true,"
+      "                    exceptionmsg:'[FirebaseAuthActionCodeException:"
+      "ERROR_EXPIRED_ACTION_CODE] expired code',"
+      "                    ticker:1}}"
+      "  ]"
+      "}");
+  MakeAuth();
+  Future<AuthResult> result = firebase_auth_->SignInWithEmailLink(
+      "my@email.com",
+      "https://example.firebaseapp.com/__/auth/action?apiKey=K&mode=signIn"
+      "&oobCode=CODE123");
+  Verify(kAuthErrorExpiredActionCode, result);
+}
+#endif  // defined(FIREBASE_ANDROID_FOR_DESKTOP) || FIREBASE_PLATFORM_IOS ||
+        // FIREBASE_PLATFORM_TVOS
+
 }  // namespace auth
 }  // namespace firebase

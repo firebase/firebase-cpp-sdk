@@ -116,6 +116,15 @@ firebase_cpp_cc_test(
     firebase_testing
 )
 
+firebase_cpp_cc_test(
+  firebase_auth_email_link_util_test
+  SOURCES
+    email_link_util_test.cc
+  DEPENDS
+    firebase_auth
+    firebase_testing
+)
+
 firebase_cpp_cc_test_on_ios(
   firebase_auth_credential_test
   HOST
@@ -206,6 +215,16 @@ firebase_cpp_cc_test(
   firebase_auth_delete_account_test_test
   SOURCES
     desktop/rpcs/delete_account_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_auth
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
+  firebase_auth_email_link_sign_in_test
+  SOURCES
+    desktop/rpcs/email_link_sign_in_test.cc
   DEPENDS
     firebase_app_for_testing
     firebase_auth

@@ -110,5 +110,64 @@ TEST_F(CredentialTest, TestOAuthProvider) {
   Verify(credential, "u.test");
 }
 
+TEST_F(CredentialTest, TestActionCodeSettingsEquality) {
+  ActionCodeSettings defaults;
+  EXPECT_FALSE(defaults.handle_code_in_app);
+  EXPECT_FALSE(defaults.android_install_if_not_available);
+  EXPECT_TRUE(defaults.url.empty());
+  EXPECT_TRUE(defaults.ios_bundle_id.empty());
+  EXPECT_TRUE(defaults.android_package_name.empty());
+  EXPECT_TRUE(defaults.android_minimum_version.empty());
+  EXPECT_TRUE(defaults.link_domain.empty());
+
+  ActionCodeSettings a;
+  a.url = "https://example.com/finish";
+  a.handle_code_in_app = true;
+  a.ios_bundle_id = "com.example.ios";
+  a.android_package_name = "com.example.android";
+  a.android_install_if_not_available = true;
+  a.android_minimum_version = "12";
+  a.link_domain = "auth.example.com";
+
+  ActionCodeSettings b = a;
+  EXPECT_EQ(a, b);
+  EXPECT_FALSE(a != b);
+
+  b.link_domain = "other.example.com";
+  EXPECT_NE(a, b);
+  EXPECT_FALSE(a == b);
+}
+
+TEST_F(CredentialTest, TestEmailAuthProviderWithLink) {
+  const char* const valid_link =
+      "https://example.firebaseapp.com/__/auth/action"
+      "?apiKey=TestKey&mode=signIn&oobCode=TestCode";
+  Credential credential = EmailAuthProvider::GetCredentialWithLink(
+      "player@example.com", valid_link);
+  Verify(credential, "password");
+
+  // Invalid link returns an invalid Credential and preserves error state across
+  // copy construction, assignment, and self-assignment.
+  Credential invalid_link_cred = EmailAuthProvider::GetCredentialWithLink(
+      "player@example.com", "https://example.com/invalid");
+  EXPECT_FALSE(invalid_link_cred.is_valid());
+  Credential copied_invalid(invalid_link_cred);
+  EXPECT_FALSE(copied_invalid.is_valid());
+  Credential assigned_invalid;
+  assigned_invalid = copied_invalid;
+  Credential* self_ptr = &assigned_invalid;
+  assigned_invalid = *self_ptr;
+  EXPECT_FALSE(assigned_invalid.is_valid());
+
+  Future<AuthResult> sign_in_result =
+      firebase_auth_->SignInAndRetrieveDataWithCredential(assigned_invalid);
+  while (sign_in_result.status() == firebase::kFutureStatusPending) {
+  }
+  EXPECT_EQ(firebase::kFutureStatusComplete, sign_in_result.status());
+  EXPECT_EQ(kAuthErrorInvalidActionCode, sign_in_result.error());
+  EXPECT_NE(nullptr, sign_in_result.error_message());
+  EXPECT_STRNE("", sign_in_result.error_message());
+}
+
 }  // namespace auth
 }  // namespace firebase

@@ -86,5 +86,44 @@ GetOobConfirmationCodeRequest::CreateSendPasswordResetEmailRequest(
   return request;
 }
 
+std::unique_ptr<GetOobConfirmationCodeRequest>
+GetOobConfirmationCodeRequest::CreateSendSignInLinkToEmailRequest(
+    ::firebase::App& app, const char* api_key, const char* email,
+    const ActionCodeSettings& action_code_settings, const char* language_code) {
+  auto request = std::unique_ptr<GetOobConfirmationCodeRequest>(  // NOLINT
+      new GetOobConfirmationCodeRequest(app, api_key));
+  request->application_data_->requestType = "EMAIL_SIGNIN";
+  if (language_code != nullptr) {
+    request->add_header(kHeaderFirebaseLocale, language_code);
+  }
+  if (email) {
+    request->application_data_->email = email;
+  } else {
+    LogError("No email given.");
+  }
+  request->application_data_->continueUrl = action_code_settings.url;
+  request->application_data_->canHandleCodeInApp =
+      action_code_settings.handle_code_in_app;
+  if (!action_code_settings.ios_bundle_id.empty()) {
+    request->application_data_->iOSBundleId =
+        action_code_settings.ios_bundle_id;
+  }
+  if (!action_code_settings.android_package_name.empty()) {
+    request->application_data_->androidPackageName =
+        action_code_settings.android_package_name;
+    request->application_data_->androidInstallApp =
+        action_code_settings.android_install_if_not_available;
+    if (!action_code_settings.android_minimum_version.empty()) {
+      request->application_data_->androidMinimumVersion =
+          action_code_settings.android_minimum_version;
+    }
+  }
+  if (!action_code_settings.link_domain.empty()) {
+    request->application_data_->linkDomain = action_code_settings.link_domain;
+  }
+  request->UpdatePostFields();
+  return request;
+}
+
 }  // namespace auth
 }  // namespace firebase

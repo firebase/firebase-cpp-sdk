@@ -900,3 +900,62 @@ class PhoneVerifier : public firebase::auth::PhoneAuthProvider::Listener {
   Mutex mutex_;
 };
 /// [Phone Verification]
+
+void EmailLinkSignInSamples(firebase::auth::Auth* auth,
+                            const char* email_link) {
+  {
+    // [START auth_send_sign_in_link_to_email]
+    firebase::auth::ActionCodeSettings settings;
+    settings.url = "https://www.example.com/finishSignUp?cartId=1234";
+    settings.handle_code_in_app = true;
+    settings.ios_bundle_id = "com.example.ios";
+    settings.android_package_name = "com.example.android";
+    settings.android_install_if_not_available = true;
+    settings.android_minimum_version = "12";
+    settings.link_domain = "auth.example.com";
+
+    firebase::Future<void> result =
+        auth->SendSignInLinkToEmail(email, settings);
+    // [END auth_send_sign_in_link_to_email]
+    (void)result;
+  }
+  {
+    // [START auth_sign_in_with_email_link]
+    if (auth->IsSignInWithEmailLink(email_link)) {
+      firebase::Future<firebase::auth::AuthResult> result =
+          auth->SignInWithEmailLink(email, email_link);
+      result.OnCompletion(
+          [](const firebase::Future<firebase::auth::AuthResult>& completed) {
+            if (completed.error() == firebase::auth::kAuthErrorNone) {
+              printf("Signed in with email link: %s\n",
+                     completed.result()->user.uid().c_str());
+            } else {
+              printf("SignInWithEmailLink failed: %s\n",
+                     completed.error_message());
+            }
+          });
+    }
+    // [END auth_sign_in_with_email_link]
+  }
+  {
+    // [START auth_credential_email_link]
+    firebase::auth::Credential credential =
+        firebase::auth::EmailAuthProvider::GetCredentialWithLink(email,
+                                                                 email_link);
+    if (credential.is_valid()) {
+      firebase::Future<firebase::auth::AuthResult> result =
+          auth->SignInAndRetrieveDataWithCredential(credential);
+      result.OnCompletion(
+          [](const firebase::Future<firebase::auth::AuthResult>& completed) {
+            if (completed.error() == firebase::auth::kAuthErrorNone) {
+              printf("Signed in with email-link credential: %s\n",
+                     completed.result()->user.uid().c_str());
+            } else {
+              printf("SignInAndRetrieveDataWithCredential failed: %s\n",
+                     completed.error_message());
+            }
+          });
+    }
+    // [END auth_credential_email_link]
+  }
+}

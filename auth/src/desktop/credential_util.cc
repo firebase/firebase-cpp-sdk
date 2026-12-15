@@ -15,13 +15,16 @@
 #include "auth/src/desktop/credential_util.h"
 
 #include <cassert>
+#include <optional>
 
 #include "app/src/assert.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/credential_impl.h"
 #include "auth/src/desktop/identity_provider_credential.h"
+#include "auth/src/desktop/rpcs/email_link_sign_in_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
 #include "auth/src/desktop/rpcs/verify_password_request.h"
+#include "auth/src/email_link_util.h"
 
 namespace firebase {
 namespace auth {
@@ -46,6 +49,17 @@ std::unique_ptr<rest::Request> CreateRequestFromCredential(
         GetEmailCredential(raw_credential);
     if (!email_credential) {
       return nullptr;
+    }
+    if (email_credential->IsEmailLink()) {
+      const std::optional<std::string> oob_code =
+          ParseEmailLinkOobCode(email_credential->GetEmailLink());
+      if (!oob_code.has_value()) {
+        return nullptr;
+      }
+      return std::unique_ptr<rest::Request>(  // NOLINT
+          new EmailLinkSignInRequest(*auth_data->app, GetApiKey(*auth_data),
+                                     email_credential->GetEmail().c_str(),
+                                     oob_code->c_str()));
     }
     return std::unique_ptr<rest::Request>(  // NOLINT
         new VerifyPasswordRequest(*auth_data->app, GetApiKey(*auth_data),

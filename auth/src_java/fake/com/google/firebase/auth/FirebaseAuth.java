@@ -241,6 +241,121 @@ public final class FirebaseAuth {
     return result;
   }
 
+  public Task<Void> sendSignInLinkToEmail(String email, ActionCodeSettings actionCodeSettings) {
+    Task<Void> result = Task.forResult("FirebaseAuth.sendSignInLinkToEmail", null);
+    ConfigRow row = ConfigAndroid.get("FirebaseAuth.sendSignInLinkToEmail");
+    if (row.futuregeneric().throwexception()) {
+      result = applyAuthExceptionFromConfig(result, row.futuregeneric().exceptionmsg());
+    }
+    TickerAndroid.register(result);
+    return result;
+  }
+
+  private static int hexDigitValue(char c) {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'A' && c <= 'F') {
+      return 10 + (c - 'A');
+    }
+    if (c >= 'a' && c <= 'f') {
+      return 10 + (c - 'a');
+    }
+    return -1;
+  }
+
+  private static String strictPercentDecode(String input) {
+    StringBuilder sb = new StringBuilder(input.length());
+    for (int i = 0; i < input.length(); ++i) {
+      char c = input.charAt(i);
+      if (c == '%') {
+        if (i + 2 >= input.length()) {
+          return null;
+        }
+        int hi = hexDigitValue(input.charAt(i + 1));
+        int lo = hexDigitValue(input.charAt(i + 2));
+        if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+          return null;
+        }
+        sb.append((char) ((hi << 4) | lo));
+        i += 2;
+      } else {
+        sb.append(c);
+      }
+    }
+    return sb.toString();
+  }
+
+  static boolean isValidSignInEmailLink(String emailLink) {
+    if (emailLink == null || emailLink.isEmpty()) {
+      return false;
+    }
+    String active = emailLink;
+    for (int hop = 0; hop <= 2; ++hop) {
+      int hashIdx = active.indexOf('#');
+      if (hashIdx >= 0) {
+        active = active.substring(0, hashIdx);
+      }
+      int queryIdx = active.indexOf('?');
+      if (queryIdx < 0) {
+        return false;
+      }
+      String query = active.substring(queryIdx + 1);
+      String mode = null;
+      String oobCode = null;
+      String apiKey = null;
+      String deepLinkId = null;
+      String link = null;
+      for (String segment : query.split("&")) {
+        if (segment.isEmpty()) {
+          continue;
+        }
+        int eqIdx = segment.indexOf('=');
+        String rawKey = eqIdx < 0 ? segment : segment.substring(0, eqIdx);
+        String rawVal = eqIdx < 0 ? "" : segment.substring(eqIdx + 1);
+        String key = strictPercentDecode(rawKey);
+        String val = strictPercentDecode(rawVal);
+        if (key == null || val == null) {
+          return false;
+        }
+        if ("mode".equals(key) && mode == null) {
+          mode = val;
+        } else if ("oobCode".equals(key) && oobCode == null) {
+          oobCode = val;
+        } else if ("apiKey".equals(key) && apiKey == null) {
+          apiKey = val;
+        } else if ("deep_link_id".equals(key) && deepLinkId == null) {
+          deepLinkId = val;
+        } else if ("link".equals(key) && link == null) {
+          link = val;
+        }
+      }
+      if ("signIn".equals(mode) && oobCode != null && !oobCode.isEmpty() && apiKey != null
+          && !apiKey.isEmpty()) {
+        return true;
+      }
+      if (hop == 2) {
+        return false;
+      }
+      if (deepLinkId != null && !deepLinkId.isEmpty()) {
+        active = deepLinkId;
+      } else if (link != null && !link.isEmpty()) {
+        active = link;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public boolean isSignInWithEmailLink(String emailLink) {
+    return isValidSignInEmailLink(emailLink);
+  }
+
+  public Task<AuthResult> signInWithEmailLink(String email, String emailLink) {
+    return signInHelper("FirebaseAuth.signInWithEmailLink");
+  }
+
   /** AuthStateListener */
   public interface AuthStateListener {
     void onAuthStateChanged(FirebaseAuth auth);

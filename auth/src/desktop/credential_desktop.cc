@@ -36,6 +36,9 @@ Credential::Credential(const Credential& rhs) : impl_(nullptr) {
 }
 
 Credential& Credential::operator=(const Credential& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   delete static_cast<CredentialImpl*>(impl_);
   impl_ = nullptr;
 

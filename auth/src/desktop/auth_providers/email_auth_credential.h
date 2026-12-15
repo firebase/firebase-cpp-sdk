@@ -17,6 +17,8 @@
 #ifndef FIREBASE_AUTH_SRC_DESKTOP_AUTH_PROVIDERS_EMAIL_AUTH_CREDENTIAL_H_
 #define FIREBASE_AUTH_SRC_DESKTOP_AUTH_PROVIDERS_EMAIL_AUTH_CREDENTIAL_H_
 
+#include <string>
+
 #include "auth/src/desktop/auth_constants.h"
 #include "auth/src/desktop/auth_credential.h"
 
@@ -33,13 +35,29 @@ class EmailAuthCredential : public AuthCredential {
 
   std::string GetEmail() const { return email_; }
   std::string GetPassword() const { return password_; }
+  bool IsEmailLink() const { return type_ == Type::kEmailLink; }
+  const std::string& GetEmailLink() const { return email_link_; }
 
  private:
-  EmailAuthCredential(const std::string& email, const std::string& password)
-      : email_(email), password_(password) {}
+  enum class Type { kPassword, kEmailLink };
 
+  EmailAuthCredential(const std::string& email, const std::string& password)
+      : type_(Type::kPassword), email_(email), password_(password) {}
+
+  EmailAuthCredential(Type type, const std::string& email,
+                      const std::string& email_link)
+      : type_(type), email_(email), email_link_(email_link) {}
+
+  // Returns a heap-allocated credential owned by CredentialImpl.
+  static EmailAuthCredential* FromEmailLink(const std::string& email,
+                                            const std::string& email_link) {
+    return new EmailAuthCredential(Type::kEmailLink, email, email_link);
+  }
+
+  const Type type_;
   const std::string email_;
   const std::string password_;
+  const std::string email_link_;
 
   friend class EmailAuthProvider;
 };

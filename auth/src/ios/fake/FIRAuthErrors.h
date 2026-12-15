@@ -335,6 +335,11 @@ typedef NS_ENUM(NSInteger, FIRAuthErrorCode) {
      */
     FIRAuthErrorCodeGameKitNotLinked = 17076,
 
+    /** Indicates that the Firebase Hosting link domain used is either not configured or is
+        unauthorized for the current project.
+     */
+    FIRAuthErrorCodeInvalidHostingLinkDomain = 17214,
+
     /** Indicates an error for when the client identifier is missing.
      */
     FIRAuthErrorCodeMissingClientIdentifier = 17993,

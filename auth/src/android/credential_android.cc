@@ -35,7 +35,7 @@ using util::JniStringToString;
 
 // clang-format off
 #define CREDENTIAL_METHODS(X)                                                  \
-    X(GetSignInMethod, "getSignInMethod", "()Ljava/lang/String;")
+    X(GetProvider, "getProvider", "()Ljava/lang/String;")
 // clang-format on
 METHOD_LOOKUP_DECLARATION(credential, CREDENTIAL_METHODS)
 METHOD_LOOKUP_DEFINITION(credential,
@@ -47,8 +47,10 @@ METHOD_LOOKUP_DEFINITION(credential,
 #define EMAIL_CRED_METHODS(X)                                                  \
     X(GetCredential, "getCredential",                                          \
       "(Ljava/lang/String;Ljava/lang/String;)"                                 \
+      "Lcom/google/firebase/auth/AuthCredential;", util::kMethodTypeStatic),   \
+    X(GetCredentialWithLink, "getCredentialWithLink",                          \
+      "(Ljava/lang/String;Ljava/lang/String;)"                                 \
       "Lcom/google/firebase/auth/AuthCredential;", util::kMethodTypeStatic)
-
 // clang-format on
 METHOD_LOOKUP_DECLARATION(emailcred, EMAIL_CRED_METHODS)
 METHOD_LOOKUP_DEFINITION(emailcred,
@@ -402,6 +404,9 @@ Credential::Credential(const Credential& rhs)
 
 // Increase the reference count when copying.
 Credential& Credential::operator=(const Credential& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   if (impl_ != rhs.impl_) {
     JNIEnv* env = GetJniEnv();
     if (impl_) {
@@ -414,18 +419,18 @@ Credential& Credential::operator=(const Credential& rhs) {
     } else {
       impl_ = nullptr;
     }
-    error_code_ = rhs.error_code_;
-    error_message_ = rhs.error_message_;
   }
+  error_code_ = rhs.error_code_;
+  error_message_ = rhs.error_message_;
   return *this;
 }
 
 std::string Credential::provider() const {
-  JNIEnv* env = GetJniEnv();
   if (!impl_) return std::string();
-  jobject j_provider = env->CallObjectMethod(
-      CredentialFromImpl(impl_),
-      credential::GetMethodId(credential::kGetSignInMethod));
+  JNIEnv* env = GetJniEnv();
+  jobject j_provider =
+      env->CallObjectMethod(CredentialFromImpl(impl_),
+                            credential::GetMethodId(credential::kGetProvider));
   assert(env->ExceptionCheck() == false);
   return JniStringToString(env, j_provider);
 }
@@ -484,6 +489,88 @@ Credential EmailAuthProvider::GetCredential(const char* email,
   }
 
   return cred;
+}
+
+// static
+Credential EmailAuthProvider::GetCredentialWithLink(const char* email,
+                                                    const char* email_link) {
+  if (!email || email[0] == '\0') {
+    Credential cred;
+    cred.error_code_ = kAuthErrorMissingEmail;
+    cred.error_message_ = "An email address must be provided.";
+    return cred;
+  }
+  if (!email_link || email_link[0] == '\0') {
+    Credential cred;
+    cred.error_code_ = kAuthErrorInvalidActionCode;
+    cred.error_message_ = "An email sign-in link must be provided.";
+    return cred;
+  }
+
+  FIREBASE_ASSERT_MESSAGE_RETURN(Credential(), g_methods_cached,
+                                 kMethodsNotCachedError);
+
+  JNIEnv* env = GetJniEnv();
+
+  jstring j_email = env->NewStringUTF(email);
+  if (env->ExceptionCheck() || j_email == nullptr) {
+    if (j_email != nullptr) {
+      env->DeleteLocalRef(j_email);
+    }
+    std::string error_message;
+    AuthError error_code = CheckAndClearJniAuthExceptions(env, &error_message);
+    Credential cred;
+    cred.error_code_ =
+        (error_code == kAuthErrorUnimplemented || error_code == kAuthErrorNone)
+            ? kAuthErrorInvalidEmail
+            : error_code;
+    cred.error_message_ =
+        error_message.empty() ? "The email address is invalid." : error_message;
+    return cred;
+  }
+
+  jstring j_link = env->NewStringUTF(email_link);
+  if (env->ExceptionCheck() || j_link == nullptr) {
+    env->DeleteLocalRef(j_email);
+    if (j_link != nullptr) {
+      env->DeleteLocalRef(j_link);
+    }
+    std::string error_message;
+    AuthError error_code = CheckAndClearJniAuthExceptions(env, &error_message);
+    Credential cred;
+    cred.error_code_ =
+        (error_code == kAuthErrorUnimplemented || error_code == kAuthErrorNone)
+            ? kAuthErrorInvalidActionCode
+            : error_code;
+    cred.error_message_ = error_message.empty()
+                              ? "The email sign-in link is invalid."
+                              : error_message;
+    return cred;
+  }
+
+  jobject j_cred = env->CallStaticObjectMethod(
+      emailcred::GetClass(),
+      emailcred::GetMethodId(emailcred::kGetCredentialWithLink), j_email,
+      j_link);
+  env->DeleteLocalRef(j_email);
+  env->DeleteLocalRef(j_link);
+
+  if (!j_cred) {
+    std::string error_message;
+    AuthError error_code = CheckAndClearJniAuthExceptions(env, &error_message);
+    if (error_code == kAuthErrorUnimplemented || error_code == kAuthErrorNone) {
+      error_code = kAuthErrorInvalidActionCode;
+    }
+    if (error_message.empty()) {
+      error_message = "The email sign-in link is invalid.";
+    }
+    Credential cred;
+    cred.error_code_ = error_code;
+    cred.error_message_ = error_message;
+    return cred;
+  }
+
+  return Credential(CredentialLocalToGlobalRef(j_cred));
 }
 
 //

@@ -27,7 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (FIRAuthCredential *)credentialWithEmail:(NSString *)email link:(NSString *)link {
-  return [[FIRAuthCredential alloc] initWithProvider:@"link"];
+  return [[FIRAuthCredential alloc] initWithProvider:@"password"];
 }
 
 @end

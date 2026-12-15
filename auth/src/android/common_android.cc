@@ -104,6 +104,8 @@ static const ErrorCodeMapping kFirebaseAuthCodes[] = {
      kAuthErrorUnsupportedTenantOperation},
     {"ERROR_INVALID_TENANT_ID", kAuthErrorInvalidTenantId},
     {"ERROR_INVALID_DYNAMIC_LINK_DOMAIN", kAuthErrorInvalidLinkDomain},
+    {"ERROR_UNAUTHORIZED_DOMAIN", kAuthErrorUnauthorizedDomain},
+    {"ERROR_INVALID_HOSTING_LINK_DOMAIN", kAuthErrorInvalidLinkDomain},
     {"ERROR_TENANT_ID_MISMATCH", kAuthErrorTenantIdMismatch},
     {"ERROR_MISSING_CLIENT_IDENTIFIER", kAuthErrorMissingClientIdentifier},
     {"ERROR_ADMIN_RESTRICTED_OPERATION", kAuthErrorAdminRestrictedOperation},
@@ -403,9 +405,16 @@ AuthError ErrorCodeFromException(JNIEnv* env, jobject exception) {
           // When signing in with an invalid email, the error is a generic
           // message with a long json blob, with the error message contained
           // within, so we need to check for that case.
-          if (error_map->result_error == kAuthErrorFailure &&
-              error.find("EMAIL_NOT_FOUND") != -1) {
-            return kAuthErrorUserNotFound;
+          if (error_map->result_error == kAuthErrorFailure) {
+            if (error.find("EMAIL_NOT_FOUND") != std::string::npos) {
+              return kAuthErrorUserNotFound;
+            }
+            if (error.find("INVALID_CONTINUE_URI") != std::string::npos) {
+              return kAuthErrorInvalidContinueUri;
+            }
+            if (error.find("MISSING_IOS_BUNDLE_ID") != std::string::npos) {
+              return kAuthErrorMissingIosBundleId;
+            }
           }
           return error_map->result_error;
         }

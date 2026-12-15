@@ -615,6 +615,12 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth: Added passwordless email-link sign-in (`ActionCodeSettings`,
+      `Auth::SendSignInLinkToEmail()`, `Auth::IsSignInWithEmailLink()`,
+      `Auth::SignInWithEmailLink()`, and
+      `EmailAuthProvider::GetCredentialWithLink()`) across Android, iOS/tvOS,
+      and Desktop.
+      ([#40](https://github.com/firebase/firebase-cpp-sdk/issues/40))
     - General (Desktop): Added support for building on Linux for aarch64 and
       32-bit ARM, which previously stopped at "Unknown Linux architecture".
       ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
