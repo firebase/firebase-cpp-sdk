@@ -24,6 +24,7 @@
 #include "auth/src/common.h"
 #include "auth/src/data.h"
 #include "auth/src/desktop/auth_constants.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_response.h"
 #include "auth/src/desktop/rpcs/verify_assertion_response.h"
 #include "auth/src/include/firebase/auth.h"
 
@@ -79,6 +80,14 @@ inline AdditionalUserInfo GetAdditionalUserInfo(
   info.provider_id = response.provider_id();
   info.profile = detail::ParseUserProfile(response.raw_user_info());
   ParseFieldsFromRawUserInfo(&info);
+  return info;
+}
+
+template <>
+inline AdditionalUserInfo GetAdditionalUserInfo(
+    const SignInWithGameCenterResponse& /*response*/) {
+  AdditionalUserInfo info;
+  info.provider_id = kGameCenterAuthProviderId;
   return info;
 }
 

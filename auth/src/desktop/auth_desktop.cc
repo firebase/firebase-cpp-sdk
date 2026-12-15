@@ -43,6 +43,7 @@
 #include "auth/src/desktop/rpcs/get_account_info_response.h"
 #include "auth/src/desktop/rpcs/get_oob_confirmation_code_request.h"
 #include "auth/src/desktop/rpcs/get_oob_confirmation_code_response.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_response.h"
 #include "auth/src/desktop/rpcs/sign_up_new_user_request.h"
 #include "auth/src/desktop/rpcs/sign_up_new_user_response.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
@@ -78,6 +79,9 @@ Future<ResultT> DoSignInWithCredential(Promise<ResultT> promise,
   if (provider == kEmailPasswordAuthProviderId) {
     CallAsync(auth_data, promise, std::move(request),
               PerformSignInFlow<VerifyPasswordResponse>);
+  } else if (provider == kGameCenterAuthProviderId) {
+    CallAsync(auth_data, promise, std::move(request),
+              PerformSignInFlow<SignInWithGameCenterResponse>);
   } else {
     CallAsync(auth_data, promise, std::move(request),
               PerformSignInFlow<VerifyAssertionResponse>);

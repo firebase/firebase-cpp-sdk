@@ -22,6 +22,8 @@
 #include "auth/src/common.h"
 #include "auth/src/data.h"
 #include "auth/src/desktop/auth_providers/email_auth_credential.h"
+#include "auth/src/desktop/auth_providers/gamecenter_auth_credential.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
 
 namespace firebase {
@@ -40,9 +42,14 @@ namespace auth {
 std::unique_ptr<VerifyAssertionRequest> CreateVerifyAssertionRequest(
     const AuthData& auth_data, const void* raw_credential_impl);
 
-// Creates either a VerifyPasswordRequest (if it's email credential) or
-// a VerifyAssertionRequest (if it's one of OAuth providers), assuming that the
-// given void pointer refers to a CredentialImpl*.
+// Creates a SignInWithGameCenterRequest, assuming raw_credential_impl refers
+// to a CredentialImpl* containing a GameCenterAuthCredential.
+std::unique_ptr<SignInWithGameCenterRequest> CreateGameCenterRequest(
+    const AuthData& auth_data, const void* raw_credential_impl);
+
+// Creates a VerifyPasswordRequest (for email), a SignInWithGameCenterRequest
+// (for Game Center), or a VerifyAssertionRequest (for OAuth providers),
+// assuming that the given void pointer refers to a CredentialImpl*.
 std::unique_ptr<rest::Request> CreateRequestFromCredential(
     AuthData* const auth_data, const std::string& provider,
     const void* raw_credential);
@@ -54,6 +61,11 @@ std::unique_ptr<rest::Request> CreateRequestFromCredential(
 // correct object. The assumption is that it points to CredentialImpl which
 // contains a pointer to a EmailAuthCredential.
 const EmailAuthCredential* GetEmailCredential(const void* raw_credential_impl);
+
+// Extracts a GameCenterAuthCredential* from raw_credential_impl (which must
+// point to a CredentialImpl* containing a GameCenterAuthCredential).
+const GameCenterAuthCredential* GetGameCenterCredential(
+    const void* raw_credential_impl);
 
 }  // namespace auth
 }  // namespace firebase

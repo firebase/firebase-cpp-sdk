@@ -18,14 +18,10 @@
 
 #include <string>
 
-#include "app/src/util.h"
+#include "app/src/no_destructor.h"
 
 namespace firebase {
 namespace auth {
-
-namespace {
-static const char kCredentialFutureIdentifier[17] = "Auth-Credentials";
-}
 
 const char* const EmailAuthProvider::kProviderId = "password";
 const char* const FacebookAuthProvider::kProviderId = "facebook.com";
@@ -39,15 +35,16 @@ const char* const TwitterAuthProvider::kProviderId = "twitter.com";
 const char* const YahooAuthProvider::kProviderId = "yahoo.com";
 
 ReferenceCountedFutureImpl* GetCredentialFutureImpl() {
-  StaticFutureData* future_data = StaticFutureData::GetFutureDataForModule(
-      &kCredentialFutureIdentifier, kNumCredentialFunctions);
-  if (future_data == nullptr) return nullptr;
-
-  return future_data->api();
+  static NoDestructor<ReferenceCountedFutureImpl> future_impl(
+      kNumCredentialFunctions);
+  return future_impl.get();
 }
 
 void CleanupCredentialFutureImpl() {
-  StaticFutureData::CleanupFutureDataForModule(&kCredentialFutureIdentifier);
+  ReferenceCountedFutureImpl* future_impl = GetCredentialFutureImpl();
+  for (int i = 0; i < kNumCredentialFunctions; ++i) {
+    future_impl->InvalidateLastResult(i);
+  }
 }
 
 void ClearUserInfos(AuthData* auth_data) {

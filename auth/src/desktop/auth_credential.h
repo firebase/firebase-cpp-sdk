@@ -20,6 +20,8 @@
 namespace firebase {
 namespace auth {
 
+class GameCenterAuthCredential;
+
 // Represents a credential that the Firebase Authentication server can use to
 // authenticate a user.
 class AuthCredential {
@@ -28,6 +30,13 @@ class AuthCredential {
 
   // Returns the unique string identifier of the provider for the credential.
   virtual std::string GetProvider() const = 0;
+
+  // Zero-RTTI checked downcast accessor for GameCenterAuthCredential so a
+  // spoofed OAuthCredential with provider "gc.apple.com" is never
+  // type-confused.
+  virtual const GameCenterAuthCredential* AsGameCenterCredential() const {
+    return nullptr;
+  }
 
  protected:
   // This is an abstract class. Concrete instances should be created via factory

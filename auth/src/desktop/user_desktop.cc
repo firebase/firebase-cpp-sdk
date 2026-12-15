@@ -41,6 +41,8 @@
 #include "auth/src/desktop/rpcs/secure_token_response.h"
 #include "auth/src/desktop/rpcs/set_account_info_request.h"
 #include "auth/src/desktop/rpcs/set_account_info_response.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_request.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_response.h"
 #include "auth/src/desktop/rpcs/sign_up_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_response.h"
@@ -355,6 +357,29 @@ Future<ResultT> DoLinkCredential(Promise<ResultT> promise,
   if (provider == kEmailPasswordAuthProviderId) {
     return DoLinkWithEmailAndPassword(auth_data, promise, raw_credential);
   }
+  if (provider == kGameCenterAuthProviderId) {
+    return CallAsyncWithFreshToken(
+        auth_data, promise, CreateGameCenterRequest(*auth_data, raw_credential),
+        [](AuthDataHandle<ResultT, SignInWithGameCenterRequest>* const handle) {
+          FIREBASE_ASSERT_RETURN_VOID(handle && handle->request);
+
+          const auto response =
+              GetResponse<SignInWithGameCenterResponse>(*handle->request);
+          const AuthenticationResult authentication_result =
+              CompleteSignInFlow(handle->auth_data, response);
+
+          if (authentication_result.IsValid()) {
+            const AuthResult auth_result =
+                authentication_result.SetAsCurrentUser(handle->auth_data);
+            TriggerSaveUserFlow(handle->auth_data);
+            CompletePromise(&handle->promise, auth_result);
+          } else {
+            SignOutIfUserNoLongerValid(handle->auth_data->auth,
+                                       authentication_result.error());
+            FailPromise(&handle->promise, authentication_result.error());
+          }
+        });
+  }
 
   // The difference with sign in is that verifyAssertion is called with an ID
   // token.
@@ -439,6 +464,9 @@ Future<ResultT> DoReauthenticate(Promise<ResultT> promise,
   if (provider == kEmailPasswordAuthProviderId) {
     CallAsync(auth_data, promise, std::move(request),
               PerformReauthFlow<VerifyPasswordResponse>);
+  } else if (provider == kGameCenterAuthProviderId) {
+    CallAsync(auth_data, promise, std::move(request),
+              PerformReauthFlow<SignInWithGameCenterResponse>);
   } else {
     CallAsync(auth_data, promise, std::move(request),
               PerformReauthFlow<VerifyAssertionResponse>);
@@ -640,6 +668,28 @@ Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
 
 Future<void> UserDataPersist::DeleteUserData(AuthData* auth_data) {
   return user_secure_manager_->DeleteUserData(auth_data->app->name());
+}
+
+// static
+void UserDataPersist::SetUserSecureManagerForTesting(
+    Auth* auth, std::unique_ptr<firebase::app::secure::UserSecureInternal>
+                    user_secure_internal) {
+  FIREBASE_ASSERT_RETURN_VOID(auth && auth->auth_data_ &&
+                              auth->auth_data_->auth_impl &&
+                              user_secure_internal);
+  (void)auth->current_user();
+  auto* auth_impl = static_cast<AuthImpl*>(auth->auth_data_->auth_impl);
+  if (auth_impl->user_data_persist) {
+    auth->RemoveAuthStateListener(auth_impl->user_data_persist.get());
+    // Reset the previous UserDataPersist before constructing the replacement
+    // UserSecureManager so UserSecureManager::DestroyScheduler() drains and
+    // joins in-flight scheduler callbacks before destroying its future_api_.
+    auth_impl->user_data_persist.reset();
+  }
+  auth_impl->user_data_persist = std::make_unique<UserDataPersist>(
+      std::make_unique<firebase::app::secure::UserSecureManager>(
+          std::move(user_secure_internal)));
+  auth->AddAuthStateListener(auth_impl->user_data_persist.get());
 }
 
 User::User(const User& user) { auth_data_ = user.auth_data_; }

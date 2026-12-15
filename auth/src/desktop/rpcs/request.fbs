@@ -59,6 +59,13 @@ table Request {
   nonce:string;
 
   newEmail:string;
+
+  teamPlayerId:string;
+  gamePlayerId:string;
+  publicKeyUrl:string;
+  signature:string;
+  salt:string;
+  timestamp:ulong;
 }
 
 root_type Request;

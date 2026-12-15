@@ -68,10 +68,12 @@ void NotifyIdTokenListeners(AuthData* auth_data);
 // Synchronize the current user.
 void UpdateCurrentUser(AuthData* auth_data);
 
-// Get a FutureImpl to use for Credential methods that return Futures.
+// Get the process-lifetime FutureImpl used for static Credential methods that
+// return Futures. Never returns nullptr and is never destroyed.
 ReferenceCountedFutureImpl* GetCredentialFutureImpl();
 
-// Cleanup the static CredentialFutureImpl that may have been generated.
+// Invalidate cached LastResult futures held by the static CredentialFutureImpl
+// without destroying the backing ReferenceCountedFutureImpl.
 void CleanupCredentialFutureImpl();
 
 }  // namespace auth

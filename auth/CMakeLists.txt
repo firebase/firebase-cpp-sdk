@@ -128,6 +128,7 @@ set(desktop_SRCS
     src/desktop/rpcs/reset_password_request.cc
     src/desktop/rpcs/secure_token_request.cc
     src/desktop/rpcs/set_account_info_request.cc
+    src/desktop/rpcs/sign_in_with_game_center_request.cc
     src/desktop/rpcs/sign_up_request.cc
     src/desktop/rpcs/sign_up_new_user_request.cc
     src/desktop/rpcs/verify_assertion_request.cc
@@ -143,6 +144,10 @@ elseif(IOS)
 else()
   set(auth_platform_SRCS
       "${desktop_SRCS}")
+  if(APPLE)
+    list(APPEND auth_platform_SRCS
+        src/desktop/auth_providers/gamecenter_auth_provider_macos.mm)
+  endif()
 endif()
 
 if(ANDROID OR IOS)
@@ -207,6 +212,12 @@ elseif(IOS)
       FRAMEWORK TRUE
     )
   endif()
+elseif(APPLE)
+  # GameCenterAuthProvider on macOS uses Foundation (NSClassFromString,
+  # NSBundle, NSData, NSString) and resolves GKLocalPlayer dynamically.
+  # Do NOT link -framework GameKit here.
+  target_link_libraries(firebase_auth
+                        PUBLIC "-framework Foundation")
 endif()
 
 if(FIREBASE_CPP_BUILD_TESTS)

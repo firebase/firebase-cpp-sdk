@@ -114,6 +114,10 @@ class UserDataPersist : public firebase::auth::AuthStateListener {
   Future<std::string> LoadUserData(AuthData* auth_data);
   Future<void> DeleteUserData(AuthData* auth_data);
 
+  static void SetUserSecureManagerForTesting(
+      Auth* auth, std::unique_ptr<firebase::app::secure::UserSecureInternal>
+                      user_secure_internal);
+
  private:
   std::unique_ptr<firebase::app::secure::UserSecureManager>
       user_secure_manager_;

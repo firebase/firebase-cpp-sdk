@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (macOS): Added `GameCenterAuthProvider` support on macOS, enabling
+      sign-in, account linking, reauthentication, and unlinking with Apple
+      Game Center without adding a link-time `GameKit` dependency.
+      ([#627](https://github.com/firebase/firebase-cpp-sdk/issues/627))
     - General (Desktop): Added support for building on Linux for aarch64 and
       32-bit ARM, which previously stopped at "Unknown Linux architecture".
       ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))

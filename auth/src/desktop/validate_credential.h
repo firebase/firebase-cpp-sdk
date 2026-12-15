@@ -20,6 +20,7 @@
 
 #include "auth/src/desktop/auth_constants.h"
 #include "auth/src/desktop/auth_providers/email_auth_credential.h"
+#include "auth/src/desktop/auth_providers/gamecenter_auth_credential.h"
 #include "auth/src/desktop/credential_util.h"
 #include "auth/src/desktop/promise.h"
 
@@ -96,6 +97,13 @@ inline bool ValidateCredential(Promise<FutureResultT>* const promise,
     return ValidateEmailAndPassword(promise,
                                     email_credential->GetEmail().c_str(),
                                     email_credential->GetPassword().c_str());
+  } else if (provider == kGameCenterAuthProviderId) {
+    const GameCenterAuthCredential* gc_credential =
+        GetGameCenterCredential(raw_credential);
+    if (!gc_credential || !gc_credential->IsValid()) {
+      FailPromise(promise, kAuthErrorInvalidCredential);
+      return false;
+    }
   } else if (provider == kPhoneAuthProdiverId) {
     // TODO(varconst): for now phone auth is not supported on desktop.
     promise->Fail(kAuthErrorApiNotAvailable,

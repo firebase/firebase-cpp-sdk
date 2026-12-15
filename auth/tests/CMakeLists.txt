@@ -263,6 +263,29 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_auth_sign_in_with_game_center_test
+  SOURCES
+    desktop/rpcs/sign_in_with_game_center_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_auth
+    firebase_rest_lib
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
+  firebase_auth_gamecenter_flow_test
+  SOURCES
+    desktop/gamecenter_flow_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_auth
+    firebase_auth_desktop_test_util
+    firebase_rest_lib
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
   firebase_auth_sign_up_new_user_test
   SOURCES
     desktop/rpcs/sign_up_new_user_test.cc

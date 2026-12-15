@@ -1039,9 +1039,9 @@ TEST_F(FirebaseAuthTest, TestSignInWithBadCredentials) {
   DeleteUser();
 }
 
-#if TARGET_OS_IPHONE
+#if TARGET_OS_IPHONE || FIREBASE_PLATFORM_OSX
 TEST_F(FirebaseAuthTest, TestGameCenterSignIn) {
-  // Test Game Center sign-in on iPhone only.
+  // Test Game Center sign-in on iOS and macOS.
   if (!firebase::auth::GameCenterAuthProvider::IsPlayerAuthenticated()) {
     LogInfo("Not signed into Game Center, skipping test.");
     GTEST_SKIP();
@@ -1060,7 +1060,7 @@ TEST_F(FirebaseAuthTest, TestGameCenterSignIn) {
   }
   DeleteUser();
 }
-#endif  // TARGET_OS_IPHONE
+#endif  // TARGET_OS_IPHONE || FIREBASE_PLATFORM_OSX
 
 TEST_F(FirebaseAuthTest, TestSendPasswordResetEmail) {
   // Test Auth::SendPasswordResetEmail().

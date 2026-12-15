@@ -27,6 +27,7 @@
 #include "auth/src/desktop/rpcs/reset_password_request.h"
 #include "auth/src/desktop/rpcs/secure_token_request.h"
 #include "auth/src/desktop/rpcs/set_account_info_request.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_request.h"
 #include "auth/src/desktop/rpcs/sign_up_new_user_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
 #include "auth/src/desktop/rpcs/verify_custom_token_request.h"
@@ -183,6 +184,28 @@ TEST_F(AuthRequestHeartbeatTest, TestSetInfoUnlinkProviderRequestHasHeartbeat) {
   EXPECT_NE("", request->options().header[app_common::kApiClientHeader]);
   EXPECT_EQ("com.google.firebase.testing",
             request->options().header[app_common::kXFirebaseGmpIdHeader]);
+}
+#endif  // FIREBASE_PLATFORM_DESKTOP
+
+#if FIREBASE_PLATFORM_DESKTOP
+TEST_F(AuthRequestHeartbeatTest, TestSignInWithGameCenterRequestHasHeartbeat) {
+  GameCenterAssertion assertion;
+  assertion.team_player_id = "T:1234567890";
+  assertion.game_player_id = "G:9876543210";
+  assertion.public_key_url =
+      "https://static.gc.apple.com/public-key/gc-prod-11.cer";
+  assertion.signature = "c2lnbmF0dXJl";
+  assertion.salt = "c2FsdA";
+  assertion.timestamp = 1735689600123ULL;
+  assertion.display_name = "PlayerOne";
+  assertion.bundle_id = "com.example.game";
+
+  SignInWithGameCenterRequest request(*app_, "APIKEY", assertion);
+
+  // The request headers should include both heartbeat payload and GMP App ID.
+  EXPECT_NE("", request.options().header[app_common::kApiClientHeader]);
+  EXPECT_EQ("com.google.firebase.testing",
+            request.options().header[app_common::kXFirebaseGmpIdHeader]);
 }
 #endif  // FIREBASE_PLATFORM_DESKTOP
 

@@ -17,9 +17,11 @@
 #include <cassert>
 
 #include "app/src/assert.h"
+#include "auth/src/desktop/auth_constants.h"
 #include "auth/src/desktop/auth_util.h"
 #include "auth/src/desktop/credential_impl.h"
 #include "auth/src/desktop/identity_provider_credential.h"
+#include "auth/src/desktop/rpcs/sign_in_with_game_center_request.h"
 #include "auth/src/desktop/rpcs/verify_assertion_request.h"
 #include "auth/src/desktop/rpcs/verify_password_request.h"
 
@@ -34,6 +36,16 @@ std::unique_ptr<VerifyAssertionRequest> CreateVerifyAssertionRequest(
       credential_impl->auth_credential.get());
   return idp_credential->CreateVerifyAssertionRequest(*auth_data.app,
                                                       GetApiKey(auth_data));
+}
+
+std::unique_ptr<SignInWithGameCenterRequest> CreateGameCenterRequest(
+    const AuthData& auth_data, const void* const raw_credential_impl) {
+  const GameCenterAuthCredential* gc_credential =
+      GetGameCenterCredential(raw_credential_impl);
+  FIREBASE_ASSERT_RETURN(nullptr, gc_credential && auth_data.app);
+
+  return std::make_unique<SignInWithGameCenterRequest>(
+      *auth_data.app, GetApiKey(auth_data), gc_credential->assertion());
 }
 
 std::unique_ptr<rest::Request> CreateRequestFromCredential(
@@ -51,6 +63,8 @@ std::unique_ptr<rest::Request> CreateRequestFromCredential(
         new VerifyPasswordRequest(*auth_data->app, GetApiKey(*auth_data),
                                   email_credential->GetEmail().c_str(),
                                   email_credential->GetPassword().c_str()));
+  } else if (provider == kGameCenterAuthProviderId) {
+    return CreateGameCenterRequest(*auth_data, raw_credential);
   }
 
   return CreateVerifyAssertionRequest(*auth_data, raw_credential);
@@ -64,6 +78,17 @@ const EmailAuthCredential* GetEmailCredential(
       static_cast<const CredentialImpl*>(raw_credential_impl);
   return static_cast<const EmailAuthCredential*>(
       credential_impl->auth_credential.get());
+}
+
+const GameCenterAuthCredential* GetGameCenterCredential(
+    const void* const raw_credential_impl) {
+  FIREBASE_ASSERT_RETURN(nullptr, raw_credential_impl);
+
+  const auto* credential_impl =
+      static_cast<const CredentialImpl*>(raw_credential_impl);
+  return credential_impl && credential_impl->auth_credential
+             ? credential_impl->auth_credential->AsGameCenterCredential()
+             : nullptr;
 }
 
 }  // namespace auth

@@ -90,6 +90,10 @@ table Response {
   needConfirmation: bool;
 
   error:Error;
+
+  playerId:string;
+  teamPlayerId:string;
+  gamePlayerId:string;
 }
 
 root_type Response;

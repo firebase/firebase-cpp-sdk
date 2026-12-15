@@ -77,6 +77,10 @@ static const BackendErrorToCode kBackendErrorsToErrorCodeMap[] = {
      kAuthErrorMaximumSecondFactorCountExceeded},
     {"UNSUPPORTED_FIRST_FACTOR", kAuthErrorUnsupportedFirstFactor},
     {"EMAIL_CHANGE_NEEDS_VERIFICATION", kAuthErrorEmailChangeNeedsVerification},
+    {"MISSING_IOS_BUNDLE_ID", kAuthErrorMissingIosBundleId},
+    {"PROVIDER_ALREADY_LINKED", kAuthErrorProviderAlreadyLinked},
+    {"REJECTED_CREDENTIAL", kAuthErrorRejectedCredential},
+    {"UNSUPPORTED_TENANT_OPERATION", kAuthErrorUnsupportedTenantOperation},
 };
 
 static const struct ErrorCodeToDescription {
@@ -207,7 +211,14 @@ static const struct ErrorCodeToDescription {
      "Enrolling a second factor or signing in with a multi-factor account "
      "requires sign-in with a supported first factor."},
     {kAuthErrorEmailChangeNeedsVerification,
-     "Multi-factor users must always have a verified email."}};
+     "Multi-factor users must always have a verified email."},
+    {kAuthErrorMissingIosBundleId,
+     "The Apple bundle ID is missing from the request. Ensure your app bundle "
+     "defines CFBundleIdentifier and is registered in the Firebase Console."},
+    {kAuthErrorRejectedCredential,
+     "The request contains malformed or mismatched credentials."},
+    {kAuthErrorUnsupportedTenantOperation,
+     "This operation is not supported in a multi-tenant context."}};
 
 }  // namespace
 
@@ -252,7 +263,6 @@ AuthError GetAuthErrorCode(const std::string& error,
 
   // Never returned from the backend (SDK must check for these):
   // kAuthErrorUserMismatch
-  // kAuthErrorProviderAlreadyLinked
   // kAuthErrorAccountExistsWithDifferentCredentials
 
   return kAuthErrorFailure;
