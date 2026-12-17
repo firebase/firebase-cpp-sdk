@@ -317,7 +317,6 @@ else()
   set(ABSEIL_CPP_ROOT ${CMAKE_CURRENT_LIST_DIR}/external/abseil-cpp/src/abseil-cpp)
 
   # Build a desktop application.
-  add_definitions(-D_GLIBCXX_USE_CXX11_ABI=0)
 
   # Prevent overriding the parent project's compiler/linker
   # settings on Windows
