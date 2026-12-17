@@ -507,6 +507,20 @@ TEST_F(FirebaseRemoteConfigTest, TestFetchSecondsParameter) {
   FLAKY_TEST_SECTION_END();
 }
 
+TEST_F(FirebaseRemoteConfigTest, TestEnsureInitialized) {
+  ASSERT_NE(rc_, nullptr);
+
+  Future<firebase::remote_config::ConfigInfo> future = rc_->EnsureInitialized();
+  EXPECT_TRUE(WaitForCompletion(future, "EnsureInitialized"));
+  EXPECT_EQ(rc_->EnsureInitializedLastResult().error(), 0);
+  ASSERT_NE(future.result(), nullptr);
+
+  const firebase::remote_config::ConfigInfo& info = *future.result();
+  const firebase::remote_config::ConfigInfo current_info = rc_->GetInfo();
+  EXPECT_EQ(info.fetch_time, current_info.fetch_time);
+  EXPECT_EQ(info.throttled_end_time, current_info.throttled_end_time);
+}
+
 TEST_F(FirebaseRemoteConfigTest, TestSetCustomSignals) {
   ASSERT_NE(rc_, nullptr);
 

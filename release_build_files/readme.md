@@ -84,7 +84,7 @@ distributed as part of the core Firebase
 
 Feature                    | Required Libraries and Gradle Packages
 -------------------------- | --------------------------------------
-All Firebase SDKs          | platform(com.google.firebase:firebase-bom:35.2.0)
+All Firebase SDKs          | platform(com.google.firebase:firebase-bom:35.3.0)
 |                          | (Android Bill of Materials)
 Firebase Analytics         | libfirebase_analytics.a
 |                          | libfirebase_app.a
@@ -219,45 +219,45 @@ Feature                    | Required Frameworks and Cocoapods
 -------------------------- | ---------------------------------------
 Firebase Analytics         | firebase_analytics.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Analytics (13.2.0)
+|                          | Firebase/Analytics (13.3.0)
 Firebase App Check         | firebase_app_check.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/AppCheck (13.2.0)
+|                          | Firebase/AppCheck (13.3.0)
 Firebase Authentication    | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Auth (13.3.0)
 Cloud Firestore            | firebase_firestore.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Firestore (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Firestore (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Functions         | firebase_functions.xcframework
 |                          | firebase_auth.xcframework (optional)
 |                          | firebase.xcframework
-|                          | Firebase/Functions (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Functions (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Installations     | firebase_installations.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Installations (13.2.0)
+|                          | Firebase/Installations (13.3.0)
 Firebase Cloud Messaging   | firebase_messaging.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Messaging (13.2.0)
+|                          | Firebase/Messaging (13.3.0)
 Firebase Realtime Database | firebase_database.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Database (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Database (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Remote Config     | firebase_remote_config.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/RemoteConfig (13.2.0)
+|                          | Firebase/RemoteConfig (13.3.0)
 Firebase Storage           | firebase_storage.xcframework
 |                          | firebase_auth.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/Storage (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Storage (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 User Messaging Platform    | firebase_ump.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/CoreOnly (13.2.0)
+|                          | Firebase/CoreOnly (13.3.0)
 |                          | GoogleUserMessagingPlatform (3.1.0)
 
 Important: Each version of the Firebase C++ SDK supports a specific version of
@@ -278,45 +278,45 @@ Feature                    | Required Libraries and Cocoapods
 -------------------------- | -----------------------------------------
 Firebase Analytics         | libfirebase_analytics.a
 |                          | libfirebase_app.a
-|                          | Firebase/Analytics (13.2.0)
+|                          | Firebase/Analytics (13.3.0)
 Firebase App Check         | firebase_app_check.xcframework
 |                          | firebase.xcframework
-|                          | Firebase/AppCheck (13.2.0)
+|                          | Firebase/AppCheck (13.3.0)
 Firebase Authentication    | libfirebase_auth.a
 |                          | libfirebase_app.a
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Auth (13.3.0)
 Cloud Firestore            | libfirebase_firestore.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Firestore (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Firestore (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Functions         | libfirebase_functions.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a (optional)
-|                          | Firebase/Functions (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Functions (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Installations     | libfirebase_installations.a
 |                          | libfirebase_app.a
-|                          | Firebase/Installations (13.2.0)
+|                          | Firebase/Installations (13.3.0)
 Firebase Cloud Messaging   | libfirebase_messaging.a
 |                          | libfirebase_app.a
-|                          | Firebase/Messaging (13.2.0)
+|                          | Firebase/Messaging (13.3.0)
 Firebase Realtime Database | libfirebase_database.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Database (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Database (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 Firebase Remote Config     | libfirebase_remote_config.a
 |                          | libfirebase_app.a
-|                          | Firebase/RemoteConfig (13.2.0)
+|                          | Firebase/RemoteConfig (13.3.0)
 Firebase Storage           | libfirebase_storage.a
 |                          | libfirebase_app.a
 |                          | libfirebase_auth.a
-|                          | Firebase/Storage (13.2.0)
-|                          | Firebase/Auth (13.2.0)
+|                          | Firebase/Storage (13.3.0)
+|                          | Firebase/Auth (13.3.0)
 User Messaging Platform    | libfirebase_ump.a
 |                          | libfirebase_app.a
-|                          | Firebase/CoreOnly (13.2.0)
+|                          | Firebase/CoreOnly (13.3.0)
 |                          | GoogleUserMessagingPlatform (3.1.0)
 
 Important: Each version of the Firebase C++ SDK supports a specific version of
@@ -613,8 +613,29 @@ workflow use only during the development of your app, not for publicly shipping
 code.
 
 ## Release Notes
-### Upcoming
+### 14.3.0
 - Changes
+    - General (Android): Update to Firebase Android BoM version 35.3.0.
+    - General (iOS): Update to Firebase CocoaPods version 13.3.0.
+    - Auth (Desktop): Fixed a deadlock when `Auth::SignOut()` (or other auth
+      state notifications) runs concurrently with another thread calling
+      `Auth::current_user()`, such as Firestore token requests.
+    - General: Fixed a crash at process exit when an `App` or Firebase product
+      instance (`Analytics`, `AppCheck`, `Auth`, `Database`, `Functions`,
+      `Installations`, `Messaging`, `RemoteConfig`, `Storage`, or `UMP`) is
+      owned by a static object (for example a static `std::unique_ptr`) and
+      destroyed after the SDK's own globals. An `AppCheck` instance must still
+      not be deleted after its `App`.
+      ([#110](https://github.com/firebase/firebase-cpp-sdk/issues/110))
+    - App Check (iOS): Fixed `AppCheck` always binding to the default `FIRApp`
+      (which crashed when creating a named `App` without a default app
+      configured) and scoped token-change notifications to each `App`'s
+      `FIRAppCheck` instance.
+    - Remote Config: Fixed `ConfigInfo::throttled_end_time` being left
+      uninitialized in `RemoteConfig::EnsureInitialized()` on Android, added
+      default member initializers to `ConfigInfo`, captured throttle end times
+      from Android `FetchAndActivate()`, and clamped negative/out-of-range
+      timestamps across Android, iOS, and Desktop.
     - Database (Desktop): Added exponential backoff to Realtime Database
       reconnection attempts to prevent tight reconnect loops.
     - General (Desktop): Fixed Auth and App Check staying registered with their
@@ -634,6 +655,13 @@ code.
       never passed to a storage operation.
     - App Check (Desktop): Fixed requests from any `App` other than the first
       one created being sent without an App Check token.
+    - Installations: Fixed a crash when an `Installations` object is used
+      after its `App` has been destroyed. Its methods now return an invalid
+      `Future` in that state, and `Installations::GetInstance()` on a newly
+      created `App` returns a new instance instead of the stale one.
+    - General (Desktop): Added support for building on Linux for aarch64 and
+      32-bit ARM, which previously stopped at "Unknown Linux architecture".
+      ([#1926](https://github.com/firebase/firebase-cpp-sdk/issues/1926))
 
 ### 14.2.0
 - Changes

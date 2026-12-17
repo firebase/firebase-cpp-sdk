@@ -16,12 +16,11 @@ if [[ -z $(which python3) ]]; then
     echo "Error, python3 is not installed or is not in the PATH."
     exit 1
 else
-    updated_pip=0
     if ! $(echo "import absl"$'\n'"import google.protobuf" | python3 - 2> /dev/null); then
 	echo "Installing python packages."
+	script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 	set -x
-	sudo python3 -m pip install --upgrade pip
-	pip3 install absl-py protobuf
+	python3 -m pip install --require-hashes -r "${script_dir}/requirements.txt"
 	set +x
     fi
 fi

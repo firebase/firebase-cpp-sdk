@@ -80,14 +80,14 @@ void DatabaseReference::SwitchCleanupRegistrationBackToQuery() {
 
 DatabaseReference::DatabaseReference(DatabaseReferenceInternal* internal)
     : Query(internal), internal_(internal) {
-  MutexLock lock(internal::g_database_reference_constructor_mutex);
+  MutexLock lock(internal::DatabaseReferenceConstructorMutex());
 
   SwitchCleanupRegistrationToDatabaseReference();
 }
 
 DatabaseReference::DatabaseReference(const DatabaseReference& reference)
     : Query(), internal_(nullptr) {
-  MutexLock lock(internal::g_database_reference_constructor_mutex);
+  MutexLock lock(internal::DatabaseReferenceConstructorMutex());
 
   internal_ = reference.internal_
                   ? new DatabaseReferenceInternal(*reference.internal_)
@@ -98,7 +98,7 @@ DatabaseReference::DatabaseReference(const DatabaseReference& reference)
 
 DatabaseReference& DatabaseReference::operator=(
     const DatabaseReference& reference) {
-  MutexLock lock(internal::g_database_reference_constructor_mutex);
+  MutexLock lock(internal::DatabaseReferenceConstructorMutex());
 
   internal_ = reference.internal_
                   ? new DatabaseReferenceInternal(*reference.internal_)
@@ -109,10 +109,9 @@ DatabaseReference& DatabaseReference::operator=(
   return *this;
 }
 
-#if defined(FIREBASE_USE_MOVE_OPERATORS) || defined(DOXYGEN)
 DatabaseReference::DatabaseReference(DatabaseReference&& reference)
     : Query(), internal_(reference.internal_) {
-  MutexLock lock(internal::g_database_reference_constructor_mutex);
+  MutexLock lock(internal::DatabaseReferenceConstructorMutex());
 
   reference.internal_ = nullptr;
   Query::operator=(std::move(reference));
@@ -120,7 +119,7 @@ DatabaseReference::DatabaseReference(DatabaseReference&& reference)
 }
 
 DatabaseReference& DatabaseReference::operator=(DatabaseReference&& reference) {
-  MutexLock lock(internal::g_database_reference_constructor_mutex);
+  MutexLock lock(internal::DatabaseReferenceConstructorMutex());
 
   internal_ = reference.internal_;
   reference.internal_ = nullptr;
@@ -129,7 +128,6 @@ DatabaseReference& DatabaseReference::operator=(DatabaseReference&& reference) {
 
   return *this;
 }
-#endif  // defined(FIREBASE_USE_MOVE_OPERATORS) || defined(DOXYGEN)
 
 DatabaseReference::~DatabaseReference() {
   SwitchCleanupRegistrationBackToQuery();

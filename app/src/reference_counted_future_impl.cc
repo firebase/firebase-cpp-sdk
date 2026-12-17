@@ -20,12 +20,15 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "app/src/assert.h"
 #include "app/src/include/firebase/future.h"
 #include "app/src/include/firebase/internal/mutex.h"
 #include "app/src/intrusive_list.h"
 #include "app/src/log.h"
+#include "app/src/no_destructor.h"
 
 // Set this to 1 to enable verbose logging in this module.
 #if !defined(FIREBASE_FUTURE_TRACE_ENABLE)
@@ -47,9 +50,10 @@ static_assert(sizeof(FutureBase) == sizeof(Future<int>),
 typedef void DataDeleteFn(void* data_to_delete);
 typedef std::pair<FutureHandleId, FutureBackingData*> BackingPair;
 
-// NOLINTNEXTLINE
-const FutureHandle ReferenceCountedFutureImpl::kInvalidHandle(
-    kInvalidFutureHandle);
+const FutureHandle& ReferenceCountedFutureImpl::InvalidHandle() {
+  static const NoDestructor<FutureHandle> invalid_handle(kInvalidFutureHandle);
+  return *invalid_handle;
+}
 
 namespace {
 
@@ -74,7 +78,7 @@ class FutureProxyManager {
     MutexLock lock(mutex_);
     for (FutureHandle& h : clients_) {
       api_->ForceReleaseFuture(h);
-      h = ReferenceCountedFutureImpl::kInvalidHandle;
+      h = ReferenceCountedFutureImpl::InvalidHandle();
     }
     clients_.clear();
   }
@@ -110,7 +114,7 @@ class FutureProxyManager {
     MutexLock lock(mutex_);
     for (FutureHandle& h : clients_) {
       if (h == handle) {
-        h = ReferenceCountedFutureImpl::kInvalidHandle;
+        h = ReferenceCountedFutureImpl::InvalidHandle();
         // Release one reference. This can delete subject_, which in turn will
         // delete `this`, as the subject owns the proxy. This is expected and
         // fine; as long as we don't do anything after the ReleaseFuture call.
@@ -123,7 +127,7 @@ class FutureProxyManager {
   void CompleteClients(int error, const char* error_msg) {
     MutexLock lock(mutex_);
     for (const FutureHandle& h : clients_) {
-      if (h != ReferenceCountedFutureImpl::kInvalidHandle) {
+      if (h != ReferenceCountedFutureImpl::InvalidHandle()) {
         api_->Complete(h, error, error_msg);
       }
     }
@@ -635,8 +639,6 @@ void ReferenceCountedFutureImpl::RemoveCompletionCallback(
   }
 }
 
-#ifdef FIREBASE_USE_STD_FUNCTION
-
 static void CallStdFunction(const FutureBase& future, void* function_void) {
   if (function_void) {
     std::function<void(const FutureBase&)>* function =
@@ -699,8 +701,6 @@ ReferenceCountedFutureImpl::AddCompletionCallbackLambda(
         completion_callback_data->callback_user_data_delete_fn);
   }
 }
-
-#endif  // FIREBASE_USE_STD_FUNCTION
 
 bool ReferenceCountedFutureImpl::IsSafeToDelete() const {
   MutexLock lock(mutex_);
@@ -861,7 +861,6 @@ FutureHandle& FutureHandle::operator=(const FutureHandle& rhs) {
   return *this;
 }
 
-#if defined(FIREBASE_USE_MOVE_OPERATORS)
 FutureHandle::FutureHandle(FutureHandle&& rhs) noexcept {
   this->id_ = rhs.id_;
   this->api_ = rhs.api_;
@@ -890,7 +889,6 @@ FutureHandle& FutureHandle::operator=(FutureHandle&& rhs) noexcept {
   rhs.api_ = nullptr;
   return *this;
 }
-#endif  // defined(FIREBASE_USE_MOVE_OPERATORS)
 
 void FutureHandle::Detach() {
   if (api_ != nullptr) {

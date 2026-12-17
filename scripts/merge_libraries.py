@@ -17,6 +17,8 @@
 Optionally allows you to rename C and C++ symbols from certain libraries.
 """
 
+import concurrent.futures
+import contextlib
 import hashlib
 import os
 import fcntl
@@ -25,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from absl import app
 from absl import flags
 from absl import logging
@@ -103,6 +106,30 @@ flags.DEFINE_string("force_binutils_target", None, "Force all binutils calls to 
                     "use the given target, via the --target flag. If not set, "
                     "will autodetect target format. If you want to specify "
                     "different input and output formats, separate them with a comma.")
+flags.DEFINE_integer(
+    "jobs", 0,
+    "Number of object files to process (via objcopy) in parallel. "
+    "If 0, use the number of CPUs on this machine.")
+flags.DEFINE_bool(
+    "binutils_objcopy_is_llvm", None,
+    "Whether --binutils_objcopy_cmd is llvm-objcopy rather than GNU objcopy. "
+    "llvm-objcopy autodetects input formats and does not accept BFD target "
+    "names, so --force_binutils_target will not be applied to it. If not set, "
+    "this is autodetected from the objcopy command's filename.")
+flags.DEFINE_bool(
+    "filter_renames_per_archive", True,
+    "When renaming symbols in each input archive, only pass objcopy the "
+    "renames for symbols that actually appear in that archive (according to "
+    "nm). This greatly reduces the size of the symbol redefinition list, which "
+    "speeds up objcopy considerably.")
+flags.DEFINE_bool(
+    "log_timing", True,
+    "Log how long each phase of merging takes (at INFO level), to help find "
+    "bottlenecks.")
+flags.DEFINE_float(
+    "log_timing_archive_threshold", 10.0,
+    "With --log_timing, also log a line for each input archive that takes at "
+    "least this many seconds to extract and process.")
 
 # Never rename system namespaces by default when --auto_hide_cpp_namespaces is enabled.
 IMPLICIT_CPP_NAMESPACES_TO_IGNORE = {"std", "type_info",
@@ -231,20 +258,57 @@ def extract_archive(archive_file):
     run_command([FLAGS.binutils_ar_cmd, "x", archive_file], errors)
     return (file_list, errors)
   else:
-    # Duplicate filenames, so we must extract file by file and rename as we go.
-    file_counts = {}
-    output_file_list = []
+    # Duplicate filenames, so we can't extract everything at once (later
+    # copies would overwrite earlier ones). Instead, extract in rounds: in
+    # round N, extract the Nth copy of every filename that has at least N
+    # copies, then rename them to "N_filename" before the next round.
+    #
+    # Each "ar" invocation reads through the entire archive, so it's important
+    # to extract many files per invocation rather than one at a time; for
+    # large archives (e.g. a Windows Debug grpc.lib), extracting files
+    # individually took the better part of an hour.
+    file_counts = {}  # Preserves order of first appearance.
+    instance_numbers = []  # For each entry in file_list, which copy it is.
     for f in file_list:
-      file_counts[f] = file_counts[f] + 1 if f in file_counts else 1
+      file_counts[f] = file_counts.get(f, 0) + 1
+      instance_numbers.append(file_counts[f])
 
-      run_command(
-          [FLAGS.binutils_ar_cmd, "xN",
-           str(file_counts[f]), archive_file, f], errors)
-      new_f = os.path.join(
-          os.path.dirname(f), "%d_%s" % (file_counts[f], os.path.basename(f)))
-      os.rename(f, new_f)
-      output_file_list.append(new_f)
+    def renamed(f, n):
+      return os.path.join(os.path.dirname(f), "%d_%s" % (n, os.path.basename(f)))
+
+    for n in range(1, max(file_counts.values()) + 1):
+      names = [f for (f, count) in file_counts.items() if count >= n]
+      for chunk in _chunk_command_args(names):
+        run_command([FLAGS.binutils_ar_cmd, "xN", str(n), archive_file] + chunk,
+                    errors)
+      for f in names:
+        os.rename(f, renamed(f, n))
+    output_file_list = [renamed(f, n)
+                        for (f, n) in zip(file_list, instance_numbers)]
     return (output_file_list, errors)
+
+
+def _chunk_command_args(args, max_chars=32000):
+  """Split a list of command-line arguments into chunks of limited length.
+
+  Args:
+    args: List of arguments to split.
+    max_chars: Maximum total length of the arguments in each chunk.
+  Yields:
+    Lists of arguments, each with a total length of at most max_chars (or a
+    single argument, if that argument alone exceeds max_chars).
+  """
+  chunk = []
+  chunk_chars = 0
+  for arg in args:
+    if chunk and chunk_chars + len(arg) + 1 > max_chars:
+      yield chunk
+      chunk = []
+      chunk_chars = 0
+    chunk.append(arg)
+    chunk_chars += len(arg) + 1
+  if chunk:
+    yield chunk
 
 
 def list_objects_in_archive(archive_file):
@@ -290,6 +354,51 @@ def create_archive(output_archive_file, object_files, old_archive=None):
         errors)
 
 
+# Characters that replace_strings_in_archive patterns treat as wildcards.
+_NON_NAME_CHARS = re.compile(b"[^0-9a-zA-Z_]")
+
+
+def _build_trie_regex(patterns):
+  """Combine many patterns into one regex, factoring out common prefixes.
+
+  A plain alternation ("a|b|c|...") of hundreds of patterns makes the regex
+  engine try every alternative at every position. Sharing common prefixes in
+  a trie makes the combined regex fast enough to run over a large file.
+
+  Args:
+    patterns: List of bytes regexes, each consisting of literal [0-9a-zA-Z_]
+      characters and "." wildcards (as created for replace_strings_in_archive).
+  Returns:
+    Compiled regex that matches any of the patterns, preferring longer matches
+    when one pattern is a prefix of another.
+  """
+  trie = {}
+  for pattern in patterns:
+    node = trie
+    for i in range(len(pattern)):
+      node = node.setdefault(pattern[i:i + 1], {})
+    node[b""] = {}  # End of a pattern.
+
+  def build(node):
+    alternatives = [char + build(child)
+                    for (char, child) in sorted(node.items()) if char]
+    if not alternatives:
+      return b""
+    if len(alternatives) == 1:
+      joined = alternatives[0]
+    else:
+      joined = b"(?:" + b"|".join(alternatives) + b")"
+    if b"" in node:
+      # A pattern can also end here; make the rest optional (greedy, so the
+      # longer match is preferred).
+      if len(alternatives) == 1 and len(joined) > 1:
+        joined = b"(?:" + joined + b")"
+      return joined + b"?"
+    return joined
+
+  return re.compile(build(trie), re.DOTALL)
+
+
 def replace_strings_in_archive(archive_path, replacements):
   """Rename object files within a library archive.
 
@@ -312,7 +421,26 @@ def replace_strings_in_archive(archive_path, replacements):
       logging.error("Can't binary replace '%s' with '%s' (unequal length).",
                     match, replace)
       return None
-    file_bytes = re.sub(match, replace, file_bytes)
+  # Do all of the replacements in a single pass over the archive. (Running a
+  # separate re.sub() per replacement means re-scanning the whole archive once
+  # per object file, which took ~45 minutes for a Windows Debug grpc.lib.)
+  compiled = {match: re.compile(match, re.DOTALL) for match in replacements}
+
+  def replacement_for(m):
+    text = m.group(0)
+    # Each pattern is the original filename with its punctuation replaced by
+    # "." (match any character), so normally we can find which pattern
+    # matched by doing the same to the matched text.
+    key = _NON_NAME_CHARS.sub(b".", text)
+    if key in replacements:
+      return replacements[key]
+    for (match, regex) in compiled.items():
+      if regex.fullmatch(text):
+        return replacements[match]
+    return text
+
+  file_bytes = _build_trie_regex(list(replacements)).sub(replacement_for,
+                                                         file_bytes)
   named_tempfile = tempfile.NamedTemporaryFile(suffix=".a")
   _tempfiles.append(named_tempfile)  # Will be cleaned up on program exit.
   new_filename = os.path.abspath(named_tempfile.name)
@@ -323,6 +451,10 @@ def replace_strings_in_archive(archive_path, replacements):
 
 # Running C++ name demangler processes, in the order we will query them.
 _demanglers = []
+
+# Number of symbols that weren't already in the demangle cache, which means
+# they had to be sent through the demangler processes.
+_demangle_cache_misses = 0
 
 
 def init_demanglers():
@@ -359,6 +491,8 @@ def demangle_symbol(symbol):
   if FLAGS.platform == "windows":
     symbol = re.sub(r"^\$[^$]*\$", "", symbol)  # Filter out "$pdata$" etc.
   if symbol not in _cache["demangle"][FLAGS.platform]:
+    global _demangle_cache_misses
+    _demangle_cache_misses += 1
     _cache["demangle"][FLAGS.platform][symbol] = symbol  # Default: no change
     for demangler in _demanglers:
       demangled_symbol = demangler.demangle(symbol)
@@ -746,7 +880,20 @@ def move_object_file(src_obj_file, dest_obj_file, redefinition_file=None):
   output = run_binutils_command(
       [FLAGS.binutils_objcopy_cmd] +
       (["--strip-debug"] if FLAGS.strip_debug else []) +
-      (["--remove-section", ".pdata"] if FLAGS.platform == "windows" else []) +
+      # On Windows, remove .pdata (unwind info referencing renamed symbols;
+      # x64/ARM64 only) and clear IMAGE_SCN_LNK_INFO on .drectve (linker
+      # directives such as /INCLUDE: and /EXPORT: that embed pre-rename symbol
+      # names in plain text) via --set-section-flags instead of removing the
+      # section. Removing .drectve with llvm-objcopy deletes its COFF symbol
+      # table entries and renumbers subsequent symbols without updating the raw
+      # symbol table indices inside x86 .sxdata (SafeSEH) sections, causing MSVC
+      # link.exe to fail with LNK1279. Setting .drectve to
+      # contents,readonly,noload sets IMAGE_SCN_LNK_REMOVE and clears
+      # IMAGE_SCN_LNK_INFO (matching GNU objcopy's behavior) while leaving COFF
+      # symbol table indices intact.
+      (["--remove-section", ".pdata",
+        "--set-section-flags=.drectve=contents,readonly,noload"]
+       if FLAGS.platform == "windows" else []) +
       (["--redefine-syms=%s" % redefinition_file]
        if redefinition_file else []) +
       [src_obj_file, dest_obj_file], errors, True)
@@ -781,6 +928,12 @@ def run_binutils_command(cmdline, error_output=None, ignore_errors=False):
     A list of lines of text of the command's stdout.
   """
   global binutils_force_target_format
+  if cmdline[0] == FLAGS.binutils_objcopy_cmd and FLAGS.binutils_objcopy_is_llvm:
+    # llvm-objcopy autodetects the input format (including COFF bigobj) and
+    # writes the output in the same format. It doesn't understand GNU BFD
+    # target names such as "pe-x86-64", so never pass --target to it, and don't
+    # attempt the GNU-specific "ambiguous format" retry logic below.
+    return run_command(cmdline, error_output, ignore_errors)
   if binutils_force_target_format:
     # Once we've had to force the format once, assume all subsequent
     # files use the same format. Also we will need to explicitly specify this
@@ -921,6 +1074,44 @@ def init_cache():
     _cache.update({"symbols": {}, "demangle": {}})
   if FLAGS.platform not in _cache["demangle"]:
     _cache["demangle"][FLAGS.platform] = {}
+  # _cache["namespaces"] is indexed by a key describing the libraries scanned
+  # (see namespaces_cache_key), and holds the namespaces found to hide.
+  _cache.setdefault("namespaces", {})
+  # _cache["cpp_renames"] is indexed by a key describing the namespaces being
+  # hidden (see cpp_renames_cache_key), then by C++ symbol, and holds the
+  # renamed symbol.
+  _cache.setdefault("cpp_renames", {})
+
+
+def namespaces_cache_key(library_paths):
+  """Key for caching the results of add_automatic_namespaces.
+
+  Within a single run of package.sh, the symbols in each library file are
+  cached by path, so the same set of libraries always produces the same set of
+  namespaces.
+
+  Args:
+    library_paths: Paths of all of the libraries being scanned.
+  Returns:
+    Hashable key.
+  """
+  return (FLAGS.platform,
+          tuple(sorted(set(os.path.abspath(p) for p in library_paths))),
+          tuple(sorted(FLAGS.ignore_cpp_namespaces)),
+          tuple(sorted(FLAGS.hide_cpp_namespaces)))
+
+
+def cpp_renames_cache_key():
+  """Key for caching the results of rename_symbol for C++ symbols.
+
+  rename_symbol's result for a C++ symbol depends only on the symbol itself
+  and the settings below, so it can be shared between runs of this script.
+
+  Returns:
+    Hashable key.
+  """
+  return (FLAGS.platform, FLAGS.rename_string, FLAGS.strict_cpp,
+          tuple(sorted(FLAGS.hide_cpp_namespaces)))
 
 
 def shutdown_cache():
@@ -932,6 +1123,122 @@ def shutdown_cache():
       fcntl.lockf(handle, fcntl.LOCK_EX)  # For writing, need exclusive lock.
       pickle.dump(_cache, handle, protocol=pickle.HIGHEST_PROTOCOL)
       fcntl.lockf(handle, fcntl.LOCK_UN)
+
+
+def get_archive_symbols(archive_file):
+  """Get the symbols in an archive, using the cache if possible.
+
+  Args:
+    archive_file: Library archive file to read symbols from.
+  Returns:
+    Tuple of (defined_symbols, all_symbols), as per read_symbols_from_archive.
+  """
+  global _symbol_cache_misses
+  key = os.path.abspath(archive_file)
+  if key not in _cache["symbols"]:
+    _symbol_cache_misses += 1
+    _cache["symbols"][key] = read_symbols_from_archive(archive_file)
+  return _cache["symbols"][key]
+
+
+# Number of archives whose symbols weren't already in the cache.
+_symbol_cache_misses = 0
+
+
+class PhaseTimer(object):
+  """Measures and logs how long each phase of merging takes.
+
+  Every log line is tagged with the output library name, since package.sh runs
+  several instances of this script in parallel and their output interleaves.
+  """
+
+  def __init__(self, label, enabled):
+    self.label = label
+    self.enabled = enabled
+    self.start_time = time.monotonic()
+    self.totals = {}  # Phase name -> total seconds. Preserves insertion order.
+
+  def log(self, message, *args):
+    if self.enabled:
+      logging.info("[timing %s] " + message, self.label, *args)
+
+  @contextlib.contextmanager
+  def phase(self, name, log=True):
+    """Context manager that times a phase, adding it to the totals.
+
+    Args:
+      name: Name of the phase.
+      log: If True, log the time for this phase when it finishes. Set this to
+        False for phases that run many times; they are still included in the
+        summary.
+    """
+    start = time.monotonic()
+    try:
+      yield
+    finally:
+      elapsed = time.monotonic() - start
+      self.totals[name] = self.totals.get(name, 0.0) + elapsed
+      if log:
+        self.log("%s: %.1fs", name, elapsed)
+
+  def log_summary(self):
+    total = time.monotonic() - self.start_time
+    self.log("TOTAL %.1fs | %s", total, ", ".join(
+        "%s %.1fs" % (name, secs) for (name, secs) in self.totals.items()))
+
+
+def get_unique_object_filename(lib_name_hash, obj_file):
+  """Get a unique (and not too long) name for an object file in an archive.
+
+  Args:
+    lib_name_hash: Hash of the name of the archive containing the object file.
+    obj_file: Name of the object file within the archive.
+  Returns:
+    New object filename, of 255 characters or less.
+  """
+  new_obj_file = "%s_%s" % (lib_name_hash, obj_file)
+  if len(new_obj_file) > 255:
+    # Filename is above the limit, hash the first N characters to bring
+    # the length down to 255 or less.
+    # Hashes are 32 characters plus an underscore.
+    # If len = 256 hash the first 34 chars.
+    # If len = 257 hash the first 35 chars.
+    split = len(new_obj_file) - (255 - 32 - 1)
+    new_obj_file = "%s_%s" % (hashlib.md5(
+        new_obj_file[:split].encode(DEFAULT_ENCODING)).hexdigest(),
+                              new_obj_file[split:])
+  return new_obj_file
+
+
+def move_object_files(obj_file_moves, redefinition_file, jobs):
+  """Move (and rename symbols in) a list of object files, in parallel.
+
+  Each object file is processed by a separate objcopy process, so we use a
+  thread pool to keep several objcopy processes running at once.
+
+  Args:
+    obj_file_moves: List of (src_obj_file, dest_obj_file) tuples.
+    redefinition_file: Filename to use for redefining symbols, or None.
+    jobs: Maximum number of objcopy processes to run at once.
+  """
+  if not obj_file_moves:
+    return
+  # Process the first object file on its own. If binutils needs to autodetect
+  # the target format, run_binutils_command() will set the global
+  # binutils_force_target_format during this call, which all subsequent
+  # (parallel) calls will then use.
+  move_object_file(obj_file_moves[0][0], obj_file_moves[0][1],
+                   redefinition_file)
+  remaining = obj_file_moves[1:]
+  if jobs <= 1 or len(remaining) <= 1:
+    for (src, dest) in remaining:
+      move_object_file(src, dest, redefinition_file)
+    return
+  with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
+    futures = [executor.submit(move_object_file, src, dest, redefinition_file)
+               for (src, dest) in remaining]
+    for future in concurrent.futures.as_completed(futures):
+      future.result()  # Re-raise any exception from the worker thread.
 
 
 def main(argv):
@@ -960,29 +1267,37 @@ def main(argv):
     FLAGS.binutils_objcopy_cmd = add_abspath(FLAGS.binutils_objcopy_cmd)
     FLAGS.demangle_cmds = [add_abspath(c) for c in FLAGS.demangle_cmds]
     FLAGS.cache = (os.path.abspath(FLAGS.cache) if FLAGS.cache else None)
+    if FLAGS.binutils_objcopy_is_llvm is None:
+      FLAGS.binutils_objcopy_is_llvm = (
+          "llvm-objcopy" in os.path.basename(FLAGS.binutils_objcopy_cmd))
+    jobs = FLAGS.jobs if FLAGS.jobs > 0 else (os.cpu_count() or 1)
+    timer = PhaseTimer(os.path.basename(output_path), FLAGS.log_timing)
+    timer.log("Merging %d input libraries (%d scan libraries) with %d jobs",
+              len(input_paths), len(additional_input_paths), jobs)
 
-    init_cache()
+    with timer.phase("load cache"):
+      init_cache()
+    timer.log("Cache contains symbols for %d libraries and %d demangled "
+              "symbols", len(_cache["symbols"]),
+              len(_cache["demangle"][FLAGS.platform]))
 
     # Scan through subset of libs in FLAGS.hide_c_symbols to find C symbols to
     # rename.
     rename_symbols = {}
-    for libfile_and_regex in FLAGS.hide_c_symbols:
-      if ':' not in libfile_and_regex:
-        libfile_and_regex += ':.'
-      [libfile, regex] = libfile_and_regex.split(":", 1)
-      logging.debug("Scanning for C symbols in %s", libfile)
-      regex_compiled = re.compile(regex)
-      if os.path.abspath(libfile) in _cache["symbols"]:
-        (defined_symbols,
-         all_symbols) = _cache["symbols"][os.path.abspath(libfile)]
-      else:
-        (defined_symbols, all_symbols) = read_symbols_from_archive(libfile)
-        _cache["symbols"][os.path.abspath(libfile)] = (defined_symbols,
-                                                       all_symbols)
-      for symbol in defined_symbols:
-        # For C symbols, only use them if they are defined.
-        if (not is_cpp_symbol(symbol)) and regex_compiled.match(symbol):
-          rename_symbols.update(rename_symbol(symbol))
+    with timer.phase("scan C symbols"):
+      for libfile_and_regex in FLAGS.hide_c_symbols:
+        if ':' not in libfile_and_regex:
+          libfile_and_regex += ':.'
+        [libfile, regex] = libfile_and_regex.split(":", 1)
+        logging.debug("Scanning for C symbols in %s", libfile)
+        regex_compiled = re.compile(regex)
+        (defined_symbols, all_symbols) = get_archive_symbols(libfile)
+        for symbol in defined_symbols:
+          # For C symbols, only use them if they are defined.
+          if (not is_cpp_symbol(symbol)) and regex_compiled.match(symbol):
+            rename_symbols.update(rename_symbol(symbol))
+    timer.log("Found %d C symbols to rename in %d libraries",
+              len(rename_symbols), len(FLAGS.hide_c_symbols))
 
     os.chdir(working_root)
 
@@ -992,105 +1307,175 @@ def main(argv):
       # hide_cpp_namespaces.
       cpp_symbols = set()
       all_defined_symbols = set()
-      for input_path in input_paths + additional_input_paths:
-        logging.debug("Scanning for C++ symbols in %s", input_path[1])
-        if os.path.abspath(input_path[1]) in _cache["symbols"]:
-          (defined_symbols,
-           all_symbols) = _cache["symbols"][os.path.abspath(input_path[1])]
-        else:
-          (defined_symbols,
-           all_symbols) = read_symbols_from_archive(input_path[1])
-          _cache["symbols"][os.path.abspath(input_path[1])] = (defined_symbols,
-                                                               all_symbols)
-        cpp_symbols.update(all_symbols
-                           if FLAGS.rename_external_cpp_symbols
-                           else defined_symbols)
-        all_defined_symbols.update(defined_symbols)
+      with timer.phase("scan C++ symbols"):
+        for input_path in input_paths + additional_input_paths:
+          logging.debug("Scanning for C++ symbols in %s", input_path[1])
+          (defined_symbols, all_symbols) = get_archive_symbols(input_path[1])
+          cpp_symbols.update(all_symbols
+                             if FLAGS.rename_external_cpp_symbols
+                             else defined_symbols)
+          all_defined_symbols.update(defined_symbols)
+      timer.log("Scanned %d libraries (%d not cached): %d symbols, %d defined",
+                len(input_paths) + len(additional_input_paths),
+                _symbol_cache_misses, len(cpp_symbols),
+                len(all_defined_symbols))
 
       # If we are set to scan for namespaces, do that now.
       if FLAGS.auto_hide_cpp_namespaces:
-        add_automatic_namespaces(all_defined_symbols)
+        # Every product's merge (run by package.sh) scans the same set of
+        # libraries, so the namespaces found are the same each time. Compute
+        # them once and share them via the cache.
+        ns_key = namespaces_cache_key(
+            [p[1] for p in input_paths + additional_input_paths])
+        cached_namespaces = _cache["namespaces"].get(ns_key)
+        demangle_misses_before = _demangle_cache_misses
+        with timer.phase("find namespaces"):
+          if cached_namespaces is not None:
+            FLAGS.hide_cpp_namespaces = list(cached_namespaces)
+          else:
+            add_automatic_namespaces(all_defined_symbols)
+            _cache["namespaces"][ns_key] = list(FLAGS.hide_cpp_namespaces)
+        timer.log("Found %d namespaces to hide (%s, %d symbols demangled)",
+                  len(FLAGS.hide_cpp_namespaces),
+                  "cached" if cached_namespaces is not None else "not cached",
+                  _demangle_cache_misses - demangle_misses_before)
 
-      for symbol in cpp_symbols:
-        if is_cpp_symbol(symbol):
-          rename_symbols.update(rename_symbol(symbol))
+      # Likewise, renaming the C++ symbols is the same for every product,
+      # so cache the renamed symbols. Checking each symbol against every
+      # namespace is slow (minutes for a Windows Debug build).
+      cached_renames = _cache["cpp_renames"].setdefault(
+          cpp_renames_cache_key(), {})
+      demangle_misses_before = _demangle_cache_misses
+      num_cpp_symbols = 0
+      num_renames_cached = 0
+      with timer.phase("compute C++ renames"):
+        for symbol in cpp_symbols:
+          if is_cpp_symbol(symbol):
+            num_cpp_symbols += 1
+            new_symbol = cached_renames.get(symbol)
+            if new_symbol is not None:
+              num_renames_cached += 1
+              rename_symbols[symbol] = new_symbol
+            else:
+              new_renames = rename_symbol(symbol)
+              rename_symbols.update(new_renames)
+              if symbol in new_renames:
+                cached_renames[symbol] = new_renames[symbol]
+      timer.log("Checked %d C++ symbols against %d namespaces "
+                "(%d cached, %d symbols demangled); %d total symbols to "
+                "rename", num_cpp_symbols, len(FLAGS.hide_cpp_namespaces),
+                num_renames_cached,
+                _demangle_cache_misses - demangle_misses_before,
+                len(rename_symbols))
       shutdown_demanglers()
 
-    logging.debug("Creating symbol redefinition file for %d symbols",
-                  len(rename_symbols))
-    symbol_redefinition_file = create_symbol_redefinition_file(rename_symbols)
+    logging.debug("Found %d symbols to rename", len(rename_symbols))
+    if not FLAGS.filter_renames_per_archive:
+      # Use a single redefinition file for all input archives.
+      logging.debug("Creating symbol redefinition file for %d symbols",
+                    len(rename_symbols))
+      symbol_redefinition_file = create_symbol_redefinition_file(rename_symbols)
 
     # List of all object files, which will be renamed to have unique names.
     all_obj_files = []
+    total_renames_passed = 0
     for input_path in input_paths:
       logging.debug("Checking input archive %s", input_path[1])
+      archive_start = time.monotonic()
+      archive_name = os.path.basename(input_path[0])
+      if FLAGS.filter_renames_per_archive:
+        # objcopy's cost scales with the number of symbol redefinitions it is
+        # given, and the full list of renames (from all input libraries, scan
+        # libraries, and hidden libraries) is often far larger than what any
+        # single archive uses. Only pass along the renames for symbols that
+        # actually appear in this archive.
+        with timer.phase("filter renames", log=False):
+          (_, archive_symbols) = get_archive_symbols(input_path[1])
+          archive_renames = {old: rename_symbols[old] for old in archive_symbols
+                             if old in rename_symbols}
+          logging.debug(
+              "Creating symbol redefinition file for %d of %d symbols",
+              len(archive_renames), len(rename_symbols))
+          symbol_redefinition_file = create_symbol_redefinition_file(
+              archive_renames)
+        num_renames = len(archive_renames)
+      else:
+        num_renames = len(rename_symbols)
+      total_renames_passed += num_renames
       # Create a unique directory name from a hash of the input filename.
       lib_name_hash = hashlib.md5(
           input_path[0].encode(DEFAULT_ENCODING)).hexdigest()
-      (obj_file_list, errors) = list_objects_in_archive(input_path[1])
-      if errors:
-        logging.fatal("Error listing archive %s: %s", input_path[1], errors)
+      with timer.phase("rename members", log=False):
+        (obj_file_list, errors) = list_objects_in_archive(input_path[1])
+        if errors:
+          logging.fatal("Error listing archive %s: %s", input_path[1], errors)
 
-      # If any of the filenames in this archive contain a "/" or "\", we need to
-      # replace them with "_".
-      obj_file_renames = {}
-      for obj_file in obj_file_list:
-        if "/" in obj_file or "\\" in obj_file:
-          # Extracting this will fail because it contains subdirectories.
-          obj_file_bin = obj_file.encode(DEFAULT_ENCODING)
-          new_obj_file_bin = re.sub(b"[^0-9a-zA-Z_.]", b"_", obj_file_bin)
-          old_obj_regex_bin = re.sub(b"[^0-9a-zA-Z_.]", b".", obj_file_bin)
-          obj_file_renames[old_obj_regex_bin] = new_obj_file_bin
-      if obj_file_renames:
-        # We renamed some object files within the .a file.
-        input_path[1] = replace_strings_in_archive(input_path[1],
-                                                   obj_file_renames)
+        # If any of the filenames in this archive contain a "/" or "\", we
+        # need to replace them with "_".
+        obj_file_renames = {}
+        for obj_file in obj_file_list:
+          if "/" in obj_file or "\\" in obj_file:
+            # Extracting this will fail because it contains subdirectories.
+            obj_file_bin = obj_file.encode(DEFAULT_ENCODING)
+            new_obj_file_bin = re.sub(b"[^0-9a-zA-Z_.]", b"_", obj_file_bin)
+            old_obj_regex_bin = re.sub(b"[^0-9a-zA-Z_.]", b".", obj_file_bin)
+            obj_file_renames[old_obj_regex_bin] = new_obj_file_bin
+        if obj_file_renames:
+          # We renamed some object files within the .a file.
+          input_path[1] = replace_strings_in_archive(input_path[1],
+                                                     obj_file_renames)
 
-      logging.debug("Extracting input archive %s", input_path[1])
-      (obj_file_list, errors) = extract_archive(input_path[1])
-      if errors:
-        logging.fatal("Error extracting archive %s: %s", input_path[1], errors)
+      with timer.phase("extract archives", log=False):
+        logging.debug("Extracting input archive %s", input_path[1])
+        (obj_file_list, errors) = extract_archive(input_path[1])
+        if errors:
+          logging.fatal("Error extracting archive %s: %s", input_path[1],
+                        errors)
 
       if symbol_redefinition_file:
         logging.debug("Redefining symbols in %d files", len(obj_file_list))
 
-      for obj_file in obj_file_list:
-        new_obj_file = "%s_%s" % (lib_name_hash, obj_file)
-        if len(new_obj_file) > 255:
-          # Filename is above the limit, hash the first N characters to bring
-          # the length down to 255 or less.
-          # Hashes are 32 characters plus an underscore.
-          # If len = 256 hash the first 34 chars.
-          # If len = 257 hash the first 35 chars.
-          split = len(new_obj_file) - (255 - 32 - 1)
-          new_obj_file = "%s_%s" % (hashlib.md5(
-              new_obj_file[:split].encode(DEFAULT_ENCODING)).hexdigest(),
-                                    new_obj_file[split:])
+      # Move each .o file to its new name, renaming symbols if needed.
+      obj_file_moves = [
+          (obj_file, get_unique_object_filename(lib_name_hash, obj_file))
+          for obj_file in obj_file_list
+      ]
+      with timer.phase("objcopy", log=False):
+        move_object_files(obj_file_moves, symbol_redefinition_file.name
+                          if symbol_redefinition_file else None, jobs)
+      all_obj_files.extend([dest for (_, dest) in obj_file_moves])
+      archive_elapsed = time.monotonic() - archive_start
+      if archive_elapsed >= FLAGS.log_timing_archive_threshold:
+        timer.log("  %s: %.1fs (%d objects, %d renames%s)", archive_name,
+                  archive_elapsed, len(obj_file_list), num_renames,
+                  ", %d member names fixed" % len(obj_file_renames)
+                  if obj_file_renames else "")
 
-        # Move the .o file to its new name, renaming symbols if needed.
-        move_object_file(obj_file, new_obj_file, symbol_redefinition_file.name
-                         if symbol_redefinition_file else None)
-        all_obj_files.append(new_obj_file)
-
+    timer.log("Processed %d objects from %d input libraries (%d renames "
+              "passed to objcopy in total)", len(all_obj_files),
+              len(input_paths), total_renames_passed)
     symbol_redefinition_file = None
 
     # Remove any existing output lib so we can create a new one from scratch.
     if os.path.isfile(output_path):
       os.remove(output_path)
 
-    if (FLAGS.skip_creating_archives):
-      output_path_dir = output_path + ".dir"
-      logging.debug("Copying object files to %s", output_path_dir)
-      if not os.path.exists(output_path_dir):
-        os.makedirs(output_path_dir)
-      for obj_file in all_obj_files:
-        logging.debug("Copy %s to %s" % (obj_file, os.path.join(output_path_dir, os.path.basename(obj_file))))
-        shutil.copyfile(obj_file, os.path.join(output_path_dir, os.path.basename(obj_file)))
-    else:
-      logging.debug("Creating output archive %s", output_path)
-      create_archive(output_path, all_obj_files, input_path[1])
+    with timer.phase("create archive"):
+      if (FLAGS.skip_creating_archives):
+        output_path_dir = output_path + ".dir"
+        logging.debug("Copying object files to %s", output_path_dir)
+        if not os.path.exists(output_path_dir):
+          os.makedirs(output_path_dir)
+        for obj_file in all_obj_files:
+          logging.debug("Copy %s to %s" % (obj_file, os.path.join(output_path_dir, os.path.basename(obj_file))))
+          shutil.copyfile(obj_file, os.path.join(output_path_dir, os.path.basename(obj_file)))
+      else:
+        logging.debug("Creating output archive %s", output_path)
+        create_archive(output_path, all_obj_files, input_path[1])
 
-    shutdown_cache()
+    with timer.phase("save cache"):
+      shutdown_cache()
+    timer.log_summary()
 
   except Exception as e:
     logging.error("Got error: %s", e)

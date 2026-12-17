@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 import merge_libraries
 import warnings
 from absl import flags
@@ -434,6 +435,47 @@ int main() {
     finally:
       merge_libraries.FLAGS.rename_string = prev_rename
       os.chdir(cwd)
+      if os.path.exists(tempdir):
+        shutil.rmtree(tempdir)
+
+  def test_windows_objcopy_preserves_drectve_section(self):
+    """Verify Windows objcopy clears .drectve flags without removing it."""
+    tempdir = tempfile.mkdtemp()
+    prev_platform = merge_libraries.FLAGS.platform
+    try:
+      merge_libraries.FLAGS.platform = "windows"
+      src_obj = os.path.join(tempdir, "input.obj")
+      dest_obj = os.path.join(tempdir, "output.obj")
+      redef_file = os.path.join(tempdir, "redef.txt")
+      with open(src_obj, "wb") as f:
+        f.write(b"fake-coff")
+      with open(redef_file, "w") as f:
+        f.write("old_sym new_sym\n")
+
+      captured_cmdlines = []
+
+      def fake_run_binutils(cmdline, error_output=None, ignore_errors=False):
+        captured_cmdlines.append(list(cmdline))
+        with open(dest_obj, "wb") as f:
+          f.write(b"fake-coff-out")
+        return []
+
+      with mock.patch.object(merge_libraries, "run_binutils_command",
+                             side_effect=fake_run_binutils):
+        merge_libraries.move_object_file(src_obj, dest_obj, redef_file)
+
+      self.assertLen(captured_cmdlines, 1)
+      cmdline = captured_cmdlines[0]
+      self.assertIn("--remove-section", cmdline)
+      pdata_idx = cmdline.index("--remove-section")
+      self.assertEqual(cmdline[pdata_idx + 1], ".pdata")
+      self.assertNotIn(".drectve", cmdline)
+      self.assertIn("--set-section-flags=.drectve=contents,readonly,noload",
+                    cmdline)
+      self.assertFalse(os.path.exists(src_obj))
+      self.assertTrue(os.path.exists(dest_obj))
+    finally:
+      merge_libraries.FLAGS.platform = prev_platform
       if os.path.exists(tempdir):
         shutil.rmtree(tempdir)
 
