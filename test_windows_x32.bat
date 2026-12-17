@@ -23,14 +23,7 @@ SETLOCAL
 SET status=0
 set PROTOBUF_SRC_ROOT_FOLDER=%PROTOBUF_SRC_ROOT_FOLDER:\=/%
 
-IF EXIST "C:\Program Files (x86)\OpenSSL-Win32" (
-  SET OPENSSL_x32=C:/Program Files ^(x86^)/OpenSSL-Win32
-) ELSE (
-  ECHO ERROR: Cant find open ssl x32
-  EXIT /B -1
-)
-
-CALL :BUILD x32, "%OPENSSL_x32%", ""
+CALL :BUILD x32, ""
 if %errorlevel% neq 0 (SET status=%errorlevel%)
 
 EXIT /B %status%
@@ -39,7 +32,7 @@ EXIT /B %status%
   ECHO #################################################################
   DATE /T
   TIME /T
-  ECHO Building config '%~1' with option '%~3'.
+  ECHO Building config '%~1' with option '%~2'.
   ECHO #################################################################
 
   @echo on
@@ -47,7 +40,7 @@ EXIT /B %status%
   mkdir windows_%~1
   pushd windows_%~1
 
-  cmake .. -DFIREBASE_CPP_BUILD_TESTS=ON -DPROTOBUF_SRC_ROOT_FOLDER=%PROTOBUF_SRC_ROOT_FOLDER% -DOPENSSL_ROOT_DIR="%~2" %~3
+  cmake .. -DCMAKE_BUILD_TYPE=Debug -DFIREBASE_CPP_BUILD_TESTS=ON -DPROTOBUF_SRC_ROOT_FOLDER=%PROTOBUF_SRC_ROOT_FOLDER% %~2
 
   :: Check for errors, and return if there were any
   if %errorlevel% neq 0 (

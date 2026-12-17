@@ -237,7 +237,7 @@ def install_x86_support_libraries(gha_build=False):
   if is_linux_os():
     packages = ['gcc-10-multilib', 'g++-10-multilib', 'libglib2.0-dev:i386',
                 'libsecret-1-dev:i386', 'libpthread-stubs0-dev:i386',
-                'libssl-dev:i386', 'libsecret-1-0:i386', 'libgcc-s1:i386',
+                'libsecret-1-0:i386', 'libgcc-s1:i386',
                 'gcc-10-base:i386']
     remove_packages = []
 

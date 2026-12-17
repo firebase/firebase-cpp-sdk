@@ -55,17 +55,6 @@ required packages:
 * python3 -m ensurepip --default-pip
 * python3 -m pip install --user absl-py
 
-### Prerequisites for Desktop
-The following prerequisites are required when building the libraries for
-desktop platforms.
-
-- [OpenSSL](https://www.openssl.org/), needed for Realtime Database and Cloud Firestore
-
-### Prerequisites for Windows
-Prebuilt packages for openssl can be found using google and if CMake fails to
-find the install path use the command line option
-**-DOPENSSL_ROOT_DIR=[Open SSL Dir]**.
-
 ### Prerequisites for Mac
 Home brew can be used to install required dependencies:
 

@@ -103,7 +103,6 @@ PARAMETERS = {
     "matrix": {
       "os": ["ubuntu-22.04", "macos-26", "windows-2022"],
       "platform": ["Desktop", "Android", "iOS", "tvOS"],
-      "ssl_lib": ["openssl"],
       "android_device": ["android_target", "emulator_ftl_target"],
       "ios_device": ["ios_target", "simulator_target"],
       "tvos_device": ["tvos_simulator"],
@@ -125,7 +124,6 @@ PARAMETERS = {
       },
 
       EXPANDED_KEY: {
-        "ssl_lib": ["openssl", "boringssl"],
         "android_device": ["android_target", "android_latest", "emulator_ftl_target", "emulator_ftl_latest"],
         "ios_device": ["ios_target", "simulator_target"],
         "tvos_device": ["tvos_simulator"],
@@ -154,9 +152,9 @@ PARAMETERS = {
 # value: supported build configurations for that platform
 # It consists with workflow matrix. And Test Result Report will use it.
 BUILD_CONFIGS = {
-  "windows": ["ssl_lib", "build_type", "architecture_windows_linux", "msvc_runtime", "cpp_compiler_windows"],
-  "ubuntu": ["ssl_lib", "build_type", "architecture_windows_linux", "cpp_compiler_linux"],
-  "macos": ["ssl_lib", "architecture_macos", "xcode_version"],
+  "windows": ["architecture_windows_linux", "build_type", "msvc_runtime", "cpp_compiler_windows"],
+  "ubuntu": ["architecture_windows_linux", "build_type", "cpp_compiler_linux"],
+  "macos": ["architecture_macos", "xcode_version"],
   "android": ["os", "ndk_version", "build_tools", "platform_version", "android_device"],
   "ios": ["os", "xcode_version", "ios_device"],
   "tvos": ["os", "xcode_version", "tvos_device"]

@@ -33,8 +33,6 @@ instructions for your specific platform.
 *   **CMake**: Version 3.7 or newer.
 *   **Python**: Version 3.7 or newer.
 *   **Abseil-py**: Python package.
-*   **OpenSSL**: Required for desktop builds, unless you build with the
-    `-DFIREBASE_USE_BORINGSSL=YES` cmake flag.
 *   **libsecret-1-dev**: (Linux Desktop) Required for secure credential storage.
     Install using `sudo apt-get install libsecret-1-dev`.
 *   **Android SDK & NDK**: Required for building Android libraries. `sdkmanager`
@@ -57,8 +55,7 @@ The SDK uses CMake for C++ compilation and Gradle for Android-specific parts.
 
 1.  Create a build directory (e.g., `mkdir desktop_build && cd desktop_build`).
 2.  Run CMake to configure: `cmake ..`
-    *   For Desktop: Run as is. You can use BORINGSSL instead of OpenSSL (for fewer
-        system dependencies with the `-DFIREBASE_USE_BORINGSSL=YES` parameter.
+    *   For Desktop: Run as is (BoringSSL is downloaded and built automatically).
     *   For iOS, include the `-DCMAKE_SYSTEM_NAME=iOS`
         parameter. This requires running on a Mac build machine.
 3.  Build specific targets: `cmake --build . --target firebase_analytics`
@@ -125,9 +122,6 @@ Common system library dependencies for desktop:
     `SystemConfiguration`.
 *   **Linux**: Common dependencies include `pthread` (system library). When
     using GCC 5+, define `-D_GLIBCXX_USE_CXX11_ABI=0`.
-
-On all desktop platforms, building with -DFIREBASE_USE_BORINGSSL=YES can help
-bypass any OpenSSL dependency issues.
 
 ## Including the SDK in Projects
 

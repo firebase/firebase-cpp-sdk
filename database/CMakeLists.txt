@@ -55,16 +55,6 @@ set(ios_SRCS
     src/ios/query_ios.mm
     src/ios/util_ios.mm)
 
-if (NOT OPENSSL_FOUND)
-  # Only log a message if building for Desktop, since mobile doesn't care.
-  if (NOT ANDROID AND NOT IOS)
-    message(FATAL_ERROR "Unable to find OpenSSL, which is needed for Realtime \
-            Database's desktop implementation. Install OpenSSL and add it to \
-            your PATH, or set the CMake option FIREBASE_INCLUDE_DATABASE to \
-            OFF to disable the firebase_database build target.")
-  endif()
-endif()
-
 # Flatbuffer schemas used by the desktop implementation.
 set(desktop_flatbuffers_schema_dir
     "${CMAKE_CURRENT_LIST_DIR}/src/desktop/persistence/schemas")

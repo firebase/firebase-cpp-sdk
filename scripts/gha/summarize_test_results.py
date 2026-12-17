@@ -22,8 +22,8 @@ Example table mode output (with --markdown):
 
 | Failures   |                    Configs                         |
 |------------|----------------------------------------------------|
-| missing_log|[BUILD] [ERROR] [Windows] [boringssl]               |
-| messaging  |[BUILD] [ERROR] [Windows] [openssl]                 |
+| missing_log|[BUILD] [ERROR] [Windows] [x64]                     |
+| messaging  |[BUILD] [ERROR] [Windows] [x86]                     |
 |            |[TEST] [ERROR] [Android] [All os] [emulator_min]    |
 |            |[TEST] [FAILURE] [Android] [macos] [emulator_target]|
 |            |▼(1 failed tests)                                   |
@@ -36,10 +36,10 @@ INTEGRATION TEST FAILURES
 
 analytics:
   Errors and Failures (1):
-  - [BUILD] [ERROR] [Windows] [boringssl]
+  - [BUILD] [ERROR] [Windows] [x64]
 functions:
   Errors and Failures (2):
-  - [BUILD] [ERROR] [Windows] [boringssl]
+  - [BUILD] [ERROR] [Windows] [x64]
   - [TEST] [FAILURE] [iOS] [macos] [simulator_min, simulator_target]
     - failed tests: ['TestSignIn', 'TestFunction', 'TestFunctionWithData']
 """
