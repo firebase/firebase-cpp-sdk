@@ -30,7 +30,7 @@
 // Interacts with the default notification center.
 @interface AppCheckNotificationCenterWrapper : NSObject
 
-- (id)init;
+- (id)initWithAppCheck:(FIRAppCheck* _Nullable)appCheck;
 
 - (void)stopListening;
 
