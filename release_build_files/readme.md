@@ -613,6 +613,11 @@ workflow use only during the development of your app, not for publicly shipping
 code.
 
 ## Release Notes
+### Upcoming
+- Changes
+    - General (Desktop): `LEVELDB_SOURCE_DIR` now skips downloading leveldb,
+      as the other `*_SOURCE_DIR` variables do for their dependencies.
+
 ### 14.3.0
 - Changes
     - General (Android): Update to Firebase Android BoM version 35.3.0.
