@@ -19,8 +19,8 @@ if(TARGET boringssl OR NOT DOWNLOAD_BORINGSSL)
 endif()
 
 # Keep in sync with Firestore's cmake/external/boringssl.cmake
-# (from firebase-ios-sdk, matching gRPC v1.69.0).
-set(commit b8b3e6e11166719a8ebfa43c0cde9ad7d57a84f6)
+# (from firebase-ios-sdk, matching gRPC v1.83.1).
+set(commit 2b44a3701a4788e1ef866ddc7f143060a3d196c9)
 
 ExternalProject_Add(
   boringssl
@@ -28,7 +28,7 @@ ExternalProject_Add(
   DOWNLOAD_DIR ${FIREBASE_DOWNLOAD_DIR}
   DOWNLOAD_NAME boringssl-${commit}.tar.gz
   URL https://github.com/google/boringssl/archive/${commit}.tar.gz
-  URL_HASH SHA256=c70d519e4ee709b7a74410a5e3a937428b8198d793a3d771be3dd2086ae167c8
+  URL_HASH SHA256=bacdc92ab6ee2e1b1047638ca0c830247bdf6f62be55081be0e319cfa3478719
 
   PREFIX ${PROJECT_BINARY_DIR}
 
