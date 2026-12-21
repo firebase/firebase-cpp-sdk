@@ -613,6 +613,10 @@ workflow use only during the development of your app, not for publicly shipping
 code.
 
 ## Release Notes
+### Upcoming
+- Changes
+    - General (Desktop): Updated the bundled zlib from 1.2.11 to 1.3.1.
+
 ### 14.3.0
 - Changes
     - General (Android): Update to Firebase Android BoM version 35.3.0.
