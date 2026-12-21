@@ -14,7 +14,7 @@
 
 include(ExternalProject)
 
-if(TARGET leveldb)
+if(TARGET leveldb OR NOT DOWNLOAD_LEVELDB)
   return()
 endif()
 
