@@ -615,6 +615,11 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (macOS): Set the default macOS deployment target
+      (`CMAKE_OSX_DEPLOYMENT_TARGET`) to 11.0 before enabling languages so
+      prebuilt macOS libraries target macOS 11.0 instead of the build runner's
+      SDK version and avoid newer non-weak libc++ imports.
+      ([#2012](https://github.com/firebase/firebase-cpp-sdk/issues/2012))
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.

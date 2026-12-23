@@ -237,6 +237,12 @@ jobs:
         run: |
           python scripts/gha/check_exit_time_destructors.py build/
 
+      - name: Check macOS deployment target and libc++ imports
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          python scripts/gha/check_macos_deployment_target.py --max-macos=11.0 build/
+
       - name: Inspect firebase libraries for cpu arch and msvc runtime.
         shell: bash
         run: |

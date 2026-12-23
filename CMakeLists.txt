@@ -108,6 +108,23 @@ set(FIREBASE_CPP_SDK_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR})
 
 project (firebase NONE)
 
+# Set default Apple deployment targets after project(... NONE) (which loads any
+# toolchain file and resolves APPLE/CMAKE_SYSTEM_NAME) and before
+# enable_language(), so CMake passes the right -m*-version-min flag to compiler
+# checks, subprojects, and ExternalProjects.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0"
+        CACHE STRING "Minimum Apple deployment target" FORCE)
+  endif()
+elseif(APPLE AND NOT ANDROID AND NOT DEFINED ANDROID_NDK)
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    # Matches firebase-ios-sdk (.macOS(.v11)) and Unity 6.
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0"
+        CACHE STRING "Minimum macOS deployment target" FORCE)
+  endif()
+endif()
+
 set(CMAKE_Swift_LANGUAGE_VERSION 6.2)
 
 enable_language(C)
@@ -144,9 +161,6 @@ endif()
 
 # CMake 3.14+ native iOS support sets CMAKE_SYSTEM_NAME to iOS, 3.21+ for tvOS
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
-  if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum OS X deployment version")
-  endif()
   set(IOS ON CACHE BOOL "")
   set(FIREBASE_IOS_BUILD ON CACHE BOOL "")
 endif()
