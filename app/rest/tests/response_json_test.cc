@@ -85,6 +85,7 @@ TEST(ResponseJsonTest, EmptyJsonResponse) {
       "}";
   response.ProcessBody(body, sizeof(body));
   response.MarkCompleted();
+  EXPECT_TRUE(response.parse_succeeded());
   EXPECT_TRUE(response.header_completed());
   EXPECT_TRUE(response.body_completed());
   EXPECT_TRUE(response.token().empty());
@@ -101,6 +102,7 @@ TEST(ResponseJsonTest, StandardJsonResponse) {
       "}";
   response.ProcessBody(body, sizeof(body));
   response.MarkCompleted();
+  EXPECT_TRUE(response.parse_succeeded());
   EXPECT_TRUE(response.header_completed());
   EXPECT_TRUE(response.body_completed());
   EXPECT_EQ("abc", response.token());
@@ -122,10 +124,89 @@ TEST(ResponseJsonTest, NonStandardJsonResponse) {
       "}";
   response.ProcessBody(body, sizeof(body));
   response.MarkCompleted();
+  EXPECT_TRUE(response.parse_succeeded());
   EXPECT_TRUE(response.header_completed());
   EXPECT_TRUE(response.body_completed());
   EXPECT_EQ("abc", response.token());
   EXPECT_EQ(123, response.number());
+}
+
+TEST(ResponseJsonTest, HtmlErrorResponse) {
+  ResponseSample response;
+  const char body[] = "<html>502 Bad Gateway</html>";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+  EXPECT_FALSE(response.parse_succeeded());
+  EXPECT_TRUE(response.header_completed());
+  EXPECT_TRUE(response.body_completed());
+  EXPECT_TRUE(response.token().empty());
+  EXPECT_EQ(0, response.number());
+}
+
+TEST(ResponseJsonTest, TruncatedJsonResponse) {
+  ResponseSample response;
+  const char body[] = "{\"token\": \"abc\", \"number\": ";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+  EXPECT_FALSE(response.parse_succeeded());
+  EXPECT_TRUE(response.header_completed());
+  EXPECT_TRUE(response.body_completed());
+  EXPECT_TRUE(response.token().empty());
+  EXPECT_EQ(0, response.number());
+}
+
+TEST(ResponseJsonTest, NonJsonIdlResponse) {
+  ResponseSample response;
+  const char body[] = "namespace foo;";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+  EXPECT_FALSE(response.parse_succeeded());
+  EXPECT_TRUE(response.header_completed());
+  EXPECT_TRUE(response.body_completed());
+  EXPECT_TRUE(response.token().empty());
+  EXPECT_EQ(0, response.number());
+}
+
+TEST(ResponseJsonTest, IdlIncludeDirectiveRejected) {
+  ResponseSample response;
+  const char body[] = "include \"/etc/passwd\";";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+  EXPECT_FALSE(response.parse_succeeded());
+  EXPECT_TRUE(response.header_completed());
+  EXPECT_TRUE(response.body_completed());
+  EXPECT_TRUE(response.token().empty());
+  EXPECT_EQ(0, response.number());
+}
+
+TEST(ResponseJsonTest, IdlSchemaOverrideRejected) {
+  ResponseSample response;
+  const char body[] = "table Fake { x: int; } root_type Fake; { \"x\": 1 }";
+  response.ProcessBody(body, sizeof(body) - 1);
+  response.MarkCompleted();
+  EXPECT_FALSE(response.parse_succeeded());
+  EXPECT_TRUE(response.header_completed());
+  EXPECT_TRUE(response.body_completed());
+  EXPECT_TRUE(response.token().empty());
+  EXPECT_EQ(0, response.number());
+}
+
+TEST(ResponseJsonTest, MovedFromMarkCompleted) {
+  ResponseSample src;
+  ResponseSample dest = std::move(src);
+  const char body[] = "{\"token\": \"abc\", \"number\": 123}";
+  // NOLINT: Deliberately exercising moved-from instance safety.
+  src.ProcessBody(body, sizeof(body) - 1);  // NOLINT
+  src.MarkCompleted();                      // NOLINT
+  EXPECT_FALSE(src.parse_succeeded());      // NOLINT
+  EXPECT_TRUE(src.token().empty());         // NOLINT
+  EXPECT_EQ(0, src.number());               // NOLINT
+
+  dest.ProcessBody(body, sizeof(body) - 1);
+  dest.MarkCompleted();
+  EXPECT_TRUE(dest.parse_succeeded());
+  EXPECT_EQ("abc", dest.token());
+  EXPECT_EQ(123, dest.number());
 }
 
 }  // namespace rest
