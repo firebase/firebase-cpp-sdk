@@ -59,9 +59,18 @@ class MergeLibrariesTest(absltest.TestCase):
         "grpc_slice_malloc_large::{lambda(grpc_slice_refcount*)#1}::_FUN(grpc_slice_refcount*)": {
           "grpc_slice_malloc_large"
         },
-        # std namespaces are used by get_top_level_namespaces but not by add_automatic_namespaces
+        # Anonymous namespaces and Clang lambdas emitted after "::".
+        "mldsa::(anonymous namespace)::scalar_add()": {"mldsa"},
+        "mlkem::(anonymous namespace)::fips::kTestEntropy": {"mlkem"},
+        "void mlkem::(anonymous namespace)::vector_add<3>(mlkem::(anonymous namespace)::vector<3>*)": {
+          "mlkem"
+        },
+        "clang_ns::(lambda at file.cc:1:2)::operator()() const": {"clang_ns"},
+        "int (PointerToMember::*)(int)": set(),
+        # std and libstdc++ namespaces are used by get_top_level_namespaces but not by add_automatic_namespaces
         "std::dont_use_this<std::other_thing>()": {"std"},
-        "std::vector<inside_std_template_param::class>()": { "std", "inside_std_template_param" }
+        "std::vector<inside_std_template_param::class>()": { "std", "inside_std_template_param" },
+        "__pstl::execution::v1::seq": {"__pstl"},
     }
     all_namespaces = set()
     for (symbol, namespaces) in test_symbols.items():
@@ -75,8 +84,10 @@ class MergeLibrariesTest(absltest.TestCase):
         merge_libraries.get_top_level_namespaces(set(test_symbols.keys())),
         all_namespaces)
 
-    # std:: should not be added as an automatic namespace
+    # std:: and __pstl:: should not be added as automatic namespaces
     all_namespaces.remove("std")
+    all_namespaces.remove("__pstl")
+    self.assertIn("__pstl", merge_libraries.IMPLICIT_CPP_NAMESPACES_TO_IGNORE)
     prev_flag = FLAGS.hide_cpp_namespaces
     merge_libraries.add_automatic_namespaces(set(test_symbols.keys()))
     self.assertEqual(set(FLAGS.hide_cpp_namespaces), set(all_namespaces))
@@ -478,6 +489,45 @@ int main() {
       merge_libraries.FLAGS.platform = prev_platform
       if os.path.exists(tempdir):
         shutil.rmtree(tempdir)
+
+  def test_renaming_anonymous_namespace_symbols(self):
+    """Verify namespaces wrapping only anonymous namespaces are discovered and renamed."""
+    prev_platform = merge_libraries.FLAGS.platform
+    prev_namespaces = merge_libraries.FLAGS.hide_cpp_namespaces
+    prev_rename = merge_libraries.FLAGS.rename_string
+    try:
+      for platform, prefix in (("linux", ""), ("darwin", "_")):
+        merge_libraries.FLAGS.platform = platform
+        merge_libraries.FLAGS.hide_cpp_namespaces = []
+        merge_libraries.FLAGS.rename_string = "f_b_"
+        merge_libraries.init_cache()
+        merge_libraries.init_demanglers()
+        try:
+          mangled_mldsa = prefix + "_ZN5mldsa12_GLOBAL__N_110abs_signedEj"
+          mangled_pstl = prefix + "_ZN6__pstl9execution2v1L3seqE"
+          merge_libraries.add_automatic_namespaces(
+              {mangled_mldsa, mangled_pstl}
+          )
+          self.assertEqual(merge_libraries.FLAGS.hide_cpp_namespaces, ["mldsa"])
+          self.assertEqual(
+              merge_libraries.rename_symbol(mangled_mldsa),
+              {
+                  mangled_mldsa: (
+                      prefix + "_ZN9f_b_mldsa12_GLOBAL__N_110abs_signedEj"
+                  )
+              },
+          )
+          self.assertEqual(
+              merge_libraries.rename_symbol(mangled_pstl),
+              {mangled_pstl: mangled_pstl},
+          )
+        finally:
+          merge_libraries.shutdown_demanglers()
+          merge_libraries.shutdown_cache()
+    finally:
+      merge_libraries.FLAGS.platform = prev_platform
+      merge_libraries.FLAGS.hide_cpp_namespaces = prev_namespaces
+      merge_libraries.FLAGS.rename_string = prev_rename
 
 
 if __name__ == "__main__":
