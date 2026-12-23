@@ -342,6 +342,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # ubuntu-22.04 is pinned intentionally for the glibc 2.35 / GLIBCXX_3.4.30 floor.
         os: [windows-2022, ubuntu-22.04, macos-26]
         build_type: ["Release", "Debug"]
         architecture: ["x64", "x86", "arm64"]
@@ -459,6 +460,12 @@ jobs:
           GITHUB_EVENT_INPUTS_VERBOSEBUILD: ${{ github.event.inputs.verboseBuild }}
       
       # Run the build in the host OS default shell since Windows can't handle long path names in bash.
+      - name: Check Linux host glibc version floor
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          python scripts/gha/check_linux_abi.py --max-glibc=2.35 --check-host-glibc
+
       - name: Build desktop SDK
         run: |
           python scripts/gha/build_desktop.py --arch "${{ matrix.architecture }}" --config "${{ matrix.build_type }}" --msvc_runtime_library "${{ matrix.msvc_runtime }}" --linux_abi "${{ matrix.linux_abi }}" --build_dir out-sdk ${VERBOSE_FLAG} ${{ matrix.additional_build_flags }} --gha_build

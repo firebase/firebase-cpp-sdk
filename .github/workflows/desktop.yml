@@ -237,6 +237,13 @@ jobs:
         run: |
           python scripts/gha/check_exit_time_destructors.py build/
 
+      # Keep Linux desktop builds within Ubuntu 22.04 LTS (glibc 2.35 / GLIBCXX_3.4.30).
+      - name: Check Linux GLIBC/GLIBCXX version floor
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          python scripts/gha/check_linux_abi.py --max-glibc=2.35 --max-glibcxx=3.4.30 --check-host-glibc build/
+
       - name: Inspect firebase libraries for cpu arch and msvc runtime.
         shell: bash
         run: |
