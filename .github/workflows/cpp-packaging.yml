@@ -446,7 +446,7 @@ jobs:
           timeout_minutes: 15
           max_attempts: 3
           command: |
-            python scripts/gha/install_prereqs_desktop.py --gha_build --arch '${{ matrix.architecture }}' --ssl boringssl
+            python scripts/gha/install_prereqs_desktop.py --gha_build --arch '${{ matrix.architecture }}'
       - name: Export verbose flag
         shell: bash
         run: |
@@ -569,7 +569,7 @@ jobs:
       - name: Install prerequisites
         run: |
           cd sdk-src
-          python scripts/gha/install_prereqs_desktop.py --ssl boringssl
+          python scripts/gha/install_prereqs_desktop.py
           cd ..
           if [[ $(uname) == "Darwin"* ]]; then
             brew install parallel
