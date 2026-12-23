@@ -390,10 +390,10 @@ add_custom_target(
 set(FIREBASE_FIRESTORE_CPP_DEFINES -DINTERNAL_EXPERIMENTAL=1)
 
 if (MSVC AND NOT ANDROID AND NOT IOS)
-  # On Windows, gRPC gives a compiler error in firebase_metadata_provider_desktop.cc
-  # unless _WIN32_WINNT is defined to this value (0x0600, Windows Vista).
-  # Also set -DNOMINMAX for both Firestore and Firestore Core.
-  set(FIREBASE_FIRESTORE_CPP_DEFINES ${FIREBASE_FIRESTORE_CPP_DEFINES} -D_WIN32_WINNT=0x0600 -DNOMINMAX)
+  # _WIN32_WINNT=0x0A00 (which satisfies gRPC's >= 0x0600 requirement) is set
+  # at the top level alongside NTDDI_VERSION=0x0A000000.
+  # Set -DNOMINMAX for both Firestore and Firestore Core.
+  set(FIREBASE_FIRESTORE_CPP_DEFINES ${FIREBASE_FIRESTORE_CPP_DEFINES} -DNOMINMAX)
   # Special handling for the absl time zone library, define _LIBCPP_VERSION on
   # Windows to avoid the shenanigans they do with Windows mangled symbols to
   # accomplish weak linking. See

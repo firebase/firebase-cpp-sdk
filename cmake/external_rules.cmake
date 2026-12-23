@@ -180,6 +180,7 @@ function(build_external_dependencies)
       set(CMAKE_SUB_BUILD_OPTIONS ${CMAKE_SUB_BUILD_OPTIONS}
           --config Release)
     endif()
+    set(MSVC_WIN10_DEFS "/D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000")
     if(MSVC_RUNTIME_LIBRARY_STATIC)
       set(CMAKE_SUB_CONFIGURE_OPTIONS ${CMAKE_SUB_CONFIGURE_OPTIONS}
           -DCMAKE_C_FLAGS_RELEASE="/MT"
@@ -188,13 +189,13 @@ function(build_external_dependencies)
           -DCMAKE_CXX_FLAGS_DEBUG="/MTd")
       if (CMAKE_BUILD_TYPE STREQUAL "Debug")
         set(CMAKE_SUB_CONFIGURE_OPTIONS ${CMAKE_SUB_CONFIGURE_OPTIONS}
-            -DCMAKE_C_FLAGS="/MTd"
-            -DCMAKE_CXX_FLAGS="/MTd"
+            -DCMAKE_C_FLAGS="/MTd ${MSVC_WIN10_DEFS}"
+            -DCMAKE_CXX_FLAGS="/MTd ${MSVC_WIN10_DEFS}"
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug)
       else()
         set(CMAKE_SUB_CONFIGURE_OPTIONS ${CMAKE_SUB_CONFIGURE_OPTIONS}
-            -DCMAKE_C_FLAGS="/MT"
-            -DCMAKE_CXX_FLAGS="/MT"
+            -DCMAKE_C_FLAGS="/MT ${MSVC_WIN10_DEFS}"
+            -DCMAKE_CXX_FLAGS="/MT ${MSVC_WIN10_DEFS}"
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded)
       endif()
     else()  # dynamic (DLL) runtime
@@ -205,13 +206,13 @@ function(build_external_dependencies)
           -DCMAKE_CXX_FLAGS_DEBUG="/MDd")
       if (CMAKE_BUILD_TYPE STREQUAL "Debug")
         set(CMAKE_SUB_CONFIGURE_OPTIONS ${CMAKE_SUB_CONFIGURE_OPTIONS}
-            -DCMAKE_C_FLAGS="/MDd"
-            -DCMAKE_CXX_FLAGS="/MDd"
+            -DCMAKE_C_FLAGS="/MDd ${MSVC_WIN10_DEFS}"
+            -DCMAKE_CXX_FLAGS="/MDd ${MSVC_WIN10_DEFS}"
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL)
       else()
         set(CMAKE_SUB_CONFIGURE_OPTIONS ${CMAKE_SUB_CONFIGURE_OPTIONS}
-            -DCMAKE_C_FLAGS="/MD"
-            -DCMAKE_CXX_FLAGS="/MD"
+            -DCMAKE_C_FLAGS="/MD ${MSVC_WIN10_DEFS}"
+            -DCMAKE_CXX_FLAGS="/MD ${MSVC_WIN10_DEFS}"
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL)
       endif()
     endif()
