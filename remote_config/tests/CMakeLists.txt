@@ -61,6 +61,16 @@ firebase_cpp_cc_test(
 )
 
 firebase_cpp_cc_test(
+  firebase_remote_config_response_test
+  SOURCES
+    desktop/remote_config_response_test.cc
+  DEPENDS
+    firebase_app_for_testing
+    firebase_remote_config
+    firebase_testing
+)
+
+firebase_cpp_cc_test(
   firebase_remote_config_rest_test
   SOURCES
     desktop/rest_test.cc
@@ -71,4 +81,12 @@ firebase_cpp_cc_test(
     firebase_testing
   DEFINES
     -DFIREBASE_TESTING
+)
+
+firebase_cpp_cc_test(
+  firebase_remote_config_static_destruction_test
+  SOURCES
+    static_destruction_test.cc
+  DEPENDS
+    firebase_remote_config
 )

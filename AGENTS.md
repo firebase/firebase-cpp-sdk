@@ -422,6 +422,14 @@ API documentation.
     persistent (intended to run for multiple or future events). This impacts
     how associated data and the blocks themselves are stored and cleared,
     preventing memory leaks or unexpected multiple executions.
+*   **Static and global objects**: SDK code must not define a static or global
+    object whose destructor runs at process exit, because user-owned static
+    Firebase objects can still use it afterwards. Keep such state in a
+    function-local `static NoDestructor<T>` (`app/src/no_destructor.h`). Clang
+    CI builds enforce this with `-Werror=exit-time-destructors`
+    (`cmake/exit_time_destructors.cmake`), and Linux CI runs
+    `scripts/gha/check_exit_time_destructors.py` on the built libraries.
+    Firestore is exempt from both checks, and Windows-only code is not checked.
 
 ## Immutability
 
