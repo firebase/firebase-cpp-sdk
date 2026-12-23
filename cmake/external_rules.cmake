@@ -259,7 +259,7 @@ function(build_external_dependencies)
           RESULT boringssl_build_jobs
           QUERY NUMBER_OF_LOGICAL_CORES
         )
-        if(NOT boringssl_build_jobs OR boringssl_build_jobs LESS 1)
+        if(NOT "${boringssl_build_jobs}" MATCHES "^[1-9][0-9]*$")
           set(boringssl_build_jobs 1)
         endif()
       endif()
