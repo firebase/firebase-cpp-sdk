@@ -33,7 +33,6 @@ arch_win=
 debugmode=Release
 msvc_runtime_library=MD
 vs=VS2019
-linux_abi=legacy
 
 for c in $(echo "${filename}" | tr "[:upper:]" "[:lower:]" | tr "_.-" "\n\n\n"); do
     case $c in
@@ -119,15 +118,6 @@ for c in $(echo "${filename}" | tr "[:upper:]" "[:lower:]" | tr "_.-" "\n\n\n");
 	debug)
 	    debugmode=Debug
 	;;
-	cxx11)
-	    linux_abi=cxx11
-        ;;
-	c++11)
-	    linux_abi=cxx11
-        ;;
-	legacy)
-	    linux_abi=legacy
-        ;;
 	vs2019)
 	    vs=VS2019
         ;;
@@ -158,7 +148,7 @@ case ${os} in
 	    echo "Couldn't determine architecture" 1>&2
 	    exit 1
 	fi
-	echo -n "${arch}/${linux_abi}"
+	echo -n "${arch}/cxx11"
     ;;
     windows)
 	if [[ -z "${arch_win}" ]]; then
