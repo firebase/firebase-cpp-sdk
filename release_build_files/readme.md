@@ -619,6 +619,11 @@ code.
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.
       ([#1348](https://github.com/firebase/firebase-cpp-sdk/issues/1348))
+    - Auth (Desktop): Fixed linked accounts being restored as the old anonymous
+      user, and then signed out, when the app is restarted. The user is now also
+      saved after `User::LinkWithCredential()`, `User::Reload()`, a token
+      refresh, and signing in again as the same user.
+      ([#1935](https://github.com/firebase/firebase-cpp-sdk/issues/1935))
 
 ### 14.3.0
 - Changes

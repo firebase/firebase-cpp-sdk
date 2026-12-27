@@ -640,6 +640,13 @@ void DestroyUserDataPersist(AuthData* auth_data) {
   auth_data->auth->RemoveAuthStateListener(auth_impl->user_data_persist.get());
 }
 
+void TriggerSaveUserFlow(AuthData* auth_data) {
+  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
+  if (auth_impl != nullptr) {
+    auth_impl->user_data_persist->SaveUserData(auth_data);
+  }
+}
+
 void LoadFinishTriggerListeners(AuthData* auth_data) {
   MutexLock destructing_lock(auth_data->destructing_mutex);
   if (auth_data->destructing) {

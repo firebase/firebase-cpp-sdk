@@ -222,6 +222,9 @@ class ExponentialBackoff {
 
 void InitializeUserDataPersist(AuthData* auth_data);
 void DestroyUserDataPersist(AuthData* auth_data);
+// Persists the current user. UserDataPersist does this by itself when the auth
+// state changes, so this is only needed when the same user gets new data.
+void TriggerSaveUserFlow(AuthData* auth_data);
 void LoadFinishTriggerListeners(AuthData* auth_data);
 
 }  // namespace auth
