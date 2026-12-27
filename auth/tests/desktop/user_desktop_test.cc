@@ -14,13 +14,21 @@
 
 #include "auth/src/desktop/user_desktop.h"
 
+#include <atomic>
+#include <map>
+#include <memory>
+#include <string>
+
 #include "app/rest/transport_builder.h"
 #include "app/rest/transport_curl.h"
 #include "app/rest/transport_mock.h"
 #include "app/src/include/firebase/app.h"
 #include "app/src/include/firebase/internal/mutex.h"
+#include "app/src/secure/user_secure_internal.h"
+#include "app/src/secure/user_secure_manager.h"
 #include "app/tests/include/firebase/app_for_testing.h"
 #include "auth/src/desktop/auth_desktop.h"
+#include "auth/src/desktop/user_view.h"
 #include "auth/src/include/firebase/auth.h"
 #include "auth/src/include/firebase/auth/user.h"
 #include "auth/tests/desktop/fakes.h"
@@ -246,6 +254,28 @@ bool WaitOnLoadPersistence(AuthData* auth_data) {
   return load_finished;
 }
 
+// Keeps the persisted user in memory instead of the key store of the system.
+class InMemoryUserSecure : public app::secure::UserSecureInternal {
+ public:
+  std::string LoadUserData(const std::string& app_name) override {
+    return data_[app_name];
+  }
+
+  void SaveUserData(const std::string& app_name,
+                    const std::string& user_data) override {
+    data_[app_name] = user_data;
+  }
+
+  void DeleteUserData(const std::string& app_name) override {
+    data_.erase(app_name);
+  }
+
+  void DeleteAllData() override { data_.clear(); }
+
+ private:
+  std::map<std::string, std::string> data_;
+};
+
 }  // namespace
 
 class UserDesktopTest : public ::testing::Test {
@@ -329,6 +359,8 @@ class UserDesktopTest : public ::testing::Test {
     }
     return future;
   }
+
+  AuthData* auth_data() { return firebase_auth_->auth_data_; }
 
   std::unique_ptr<App> firebase_app_;
   std::unique_ptr<Auth> firebase_auth_;
@@ -779,6 +811,124 @@ TEST_F(UserDesktopTest, TestReauthenticateAndRetrieveData) {
       WaitForFuture(firebase_user_.ReauthenticateAndRetrieveData(credential));
   EXPECT_FALSE(result.user.is_anonymous());
   VerifyUser(result.user);
+}
+
+// Checks that changes to the current user are persisted, so that the app still
+// has the same user after a restart.
+class UserDesktopTestPersistence : public UserDesktopTest {
+ protected:
+  void SetUp() override {
+    UserDesktopTest::SetUp();
+
+    std::unique_ptr<UserDataPersist>& persist = user_data_persist();
+    firebase_auth_->RemoveAuthStateListener(persist.get());
+    // Don't leave the user in the key store of the system for the next test.
+    WaitForFuture(persist->DeleteUserData(auth_data()));
+    persist = std::make_unique<UserDataPersist>(
+        std::make_unique<app::secure::UserSecureManager>(
+            std::make_unique<InMemoryUserSecure>()));
+    // Also persists the current user, because it notifies the new listener.
+    firebase_auth_->AddAuthStateListener(persist.get());
+  }
+
+  std::unique_ptr<UserDataPersist>& user_data_persist() {
+    return static_cast<AuthImpl*>(auth_data()->auth_impl)->user_data_persist;
+  }
+
+  // Replaces the current user with the persisted one, as a restart would.
+  void SimulateRestart() {
+    UserView::ClearUser(auth_data());
+    {
+      MutexLock lock(auth_data()->listeners_mutex);
+      auth_data()->persistent_cache_load_pending.store(
+          true, std::memory_order_release);
+    }
+    user_data_persist()->LoadUserData(auth_data());
+    // current_user() waits until the user is loaded.
+    ASSERT_TRUE(firebase_auth_->current_user().is_valid());
+  }
+
+  void VerifyLinkedUser(const std::string& refresh_token) {
+    EXPECT_FALSE(firebase_user_.is_anonymous());
+    VerifyUser(firebase_user_);
+    VerifyProviderData(firebase_user_);
+    EXPECT_EQ(refresh_token, UserView::GetReader(auth_data())->refresh_token);
+  }
+};
+
+TEST_F(UserDesktopTestPersistence, LinkWithEmailCredential) {
+  FakeSetT fakes;
+  fakes[std::string("https://identitytoolkit.googleapis.com/v1/"
+                    "accounts:signUp?key=") +
+        API_KEY] =
+      FakeSuccessfulResponse("SignupNewUserResponse",
+                             "\"idToken\": \"linked_idtoken123\","
+                             "\"refreshToken\": \"linked_refreshtoken123\","
+                             "\"expiresIn\": \"3600\","
+                             "\"localId\": \"localid123\"");
+  fakes[GetUrlForApi(API_KEY, "getAccountInfo")] = FakeGetAccountInfoResponse();
+  InitializeConfigWithFakes(fakes);
+
+  const Credential credential = EmailAuthProvider::GetCredential(
+      "testsignin@example.com", "fake_password");
+  WaitForFuture(firebase_user_.LinkWithCredential(credential));
+
+  ASSERT_NO_FATAL_FAILURE(SimulateRestart());
+  VerifyLinkedUser("linked_refreshtoken123");
+}
+
+TEST_F(UserDesktopTestPersistence, LinkWithOauthCredential) {
+  InitializeSuccessfulVerifyAssertionFlow();
+
+  const Credential credential =
+      GoogleAuthProvider::GetCredential("fake_id_token", "");
+  WaitForFuture(firebase_user_.LinkWithCredential(credential));
+
+  ASSERT_NO_FATAL_FAILURE(SimulateRestart());
+  VerifyLinkedUser("verify_refreshtoken123");
+}
+
+TEST_F(UserDesktopTestPersistence, SignInWithCredentialAsSameUser) {
+  InitializeSuccessfulVerifyAssertionFlow();
+
+  const Credential credential =
+      GoogleAuthProvider::GetCredential("fake_id_token", "");
+  WaitForFuture(
+      firebase_auth_->SignInAndRetrieveDataWithCredential(credential));
+
+  ASSERT_NO_FATAL_FAILURE(SimulateRestart());
+  VerifyLinkedUser("verify_refreshtoken123");
+}
+
+TEST_F(UserDesktopTestPersistence, Reload) {
+  InitializeConfigWithAFake(GetUrlForApi(API_KEY, "getAccountInfo"),
+                            FakeGetAccountInfoResponse());
+
+  WaitForFuture(firebase_user_.Reload());
+
+  ASSERT_NO_FATAL_FAILURE(SimulateRestart());
+  VerifyLinkedUser("refreshtoken123");
+}
+
+TEST_F(UserDesktopTestPersistence, GetToken) {
+  const auto api_url =
+      std::string("https://securetoken.googleapis.com/v1/token?key=") + API_KEY;
+  InitializeConfigWithAFake(
+      api_url,
+      FakeSuccessfulResponse("\"access_token\": \"new accesstoken123\","
+                             "\"expires_in\": \"3600\","
+                             "\"token_type\": \"Bearer\","
+                             "\"refresh_token\": \"new refreshtoken123\","
+                             "\"id_token\": \"new idtoken123\","
+                             "\"user_id\": \"localid123\","
+                             "\"project_id\": \"53101460582\""));
+
+  WaitForFuture(firebase_user_.GetToken(true));
+
+  ASSERT_NO_FATAL_FAILURE(SimulateRestart());
+  const auto user = UserView::GetReader(auth_data());
+  EXPECT_EQ("new idtoken123", user->id_token);
+  EXPECT_EQ("new refreshtoken123", user->refresh_token);
 }
 
 // Checks that current user is signed out upon receiving errors from the

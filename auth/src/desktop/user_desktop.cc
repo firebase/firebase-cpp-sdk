@@ -163,6 +163,7 @@ GetTokenResult EnsureFreshToken(AuthData* const auth_data,
     }
   }
   if (has_token_changed && notify_listener) {
+    TriggerSaveUserFlow(auth_data);
     NotifyIdTokenListeners(auth_data);
   }
 
@@ -241,13 +242,6 @@ void CompleteSetAccountInfoPromise(Promise<AuthResult>* const promise,
   AuthResult result;
   result.user = *user;
   promise->CompleteWithResult(result);
-}
-
-void TriggerSaveUserFlow(AuthData* const auth_data) {
-  auto auth_impl = static_cast<AuthImpl*>(auth_data->auth_impl);
-  if (auth_impl != nullptr) {
-    auth_impl->user_data_persist->SaveUserData(auth_data);
-  }
 }
 
 template <typename ResponseT, typename ResultT>
@@ -410,8 +404,6 @@ void PerformReauthFlow(AuthDataHandle<FutureResultT, RequestT>* const handle) {
   if (authentication_result.uid() == current_uid) {
     const AuthResult auth_result =
         authentication_result.SetAsCurrentUser(handle->auth_data);
-
-    TriggerSaveUserFlow(handle->auth_data);
     CompletePromise(&handle->promise, auth_result);
   } else {
     FailPromise(&handle->promise, kAuthErrorUserMismatch);
@@ -639,6 +631,8 @@ Future<void> UserDataPersist::SaveUserData(AuthData* auth_data) {
 }
 
 Future<void> UserDataPersist::DeleteUserData(AuthData* auth_data) {
+  // UserSecureManager isn't thread-safe. SaveUserData() holds this mutex, too.
+  MutexLock lock(auth_data->future_impl.mutex());
   return user_secure_manager_->DeleteUserData(auth_data->app->name());
 }
 
@@ -888,6 +882,7 @@ Future<void> User::Reload() {
     // GetAccountInfoResponse doesn't contain any tokens.
     if (account_info.IsValid()) {
       account_info.MergeToCurrentUser(handle->auth_data);
+      TriggerSaveUserFlow(handle->auth_data);
       handle->promise.Complete();
     } else {
       SignOutIfUserNoLongerValid(handle->auth_data->auth, account_info.error());
