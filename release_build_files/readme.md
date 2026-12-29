@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Realtime Database (Desktop): Fixed a crash on the first write when the
+      persistence cache directory can't be created, with persistence off.
+      ([#1981](https://github.com/firebase/firebase-cpp-sdk/issues/1981))
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.
