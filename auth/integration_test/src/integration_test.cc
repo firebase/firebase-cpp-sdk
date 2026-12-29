@@ -66,7 +66,6 @@ static const int kPhoneAuthTestNumPhoneNumbers =
     sizeof(kPhoneAuthTestPhoneNumbers) / sizeof(kPhoneAuthTestPhoneNumbers[0]);
 
 static const char kTestPassword[] = "testEmailPassword123";
-static const char kTestEmailBad[] = "bad.test.email@example.com";
 static const char kTestPasswordBad[] = "badTestPassword";
 static const char kTestIdTokenBad[] = "bad id token for testing";
 static const char kTestAccessTokenBad[] = "bad access token for testing";
@@ -1073,8 +1072,10 @@ TEST_F(FirebaseAuthTest, TestSendPasswordResetEmail) {
   // Send to correct email.
   WaitForCompletion(auth_->SendPasswordResetEmail(email.c_str()),
                     "SendPasswordResetEmail (good)");
-  // Send to incorrect email.
-  WaitForCompletion(auth_->SendPasswordResetEmail(kTestEmailBad),
+  // Send to incorrect email. Use a unique address per run so parallel CI jobs
+  // do not share the per-email password-reset rate limit.
+  const std::string bad_email = GenerateEmailAddress("SendPasswordResetBad");
+  WaitForCompletion(auth_->SendPasswordResetEmail(bad_email.c_str()),
                     "SendPasswordResetEmail (bad)",
                     firebase::auth::kAuthErrorUserNotFound);
   // Delete user now that we are done with it.

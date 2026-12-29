@@ -106,6 +106,14 @@ class RemoteConfigRESTTest : public ::testing::Test {
     EXPECT_GE(info.throttled_end_time, MillisecondsSinceEpoch() - 10000);
   }
 
+  void CompleteAndParse(RemoteConfigREST* rest, const std::string& header,
+                        const std::string& body) {
+    rest->rc_response_.ProcessHeader(header.data(), header.length());
+    rest->rc_response_.ProcessBody(body.data(), body.length());
+    rest->rc_response_.MarkCompleted();
+    rest->ParseRestResponse();
+  }
+
   uint64_t MillisecondsSinceEpoch() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -249,6 +257,78 @@ TEST_F(RemoteConfigRESTTest, ParseRestResponseProtoFailure) {
   rest.ParseRestResponse();
 
   ExpectFetchFailure(rest, 200);
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseHtmlErrorBody) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 502 Bad Gateway",
+                   "<html>502 Bad Gateway</html>");
+
+  ExpectFetchFailure(rest, 502);
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseTruncatedJson) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(
+      &rest, "HTTP/1.1 200 Ok",
+      R"({"appName": "com.example.truncated", "entries": {"alpha": "one")");
+
+  ExpectFetchFailure(rest, 200);
+  EXPECT_EQ(rest.fetched().timestamp(), configs_.fetched.timestamp());
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseHttp200HtmlBody) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 200 Ok", "<html>502 Bad Gateway</html>");
+
+  ExpectFetchFailure(rest, 200);
+  EXPECT_EQ(rest.fetched().timestamp(), configs_.fetched.timestamp());
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseUnrecognizedState) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 200 Ok", R"({"state": "UNKNOWN_STATE"})");
+
+  ExpectFetchFailure(rest, 200);
+  EXPECT_EQ(rest.fetched().timestamp(), configs_.fetched.timestamp());
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseUpdateMissingEntries) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 200 Ok", R"({"state": "UPDATE"})");
+
+  ExpectFetchFailure(rest, 200);
+  EXPECT_EQ(rest.fetched().timestamp(), configs_.fetched.timestamp());
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseUpdateNonMapEntries) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 200 Ok",
+                   R"({"state": "UPDATE", "entries": [1, 2, 3]})");
+
+  ExpectFetchFailure(rest, 200);
+  EXPECT_EQ(rest.fetched().timestamp(), configs_.fetched.timestamp());
+}
+
+TEST_F(RemoteConfigRESTTest, ParseRestResponseUpdateSkipsNonStringEntries) {
+  RemoteConfigREST rest(app_->options(), configs_, kTestNamespaces);
+  CompleteAndParse(&rest, "HTTP/1.1 200 Ok",
+                   R"({
+        "entries": {
+          "valid_key": "valid_value",
+          "int_key": 42,
+          "bool_key": true,
+          "null_key": null
+        },
+        "state": "UPDATE"
+      })");
+
+  EXPECT_THAT(rest.fetched().config(),
+              ::testing::ContainerEq(NamespaceKeyValueMap({
+                  {kTestNamespaces, {{"valid_key", "valid_value"}}},
+              })));
+  ConfigInfo info = rest.metadata().info();
+  EXPECT_EQ(info.last_fetch_status, kLastFetchStatusSuccess);
 }
 
 TEST_F(RemoteConfigRESTTest, ParseRestResponseSuccess) {

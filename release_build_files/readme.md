@@ -613,6 +613,13 @@ workflow use only during the development of your app, not for publicly shipping
 code.
 
 ## Release Notes
+### Upcoming
+- Changes
+    - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
+      HTML, or truncated HTTP response bodies, and rejected invalid or
+      non-JSON responses instead of reporting fetch success.
+      ([#1348](https://github.com/firebase/firebase-cpp-sdk/issues/1348))
+
 ### 14.3.0
 - Changes
     - General (Android): Update to Firebase Android BoM version 35.3.0.

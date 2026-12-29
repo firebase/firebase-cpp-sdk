@@ -17,6 +17,8 @@
 #ifndef FIREBASE_REMOTE_CONFIG_SRC_DESKTOP_REMOTE_CONFIG_RESPONSE_H_
 #define FIREBASE_REMOTE_CONFIG_SRC_DESKTOP_REMOTE_CONFIG_RESPONSE_H_
 
+#include <string>
+
 #include "app/rest/response_json.h"
 #include "app/src/include/firebase/variant.h"
 #include "remote_config/response_generated.h"
@@ -47,8 +49,8 @@ class RemoteConfigResponse
 
   Variant GetEntries();
 
-  bool StatusMatch(std::string status_name) {
-    return application_data_->state == status_name;
+  bool StatusMatch(const std::string& status_name) const {
+    return application_data_ && application_data_->state == status_name;
   }
 
  private:

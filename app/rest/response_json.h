@@ -18,7 +18,6 @@
 #define FIREBASE_APP_REST_RESPONSE_JSON_H_
 
 #include <cassert>
-#include <cstring>
 #include <string>
 #include <utility>
 
@@ -62,13 +61,21 @@ class ResponseJson : public Response {
   ResponseJson(ResponseJson&& rhs)
       : Response(std::move(rhs)),
         parser_(std::move(rhs.parser_)),
-        application_data_(std::move(rhs.application_data_)) {}
+        application_data_(std::move(rhs.application_data_)),
+        parse_succeeded_(rhs.parse_succeeded_) {
+    rhs.parse_succeeded_ = false;
+  }
 
   // When transmission is completed, we parse the response JSON string.
   void MarkCompleted() override {
+    parse_succeeded_ = false;
     // Body could be empty if request failed. Deal this case first since
-    // flatbuffer parser does not allow empty input.
-    if (strlen(GetBody()) == 0) {
+    // flatbuffer parser does not allow empty input. Also guard against a null
+    // parser_ on moved-from instances.
+    if (!parser_ || GetBody()[0] == '\0') {
+      if (parser_) {
+        parser_->builder_.Clear();
+      }
       application_data_.reset(new FbsTypeT());
       Response::MarkCompleted();
       return;
@@ -76,10 +83,13 @@ class ResponseJson : public Response {
 
     // Parse and verify JSON string in body. FlatBuffer parser does not support
     // online parsing. So we only parse the body when we get everything.
-    bool parse_status = parser_->Parse(GetBody());
+    // Use ParseJson() rather than Parse() so untrusted HTTP bodies cannot
+    // execute FlatBuffers IDL directives (such as include or root_type).
+    bool parse_status = parser_->ParseJson(GetBody());
     if (!parse_status) {
-      LogError("flatbuffers::Parser::Parse() failed: %s",
+      LogError("flatbuffers::Parser::ParseJson() failed: %s",
                parser_->error_.c_str());
+      parser_->builder_.Clear();
       application_data_.reset(new FbsTypeT());
       Response::MarkCompleted();
       return;
@@ -91,6 +101,7 @@ class ResponseJson : public Response {
     bool verify_status = verifier.VerifyBuffer<FbsType>(nullptr);
     if (!verify_status) {
       LogError("flatbuffers::Verifier::VerifyBuffer() failed");
+      parser_->builder_.Clear();
       application_data_.reset(new FbsTypeT());
       Response::MarkCompleted();
       return;
@@ -100,15 +111,24 @@ class ResponseJson : public Response {
     const FbsType* body_fbs =
         flatbuffers::GetRoot<FbsType>(builder.GetBufferPointer());
     application_data_.reset(body_fbs->UnPack());
+    parse_succeeded_ = true;
 
     Response::MarkCompleted();
   }
 
   // When the response fails, ensure that application_data_ is set.
   void MarkFailed() override {
+    parse_succeeded_ = false;
+    if (parser_) {
+      parser_->builder_.Clear();
+    }
     application_data_.reset(new FbsTypeT());
     Response::MarkFailed();
   }
+
+  // Returns true if the last completed response body was parsed and verified
+  // successfully.
+  bool parse_succeeded() const { return parse_succeeded_; }
 
  protected:
   // The FlatBuffer parser used to parse the response JSON string.
@@ -116,6 +136,8 @@ class ResponseJson : public Response {
 
   // The application data in a response is stored here.
   flatbuffers::unique_ptr<FbsTypeT> application_data_;
+
+  bool parse_succeeded_ = false;
 };
 
 }  // namespace rest

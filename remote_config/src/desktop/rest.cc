@@ -16,7 +16,6 @@
 
 #include <chrono>  // NOLINT
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -150,7 +149,7 @@ void RemoteConfigREST::ParseRestResponse() {
     return;
   }
 
-  if (strlen(rc_response_.GetBody()) == 0) {
+  if (rc_response_.GetBody()[0] == '\0' || !rc_response_.parse_succeeded()) {
     FetchFailure(kFetchFailureReasonError);
     LogError("fetching failure: http code %d", rc_response_.status());
     return;
@@ -163,13 +162,22 @@ void RemoteConfigREST::ParseRestResponse() {
   if (rc_response_.StatusMatch("NO_CHANGE")) {
     LogDebug("No change");
   } else if (rc_response_.StatusMatch("UPDATE")) {
+    if (!entries.is_map()) {
+      FetchFailure(kFetchFailureReasonError);
+      LogError("fetching failure: UPDATE response missing valid entries map");
+      return;
+    }
     config_map[namespaces_].clear();
     for (const auto& keyvalue : entries.map()) {
-      config_map[namespaces_][keyvalue.first.mutable_string()] =
-          keyvalue.second.mutable_string();
+      if (!keyvalue.first.is_string() || !keyvalue.second.is_string()) {
+        LogWarning(
+            "Skipping Remote Config entry with non-string key or value.");
+        continue;
+      }
+      config_map[namespaces_][keyvalue.first.string_value()] =
+          keyvalue.second.string_value();
       LogDebug("Update: ns=%s kv=(%s, %s)", namespaces_.c_str(),
-               keyvalue.first.mutable_string().c_str(),
-               keyvalue.second.mutable_string().c_str());
+               keyvalue.first.string_value(), keyvalue.second.string_value());
     }
   } else if (rc_response_.StatusMatch("NO_TEMPLATE")) {
     LogDebug("NotAuthorized: ns=%s", namespaces_.c_str());
@@ -177,6 +185,10 @@ void RemoteConfigREST::ParseRestResponse() {
   } else if (rc_response_.StatusMatch("EMPTY_CONFIG")) {
     LogDebug("EmptyConfig: ns=%s", namespaces_.c_str());
     config_map[namespaces_].clear();
+  } else {
+    FetchFailure(kFetchFailureReasonError);
+    LogError("fetching failure: unrecognized response state");
+    return;
   }
 
   configs_.fetched = NamespacedConfigData(config_map, MillisecondsSinceEpoch());

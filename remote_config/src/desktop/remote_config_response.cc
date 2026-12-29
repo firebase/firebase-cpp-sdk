@@ -94,18 +94,14 @@ Variant RemoteConfigResponse::GetEntries() { return entries_; }
 
 // Mark the response completed for both header and body.
 void RemoteConfigResponse::MarkCompleted() {
+  entries_ = Variant::Null();
   ResponseJson::MarkCompleted();
-  if (GetBody()[0] == '\0') {
-    // If the body of response flatbuffer is empty, early out.
+  if (!parse_succeeded() || !application_data_ ||
+      application_data_->entries.empty()) {
     return;
   }
-  const flatbuffers::FlatBufferBuilder& builder = parser_->builder_;
-  const fbs::Response* body_fbs =
-      flatbuffers::GetRoot<fbs::Response>(builder.GetBufferPointer());
-
-  if (body_fbs && body_fbs->entries() && body_fbs->entries()->size() > 0) {
-    entries_ = FlexbufferToVariant(body_fbs->entries_flexbuffer_root());
-  }
+  entries_ =
+      FlexbufferToVariant(flexbuffers::GetRoot(application_data_->entries));
 }
 
 }  // namespace internal

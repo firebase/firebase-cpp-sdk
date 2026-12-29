@@ -313,7 +313,7 @@ if(DESKTOP)
     # Use BoringSSL instead of OpenSSL.
     set(BORINGSSL_ROOT_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl CACHE STRING "" FORCE)
     set(BORINGSSL_BINARY_DIR ${PROJECT_BINARY_DIR}/external/src/boringssl-build CACHE STRING "" FORCE)
-    set(OPENSSL_ROOT_DIR ${BORINGSSL_ROOT_DIR}/src CACHE STRING "" FORCE)
+    set(OPENSSL_ROOT_DIR ${BORINGSSL_ROOT_DIR} CACHE STRING "" FORCE)
 
     # The call below to build_external_dependencies will make sure that these
     # libraries exist before the libraries are imported via add_library.
@@ -341,7 +341,7 @@ if(DESKTOP)
   if(FIREBASE_USE_BORINGSSL)
     set(OPENSSL_FOUND TRUE CACHE BOOL "" FORCE)
     set(OPENSSL_NO_ASM TRUE)  # Force cross-platform BoringSSL, no ASM.
-    set(OPENSSL_INCLUDE_DIR ${BORINGSSL_ROOT_DIR}/src/include CACHE PATH "" FORCE)
+    set(OPENSSL_INCLUDE_DIR ${BORINGSSL_ROOT_DIR}/include CACHE PATH "" FORCE)
     set(OPENSSL_CRYPTO_LIBRARIES ${OPENSSL_CRYPTO_LIBRARY})
     set(OPENSSL_SSL_LIBRARIES ${OPENSSL_SSL_LIBRARY})
     set(OPENSSL_LIBRARIES ${OPENSSL_SSL_LIBRARIES} ${OPENSSL_CRYPTO_LIBRARIES})
