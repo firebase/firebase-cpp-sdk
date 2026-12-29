@@ -615,6 +615,8 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): `LEVELDB_SOURCE_DIR` now skips downloading leveldb,
+      as the other `*_SOURCE_DIR` variables do for their dependencies.
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.
