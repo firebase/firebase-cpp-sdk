@@ -1441,6 +1441,14 @@ TEST(UtilDesktopTest, ParseUrlNamespaceFromQuery) {
     EXPECT_EQ(parse_util.ns, "test");
     EXPECT_EQ(parse_util.path, "");
   }
+  {
+    // ns= takes the characters a hostname label does.
+    ParseUrl parse_util;
+    EXPECT_EQ(parse_util.Parse("http://localhost:9000/?ns=te%20st"),
+              ParseUrl::kParseErrorUnsupportedCharacter);
+    EXPECT_EQ(parse_util.Parse("http://localhost:9000/?ns=te.st"),
+              ParseUrl::kParseErrorUnsupportedCharacter);
+  }
 }
 
 TEST(UtilDesktopTest, CountChildren_Fundamental_Type) {

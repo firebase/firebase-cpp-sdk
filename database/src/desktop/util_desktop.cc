@@ -376,6 +376,12 @@ ParseUrl::ParseResult ParseUrl::Parse(const std::string& url) {
         query.substr(param_start, param_end - param_start);
     if (param.compare(0, 3, "ns=") == 0 && param.length() > 3) {
       ns = param.substr(3);
+      // Held to the same characters as a hostname label.
+      for (char c : ns) {
+        if (!isalnum(static_cast<unsigned char>(c)) && c != '-') {
+          return kParseErrorUnsupportedCharacter;
+        }
+      }
     }
     param_start = param_end + 1;
   }
