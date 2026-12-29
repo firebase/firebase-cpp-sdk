@@ -1408,6 +1408,41 @@ TEST(UtilDesktopTest, ParseUrlErrorCases) {
   }
 }
 
+TEST(UtilDesktopTest, ParseUrlNamespaceFromQuery) {
+  {
+    ParseUrl parse_util;
+    EXPECT_EQ(parse_util.Parse("http://127.0.0.1:9000/?ns=test"),
+              ParseUrl::kParseOk);
+    EXPECT_EQ(parse_util.hostname, "127.0.0.1:9000");
+    EXPECT_EQ(parse_util.ns, "test");
+    EXPECT_FALSE(parse_util.secure);
+    EXPECT_EQ(parse_util.path, "");
+  }
+  {
+    ParseUrl parse_util;
+    EXPECT_EQ(parse_util.Parse("http://localhost:9000?ns=test-123"),
+              ParseUrl::kParseOk);
+    EXPECT_EQ(parse_util.hostname, "localhost:9000");
+    EXPECT_EQ(parse_util.ns, "test-123");
+    EXPECT_EQ(parse_util.path, "");
+  }
+  {
+    ParseUrl parse_util;
+    EXPECT_EQ(parse_util.Parse("http://localhost:9000/a/b?v=5&ns=test"),
+              ParseUrl::kParseOk);
+    EXPECT_EQ(parse_util.ns, "test");
+    EXPECT_EQ(parse_util.path, "a/b");
+  }
+  {
+    // An empty ns= leaves the namespace from the hostname.
+    ParseUrl parse_util;
+    EXPECT_EQ(parse_util.Parse("https://test.firebaseio.com/?ns="),
+              ParseUrl::kParseOk);
+    EXPECT_EQ(parse_util.ns, "test");
+    EXPECT_EQ(parse_util.path, "");
+  }
+}
+
 TEST(UtilDesktopTest, CountChildren_Fundamental_Type) {
   Variant simple_value = 10;
   EXPECT_EQ(CountEffectiveChildren(simple_value), 0);

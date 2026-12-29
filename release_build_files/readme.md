@@ -615,6 +615,10 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Realtime Database (Desktop): A database url's namespace can be given
+      as `?ns=`, so a Database can reach the emulator, as on the other
+      platforms.
+      ([#2032](https://github.com/firebase/firebase-cpp-sdk/issues/2032))
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.

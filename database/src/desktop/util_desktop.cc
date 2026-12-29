@@ -296,11 +296,11 @@ ParseUrl::ParseResult ParseUrl::Parse(const std::string& url) {
     }
   }
 
-  // hostname_end is the index of the first '/' or the length of the hostname if
-  // no '/' is found
-  int hostname_end = url.find_first_of('/', hostname_start);
+  // hostname_end is the index of the first '/' or '?', or the length of the
+  // hostname if there is neither
+  int hostname_end = url.find_first_of("/?", hostname_start);
   if (hostname_end == std::string::npos) {
-    // Hostname does not end with '/'
+    // Hostname does not end with '/' or '?'
     hostname_end = url.length();
   }
 
@@ -310,8 +310,17 @@ ParseUrl::ParseResult ParseUrl::Parse(const std::string& url) {
 
   hostname = url.substr(hostname_start, hostname_end - hostname_start);
 
-  if ((hostname_end + 1) < url.length()) {
-    path = url.substr(hostname_end + 1, url.length() - hostname_end - 1);
+  // The query is not part of the path. The emulator serves every database on
+  // one host and names the one to use with ?ns=, as the other SDKs accept.
+  std::string rest = url.substr(hostname_end);
+  std::string query;
+  const size_t query_start = rest.find('?');
+  if (query_start != std::string::npos) {
+    query = rest.substr(query_start + 1);
+    rest.erase(query_start);
+  }
+  if (rest.length() > 1) {
+    path = rest.substr(1);
   }
 
   // Starting position of current segment, which is separated by '.'
@@ -356,6 +365,19 @@ ParseUrl::ParseResult ParseUrl::Parse(const std::string& url) {
   // Check the last segment
   if (it_seg_start == hostname.end()) {
     return kParseErrorEmptySegment;
+  }
+
+  // A namespace given as ?ns= wins over the first label of the hostname.
+  size_t param_start = 0;
+  while (param_start < query.length()) {
+    size_t param_end = query.find('&', param_start);
+    if (param_end == std::string::npos) param_end = query.length();
+    const std::string param =
+        query.substr(param_start, param_end - param_start);
+    if (param.compare(0, 3, "ns=") == 0 && param.length() > 3) {
+      ns = param.substr(3);
+    }
+    param_start = param_end + 1;
   }
 
   if (ns.empty()) {
