@@ -478,48 +478,49 @@ void Repo::DeferredInitialization() {
 
   // Set up server sync tree.
   {
-    // The path path to the on-disk persistence cache, relative to the
-    // per-application data directory.
-    std::string database_path;
+    // Where the on-disk persistence cache goes, relative to the
+    // per-application data directory. Only worked out when there is a cache to
+    // put there: with persistence off nothing below reads this, and failing to
+    // place a directory no one uses is not a reason to abandon setup.
+    std::string app_data_path;
+    if (persistence_enabled_) {
+      std::string database_path;
+      const char* package_name = database_->GetApp()->options().package_name();
+      if (!package_name) {
+        logger_->LogError("Could not initialize persistence: No package_name.");
+      } else if (url_.empty()) {
+        logger_->LogError("Could not initialize persistence: No database url.");
+      } else {
+        // Skip past the https:// or http://
+        auto start = url_.find("//") + strlen("//");
+        std::string url_domain = url_.substr(start);
 
-    const char* package_name = database_->GetApp()->options().package_name();
-    if (!package_name) {
-      logger_->LogError("Could not initialize persistence: No package_name.");
-      return;
+        database_path += package_name;
+        database_path += "/";
+        database_path += url_domain;
+
+        std::string app_data_path_error;
+        app_data_path =
+            AppDataDir(database_path.c_str(),
+                       /* should_create = */ true, &app_data_path_error);
+        if (app_data_path.empty()) {
+          logger_->LogError(
+              "Could not initialize persistence: App data directory error: %s",
+              app_data_path_error.c_str());
+        } else {
+          logger_->LogDebug("app_data_path: %s", app_data_path.c_str());
+        }
+      }
     }
-
-    if (url_.empty()) {
-      logger_->LogError("Could not initialize persistence: No database url.");
-      return;
-    }
-
-    // Skip past the https:// or http://
-    auto start = url_.find("//") + strlen("//");
-    std::string url_domain = url_.substr(start);
-
-    database_path += package_name;
-    database_path += "/";
-    database_path += url_domain;
-
-    std::string app_data_path_error;
-    std::string app_data_path =
-        AppDataDir(database_path.c_str(),
-                   /* should_create = */ true, &app_data_path_error);
-    if (app_data_path.empty()) {
-      logger_->LogError(
-          "Could not initialize persistence: App data directory error: %s",
-          app_data_path_error.c_str());
-      return;
-    }
-
-    logger_->LogDebug("app_data_path: %s", app_data_path.c_str());
 
     // Set up write tree.
     auto pending_write_tree = std::make_unique<WriteTree>();
 
-    // Set up persistence manager
+    // Set up persistence manager. A cache that could not be placed falls back
+    // to keeping none: the error above says why, and returning instead would
+    // leave server_sync_tree_ null for every later call to dereference.
     std::unique_ptr<PersistenceManagerInterface> persistence_manager;
-    if (persistence_enabled_) {
+    if (persistence_enabled_ && !app_data_path.empty()) {
       persistence_manager =
           CreatePersistenceManager(app_data_path.c_str(), logger_);
     } else {

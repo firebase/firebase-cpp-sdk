@@ -14,10 +14,19 @@
 
 #include "database/src/desktop/database_desktop.h"
 
+#include <stdlib.h>
+
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <string>
+#include <thread>
 
 #include "app/src/include/firebase/app.h"
 #include "app/tests/include/firebase/app_for_testing.h"
+#include "database/src/include/firebase/database/data_snapshot.h"
+#include "database/src/include/firebase/database/database_reference.h"
+#include "database/src/include/firebase/database/listener.h"
 #include "gtest/gtest.h"
 
 namespace firebase {
@@ -218,6 +227,47 @@ TEST_F(DatabaseDesktopTest, PersistenceEnabledClearedWhenAppDestroyed) {
     EXPECT_FALSE(db.persistence_enabled());
   }
 }
+
+#if defined(__linux__)
+class IntValueListener : public ValueListener {
+ public:
+  void OnValueChanged(const DataSnapshot& snapshot) override {
+    if (snapshot.value().is_int64()) value_ = snapshot.value().int64_value();
+  }
+  void OnCancelled(const Error&, const char*) override {}
+  int64_t value() const { return value_; }
+
+ private:
+  std::atomic<int64_t> value_{0};
+};
+
+// With persistence off, a data directory that can't be created must not stop
+// the Repo from setting up: nothing goes there.  Setup used to return early
+// and leave the sync tree null for the first write to dereference.
+TEST_F(DatabaseDesktopTest, WritesWithoutPersistenceWhenDataDirFails) {
+  const char* old_data_home = getenv("XDG_DATA_HOME");
+  const std::string saved = old_data_home ? old_data_home : "";
+  setenv("XDG_DATA_HOME", "/dev/null", 1);
+  {
+    DatabaseInternal db(app_.get(), "http://127.0.0.1:1");
+    db.GoOffline();
+    IntValueListener listener;
+    DatabaseReference ref = db.GetReference("value");
+    ref.AddValueListener(&listener);
+    ref.SetValue(7);
+    for (int i = 0; i < 100 && listener.value() != 7; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(listener.value(), 7);
+    ref.RemoveValueListener(&listener);
+  }
+  if (old_data_home) {
+    setenv("XDG_DATA_HOME", saved.c_str(), 1);
+  } else {
+    unsetenv("XDG_DATA_HOME");
+  }
+}
+#endif  // defined(__linux__)
 
 }  // namespace
 }  // namespace internal
