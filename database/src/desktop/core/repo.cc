@@ -491,9 +491,10 @@ void Repo::DeferredInitialization() {
       } else if (url_.empty()) {
         logger_->LogError("Could not initialize persistence: No database url.");
       } else {
-        // Skip past the https:// or http://
-        auto start = url_.find("//") + strlen("//");
-        std::string url_domain = url_.substr(start);
+        // Skip past the https:// or http://, if there is one.
+        auto start = url_.find("//");
+        std::string url_domain =
+            start == std::string::npos ? url_ : url_.substr(start + 2);
 
         database_path += package_name;
         database_path += "/";
