@@ -158,6 +158,10 @@ const char* kCpuArchitecture = "x86";
 const char* kCpuArchitecture = "arm64";
 #elif __arm__
 const char* kCpuArchitecture = "arm32";
+#elif defined(__riscv) && __riscv_xlen == 64
+const char* kCpuArchitecture = "riscv64";
+#elif defined(__riscv) && __riscv_xlen == 32
+const char* kCpuArchitecture = "riscv32";
 #else
 #error Unknown Linux architecture.
 #endif  // Architecture

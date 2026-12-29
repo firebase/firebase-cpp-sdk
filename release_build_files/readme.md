@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - General (Desktop): Added support for building on Linux for 64-bit and
+      32-bit RISC-V, which previously stopped at "Unknown Linux
+      architecture".
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.
