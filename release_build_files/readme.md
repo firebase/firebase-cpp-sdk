@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Firestore (Desktop): Fixed a heap corruption when Firestore is deleted
+      with a write still pending.
+      ([#1973](https://github.com/firebase/firebase-cpp-sdk/issues/1973))
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.

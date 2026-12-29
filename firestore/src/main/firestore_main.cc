@@ -133,6 +133,14 @@ FirestoreInternal::~FirestoreInternal() {
   ClearListeners();
   transaction_executor_->Dispose();
   firestore_core_->Dispose();
+  // Release the core while `cleanup_` is alive. It holds the callbacks of
+  // writes still pending, and each holds a Promise registered with `cleanup_`.
+  // Members are destroyed in reverse order of declaration, so without this
+  // `cleanup_` is destroyed first, and a Promise registered after
+  // Firestore::DeleteInternal() ran CleanupAll() unregisters from freed
+  // memory. CleanupAll() runs only once, and the queue moves callbacks,
+  // registering the moved Promise, until Dispose() returns.
+  firestore_core_.reset();
 }
 
 std::shared_ptr<api::Firestore> FirestoreInternal::CreateFirestore(
