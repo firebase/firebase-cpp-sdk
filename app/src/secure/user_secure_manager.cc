@@ -61,6 +61,7 @@ namespace {
 // this call. Tasks are run in the order they were scheduled, and each is
 // destroyed before the next is taken.
 void WaitForScheduler(scheduler::Scheduler* scheduler) {
+  if (scheduler == nullptr) return;
   auto reached = std::make_shared<Semaphore>(0);
   scheduler->Schedule(NewCallback(
       [](std::shared_ptr<Semaphore> done) { done->Post(); }, reached));
