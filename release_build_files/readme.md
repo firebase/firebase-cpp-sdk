@@ -615,6 +615,9 @@ code.
 ## Release Notes
 ### Upcoming
 - Changes
+    - Auth (Desktop): Fixed a crash when an Auth is destroyed while another
+      App's Auth is still in use.
+      ([#1969](https://github.com/firebase/firebase-cpp-sdk/issues/1969))
     - Remote Config (Desktop): Fixed a crash when parsing empty, malformed,
       HTML, or truncated HTTP response bodies, and rejected invalid or
       non-JSON responses instead of reporting fetch success.

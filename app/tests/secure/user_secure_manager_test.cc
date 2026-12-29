@@ -107,6 +107,21 @@ TEST_F(UserSecureManagerTest, DeleteAllData) {
   EXPECT_EQ(delete_all_future.status(), FutureStatus::kFutureStatusComplete);
 }
 
+TEST_F(UserSecureManagerTest, DestroyWhileSharedSchedulerHoldsTask) {
+  // manager_ keeps the shared scheduler alive, as a second App's Auth does.
+  for (int i = 0; i < 1000; ++i) {
+    auto* user_secure = new testing::NiceMock<UserSecureInternalMock>();
+    auto* second = new UserSecureManager(
+        std::unique_ptr<UserSecureInternalMock>(user_secure));
+    {
+      Future<void> save_future = second->SaveUserData(kAppName1, kUserData1);
+      WaitForResponse(save_future);
+    }
+    // The task has completed its future but may not be destroyed yet.
+    delete second;
+  }
+}
+
 TEST_F(UserSecureManagerTest, TestHexEncodingAndDecoding) {
   const char kBinaryData[] =
       "\x00\x05\x20\x3C\x40\x45\x50\x60\x70\x80\x90\x00\xA0\xB5\xC2\xD1\xF0"
