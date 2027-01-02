@@ -295,6 +295,7 @@ bool DatabaseInternal::UnregisterValueListener(const internal::QuerySpec& spec,
   if (registration) {
     registration->set_status(EventRegistration::kRemoved);
   }
+  ForgetEventRegistration(spec, (void*)listener, registration);
 
   MutexLock lock(listener_mutex_);
   if (value_listeners_by_query_.Unregister(spec, listener)) {
@@ -359,12 +360,14 @@ void DatabaseInternal::UnregisterAllChildListeners(
 void DatabaseInternal::AddEventRegistration(
     const QuerySpec& query_spec, void* listener_ptr,
     EventRegistration* event_registration) {
+  MutexLock lock(listener_mutex_);
   event_registration_lookup_[query_spec][listener_ptr].push_back(
       event_registration);
 }
 
 EventRegistration* DatabaseInternal::ActiveEventRegistration(
     const QuerySpec& query_spec, void* listener_ptr) {
+  MutexLock lock(listener_mutex_);
   auto* listener_registration_map =
       MapGet(&event_registration_lookup_, query_spec);
   if (!listener_registration_map) {
@@ -380,6 +383,38 @@ EventRegistration* DatabaseInternal::ActiveEventRegistration(
     }
   }
   return nullptr;
+}
+
+void DatabaseInternal::ForgetEventRegistration(
+    const QuerySpec& query_spec, void* listener_ptr,
+    EventRegistration* event_registration) {
+  MutexLock lock(listener_mutex_);
+  auto query_it = event_registration_lookup_.find(query_spec);
+  if (query_it == event_registration_lookup_.end()) {
+    return;
+  }
+  if (listener_ptr == nullptr) {
+    event_registration_lookup_.erase(query_it);
+    return;
+  }
+  auto listener_it = query_it->second.find(listener_ptr);
+  if (listener_it == query_it->second.end()) {
+    return;
+  }
+  auto& registrations = listener_it->second;
+  if (event_registration == nullptr) {
+    query_it->second.erase(listener_it);
+  } else {
+    registrations.erase(std::remove(registrations.begin(), registrations.end(),
+                                    event_registration),
+                        registrations.end());
+    if (registrations.empty()) {
+      query_it->second.erase(listener_it);
+    }
+  }
+  if (query_it->second.empty()) {
+    event_registration_lookup_.erase(query_it);
+  }
 }
 
 void DatabaseInternal::EnsureRepo() {

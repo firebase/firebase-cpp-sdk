@@ -131,6 +131,9 @@ class DatabaseInternal {
   EventRegistration* ActiveEventRegistration(const QuerySpec& query_spec,
                                              void* listener_ptr);
 
+  void ForgetEventRegistration(const QuerySpec& query_spec, void* listener_ptr,
+                               EventRegistration* event_registration);
+
   PushChildNameGenerator& name_generator() { return name_generator_; }
 
   typedef firebase::internal::SafeReference<DatabaseInternal> ThisRef;

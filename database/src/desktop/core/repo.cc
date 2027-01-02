@@ -175,6 +175,9 @@ void Repo::RemoveEventCallback(void* listener_ptr,
     events = server_sync_tree_->RemoveEventRegistration(
         query_spec, listener_ptr, kErrorNone);
   }
+  if (database_ != nullptr) {
+    database_->ForgetEventRegistration(query_spec, listener_ptr, nullptr);
+  }
   PostEvents(events);
 }
 

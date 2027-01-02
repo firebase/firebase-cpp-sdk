@@ -256,6 +256,7 @@ void QueryInternal::RemoveEventRegistration(void* listener_ptr,
   if (registration) {
     registration->set_status(EventRegistration::kRemoved);
   }
+  database_->ForgetEventRegistration(query_spec, listener_ptr, registration);
 
   Repo::scheduler().Schedule(NewCallback(
       [](Repo::ThisRef ref, void* listener_ptr, QuerySpec query_spec) {
