@@ -167,6 +167,9 @@ void Repo::AddEventCallback(
 
 void Repo::RemoveEventCallback(void* listener_ptr,
                                const QuerySpec& query_spec) {
+  if (database_ != nullptr) {
+    database_->ForgetEventRegistration(query_spec, listener_ptr, nullptr);
+  }
   std::vector<Event> events;
   if (StringStartsWith(query_spec.path.str(), kDotInfo)) {
     events = info_sync_tree_->RemoveEventRegistration(query_spec, listener_ptr,

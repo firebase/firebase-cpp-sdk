@@ -131,6 +131,12 @@ class DatabaseInternal {
   EventRegistration* ActiveEventRegistration(const QuerySpec& query_spec,
                                              void* listener_ptr);
 
+  void ForgetEventRegistration(const QuerySpec& query_spec, void* listener_ptr,
+                               EventRegistration* event_registration);
+
+  void DeactivateEventRegistration(const QuerySpec& query_spec,
+                                   void* listener_ptr);
+
   PushChildNameGenerator& name_generator() { return name_generator_; }
 
   typedef firebase::internal::SafeReference<DatabaseInternal> ThisRef;
@@ -150,6 +156,16 @@ class DatabaseInternal {
 
  private:
   void EnsureRepo();
+
+  EventRegistration* ActiveEventRegistrationLocked(const QuerySpec& query_spec,
+                                                   void* listener_ptr);
+
+  void ForgetEventRegistrationLocked(const QuerySpec& query_spec,
+                                     void* listener_ptr,
+                                     EventRegistration* event_registration);
+
+  void DeactivateEventRegistrationLocked(const QuerySpec& query_spec,
+                                         void* listener_ptr);
 
   App* app_;
 
