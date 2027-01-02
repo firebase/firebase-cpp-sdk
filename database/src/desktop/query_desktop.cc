@@ -251,12 +251,7 @@ void QueryInternal::RemoveEventRegistration(void* listener_ptr,
   // of the main thread, it has now been removed and no more callbacks should be
   // called on it. This prevents race conditions that would make it impossible
   // to know when it is safe to delete a listener pointer.
-  auto* registration =
-      database_->ActiveEventRegistration(query_spec, listener_ptr);
-  if (registration) {
-    registration->set_status(EventRegistration::kRemoved);
-  }
-  database_->ForgetEventRegistration(query_spec, listener_ptr, registration);
+  database_->DeactivateEventRegistration(query_spec, listener_ptr);
 
   Repo::scheduler().Schedule(NewCallback(
       [](Repo::ThisRef ref, void* listener_ptr, QuerySpec query_spec) {

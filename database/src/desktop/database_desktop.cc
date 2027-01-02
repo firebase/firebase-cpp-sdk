@@ -290,14 +290,8 @@ bool DatabaseInternal::RegisterValueListener(
 
 bool DatabaseInternal::UnregisterValueListener(const internal::QuerySpec& spec,
                                                ValueListener* listener) {
-  EventRegistration* registration =
-      ActiveEventRegistration(spec, (void*)listener);
-  if (registration) {
-    registration->set_status(EventRegistration::kRemoved);
-  }
-  ForgetEventRegistration(spec, (void*)listener, registration);
-
   MutexLock lock(listener_mutex_);
+  DeactivateEventRegistrationLocked(spec, static_cast<void*>(listener));
   if (value_listeners_by_query_.Unregister(spec, listener)) {
     auto found = cleanup_value_listener_lookup_.find(listener);
     if (found != cleanup_value_listener_lookup_.end()) {
@@ -368,6 +362,11 @@ void DatabaseInternal::AddEventRegistration(
 EventRegistration* DatabaseInternal::ActiveEventRegistration(
     const QuerySpec& query_spec, void* listener_ptr) {
   MutexLock lock(listener_mutex_);
+  return ActiveEventRegistrationLocked(query_spec, listener_ptr);
+}
+
+EventRegistration* DatabaseInternal::ActiveEventRegistrationLocked(
+    const QuerySpec& query_spec, void* listener_ptr) {
   auto* listener_registration_map =
       MapGet(&event_registration_lookup_, query_spec);
   if (!listener_registration_map) {
@@ -389,6 +388,12 @@ void DatabaseInternal::ForgetEventRegistration(
     const QuerySpec& query_spec, void* listener_ptr,
     EventRegistration* event_registration) {
   MutexLock lock(listener_mutex_);
+  ForgetEventRegistrationLocked(query_spec, listener_ptr, event_registration);
+}
+
+void DatabaseInternal::ForgetEventRegistrationLocked(
+    const QuerySpec& query_spec, void* listener_ptr,
+    EventRegistration* event_registration) {
   auto query_it = event_registration_lookup_.find(query_spec);
   if (query_it == event_registration_lookup_.end()) {
     return;
@@ -415,6 +420,35 @@ void DatabaseInternal::ForgetEventRegistration(
   if (query_it->second.empty()) {
     event_registration_lookup_.erase(query_it);
   }
+}
+
+void DatabaseInternal::DeactivateEventRegistration(const QuerySpec& query_spec,
+                                                   void* listener_ptr) {
+  MutexLock lock(listener_mutex_);
+  DeactivateEventRegistrationLocked(query_spec, listener_ptr);
+}
+
+void DatabaseInternal::DeactivateEventRegistrationLocked(
+    const QuerySpec& query_spec, void* listener_ptr) {
+  if (listener_ptr == nullptr) {
+    auto query_it = event_registration_lookup_.find(query_spec);
+    if (query_it == event_registration_lookup_.end()) {
+      return;
+    }
+    for (auto& listener_entry : query_it->second) {
+      for (auto* registration : listener_entry.second) {
+        registration->set_status(EventRegistration::kRemoved);
+      }
+    }
+    event_registration_lookup_.erase(query_it);
+    return;
+  }
+  EventRegistration* registration =
+      ActiveEventRegistrationLocked(query_spec, listener_ptr);
+  if (registration != nullptr) {
+    registration->set_status(EventRegistration::kRemoved);
+  }
+  ForgetEventRegistrationLocked(query_spec, listener_ptr, registration);
 }
 
 void DatabaseInternal::EnsureRepo() {
